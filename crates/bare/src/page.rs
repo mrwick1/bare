@@ -201,6 +201,8 @@ pub struct Page {
     pub(crate) fonts: crate::fonts::Fonts,
     /// A page that wraps a child page of another page (`in_frame`): the number of its document, and its frame path (`f1>f0`). A top page: `(0, "")`.
     pub(crate) kid: (usize, String),
+    /// The frames of the child pages that a driver looked at last (`in_frame`).
+    pub(crate) views: Vec<crate::page_frame::View>,
 }
 
 fn mods(m: bare_window::Mods) -> Mods {
@@ -466,6 +468,7 @@ impl Page {
             images: Default::default(),
             fonts: Default::default(),
             kid: (0, String::new()),
+            views: Vec::new(),
         }
     }
 
@@ -1292,6 +1295,7 @@ impl Page {
         self.frame = None;
         self.painter.list = Default::default();
         self.area_top.clear();
+        self.views.clear();
         (self.built, self.listed, self.controls, self.inputs, self.ext, self.last_hit, self.key) = (false, false, Vec::new(), Vec::new(), (false, Vec::new()), None, (0, [0; 8]));
     }
 

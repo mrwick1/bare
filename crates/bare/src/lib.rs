@@ -116,6 +116,8 @@ mod page_live_events_tests;
 #[cfg(test)]
 mod page_child_collect_tests;
 #[cfg(test)]
+mod page_frame_view_tests;
+#[cfg(test)]
 mod page_live_iframe_tests;
 #[cfg(test)]
 mod page_live_async_script_tests;
@@ -799,6 +801,8 @@ mod browser_finds_tests;
 mod browser_nodelist_tree_tests;
 #[cfg(test)]
 mod sheet_pieces_tests;
+#[cfg(test)]
+mod browser_tree_rules_tests;
 #[cfg(test)]
 mod browser_shared_shadow_tests;
 #[cfg(test)]

@@ -218,6 +218,8 @@ pub(crate) struct Built {
     fonts: (u32, u32),
     /// The sheets that came or went since `last[0]` (`RuleSet::edit`): the next read restyles what their rules match.
     edits: Vec<u32>,
+    /// The shadow trees that got other sheets since `last[0]`: the next read restyles their hosts and all that is inside.
+    trees: Vec<NodeId>,
     /// `fonts` changed since `last[0]`.
     refont: bool,
 }
@@ -325,44 +327,131 @@ thread_local! {
     pub(crate) static NO_SHARING: Cell<bool> = const { Cell::new(false) };
 }
 
-/// The shadow trees of a plan with the same list of sheets as an earlier tree: which parts to skip, and the pairs (tree, tree that holds the rules).
-/// Texts are shared (`Plan::texts`), so equal text is the same address.
-fn shared_trees(plan: &Plan, root: NodeId) -> (Vec<bool>, Vec<(NodeId, NodeId)>) {
-    let mut skip = vec![false; plan.parts.len()];
+/// The rules of the sheets of `plan`, and of the browser.
+fn build_rules(doc: &mut bare_html::dom::Document, vp: (f32, f32), plan: &Plan) -> RuleSet {
+    let (mut rules, root) = (RuleSet::new(vp), doc.root());
+    rules.add(doc, UA_CSS, Origin::UserAgent);
+    // Without retained CSSOM inputs, a tree is read as a whole, and trees with equal lists share it. Else each tree has rules of its own.
+    let whole = plan.inputs.is_none();
     #[cfg(test)]
-    if NO_SHARING.get() {
-        return (skip, Vec::new());
+    let whole = whole && !NO_SHARING.get();
+    for (index, (scope, layer, text)) in plan.parts.iter().enumerate() {
+        if let Some(inputs) = plan.inputs.as_ref().and_then(|all| all.get(&index)) {
+            rules.add_inputs(doc, text, Origin::Author, layer.as_deref(), *scope, inputs);
+        } else if *scope == root {
+            rules.add_in_layer(doc, text, Origin::Author, layer.as_deref());
+        } else if !whole {
+            rules.add_scoped(doc, text, Origin::Author, layer.as_deref(), *scope);
+        }
     }
-    if plan.parts.iter().all(|p| p.0 == root) {
-        return (skip, Vec::new());
+    if whole {
+        add_trees(doc, &mut rules, &tree_lists(&plan.parts, root), &HashMap::new());
     }
-    let mut lists: Vec<(NodeId, Vec<usize>)> = Vec::new();
-    let mut at: HashMap<NodeId, usize> = HashMap::new();
-    for (i, p) in plan.parts.iter().enumerate().filter(|(_, p)| p.0 != root) {
-        let k = *at.entry(p.0).or_insert_with(|| {
-            lists.push((p.0, Vec::new()));
+    rules
+}
+
+/// The sheets of a shadow tree: the layer and the text of each.
+type TreeSheets<'a> = Vec<(Option<&'a str>, &'a Rc<String>)>;
+
+/// The shadow trees of a plan in their order, each with its sheets.
+fn tree_lists(parts: &[PlanPart], root: NodeId) -> Vec<(NodeId, TreeSheets<'_>)> {
+    let (mut lists, mut at) = (Vec::<(NodeId, TreeSheets<'_>)>::new(), HashMap::new());
+    for (scope, layer, text) in parts.iter().filter(|p| p.0 != root) {
+        let i = *at.entry(*scope).or_insert_with(|| {
+            lists.push((*scope, Vec::new()));
             lists.len() - 1
         });
-        lists[k].1.push(i);
+        lists[i].1.push((layer.as_deref(), text));
     }
-    let mut seen: HashMap<Vec<(Option<&str>, *const u8)>, NodeId> = HashMap::new();
-    let mut same = Vec::new();
-    for (scope, list) in lists {
-        if plan.inputs.as_ref().is_some_and(|inputs| list.iter().any(|i| inputs.contains_key(i))) {
-            continue;
-        }
-        let sig = list.iter().map(|&i| (plan.parts[i].1.as_deref(), plan.parts[i].2.as_ptr())).collect();
-        match seen.get(&sig) {
-            Some(&with) => {
-                same.push((scope, with));
-                list.iter().for_each(|&i| skip[i] = true);
-            }
-            None => {
-                seen.insert(sig, scope);
+    lists
+}
+
+/// Add the trees of `lists` whose sheets are not the ones of `had`, which `rules` has. Equal texts of both are the same allocation. Gives the trees that it added.
+fn add_trees(doc: &mut bare_html::dom::Document, rules: &mut RuleSet, lists: &[(NodeId, TreeSheets<'_>)], had: &HashMap<NodeId, TreeSheets<'_>>) -> Vec<NodeId> {
+    fn key<'a>(list: &TreeSheets<'a>) -> Vec<(Option<&'a str>, *const String)> {
+        list.iter().map(|(layer, text)| (*layer, Rc::as_ptr(text))).collect()
+    }
+    let stays = |(scope, list): &(NodeId, TreeSheets<'_>)| had.get(scope).is_some_and(|h| key(h) == key(list));
+    let mut seen: HashMap<_, NodeId> = if had.is_empty() { HashMap::new() } else { lists.iter().filter(|l| stays(l)).map(|(scope, list)| (key(list), *scope)).collect() };
+    let mut added = Vec::new();
+    for (scope, list) in lists.iter().filter(|l| !stays(l)) {
+        added.push(*scope);
+        match seen.entry(key(list)) {
+            std::collections::hash_map::Entry::Occupied(e) => rules.share_scope(*scope, *e.get()),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(*scope);
+                rules.add_tree(doc, *scope, &list.iter().map(|(layer, text)| (*layer, text.as_str())).collect::<Vec<_>>());
             }
         }
     }
-    (skip, same)
+    if !lists.is_empty() {
+        rules.arrange();
+    }
+    added
+}
+
+/// Give the texts of `parts` that `old` has too the allocation that `old` uses: then equal texts of the two lists have one address.
+fn share_texts(old: &[PlanPart], parts: &mut [PlanPart]) {
+    let mut texts: HashMap<u64, Vec<&Rc<String>>> = HashMap::new();
+    for (.., text) in old {
+        let same = texts.entry(cascade::text_key(text)).or_default();
+        if !same.iter().any(|t| Rc::ptr_eq(t, text)) {
+            same.push(text);
+        }
+    }
+    let mut now: HashMap<*const String, Rc<String>> = HashMap::new();
+    for (.., text) in parts {
+        let was = now.entry(Rc::as_ptr(text)).or_insert_with(|| texts.get(&cascade::text_key(text)).and_then(|all| all.iter().find(|t| **t == text)).map_or_else(|| text.clone(), |t| Rc::clone(t)));
+        *text = was.clone();
+    }
+}
+
+/// The rules of `old` changed into the ones of `parts`: only the sheets that came, went or changed cost work. The ones of the document go in `edits`, and the shadow
+/// trees with other sheets in `trees`. `None`: build the rules again.
+fn update_rules(doc: &mut bare_html::dom::Document, old: Built, parts: &[PlanPart], edits: &mut Vec<u32>, trees: &mut Vec<NodeId>) -> Option<RuleSet> {
+    let root = doc.root();
+    fn of_page(all: &[PlanPart], root: NodeId) -> Vec<&PlanPart> {
+        all.iter().filter(|p| p.0 == root).collect()
+    }
+    let (was, now) = (of_page(&old.key, root), of_page(parts, root));
+    let start = was.iter().zip(&now).take_while(|(a, b)| a == b).count();
+    let mut end = 0;
+    if start < was.len() {
+        end = was[start..].iter().rev().zip(now[start..].iter().rev()).take_while(|(a, b)| a == b).count();
+        // Sheets that came, went or changed in the middle: put them in their place.
+        if old.rules.has_inputs() || old.rules.sheets().0 != was.len() + 1 || now[start..now.len() - end].iter().any(|p| p.1.is_some()) {
+            return None;
+        }
+    }
+    let mut rules = rule_cache::unshare(old.rules)?;
+    let had: HashMap<_, _> = tree_lists(&old.key, root).into_iter().collect();
+    let lists = tree_lists(parts, root);
+    let have: HashMap<_, _> = lists.iter().map(|(scope, list)| (*scope, list)).collect();
+    for (scope, list) in &had {
+        if have.get(scope).is_none_or(|l| *l != list) {
+            trees.push(*scope);
+            if !rules.drop_tree(*scope) {
+                return None;
+            }
+        }
+    }
+    if start == was.len() {
+        // Sheets only added at the end (a script appends a `<link>` or `<style>`): adding in order gives the same rules as a new build.
+        for (_, layer, text) in &now[start..] {
+            rules.add_in_layer(doc, text, Origin::Author, layer.as_deref());
+            edits.push(rules.sheets().1);
+        }
+    } else {
+        let texts: Vec<&str> = now[start..now.len() - end].iter().map(|p| p.2.as_str()).collect();
+        rules = rules.edit(doc, start..was.len() - end, &texts, edits)?;
+    }
+    if !had.is_empty() || !lists.is_empty() {
+        trees.extend(add_trees(doc, &mut rules, &lists, &had));
+        if rules.tree_registers() {
+            return None;
+        }
+    }
+    Some(rules)
 }
 
 /// A layer of an imported piece: `outer` is the layer of the `@import`, `inner` the layer the piece had (as `main.rs` joins them).
@@ -907,6 +996,9 @@ impl<E: Eng> Dom<E> {
                 let whole = vec![1; b.key.len()];
                 (plan.parts, pieces) = crate::sheet_pieces::cut(&b.key, if b.pieces.is_empty() { &whole } else { &b.pieces }, plan.parts);
             }
+            if shadows && let Some(b) = &*cache {
+                share_texts(&b.key, &mut plan.parts);
+            }
             if !cache.as_ref().is_some_and(|b| b.vp == vp && b.key == plan.parts && b.inputs == plan.inputs) {
                 let root = doc.root();
                 // The rules of a list that has no shadow tree sheet and no retained CSSOM input depend on the list and the window only.
@@ -914,84 +1006,33 @@ impl<E: Eng> Dom<E> {
                 let parts: Vec<Part<'_>> = if share { plan.parts.iter().map(|p| (p.1.as_deref(), p.2.as_str())).collect() } else { Vec::new() };
                 let key = share.then(|| rule_cache::key(vp, &parts));
                 // The last cascade of the reads, its user state, the face set and the sheets that changed since: what the new rules can update.
-                let (mut kept_last, mut new_edits) = (None, Vec::new());
+                let (mut kept_last, mut new_edits, mut new_trees) = (None, Vec::new(), Vec::new());
                 let rules = match key.and_then(|k| rule_cache::lookup_key(k, vp, &parts)) {
                     Some(rules) => {
                         *cache = None;
                         rules
                     }
                     None => {
-                        // Sheets only added at the end (a script appends a `<link>` or `<style>`): add them to the rules of the last build.
-                        // Adding in order gives the same rules as a new build, without parsing the sheets again. Rules that other documents
-                        // use cannot grow: they are taken back only when this document and the cache are their only holders.
-                        // A shadow tree that had sheets and gets one more builds again: its list may be equal to another one now, or no longer.
-                        let trees = doc.has_shadow_roots();
                         #[cfg(test)]
                         if NO_SHARING.get() {
                             cache.take();
                         }
                         let mut old = cache.take().filter(|b| b.vp == vp);
                         let mut edits = old.as_mut().filter(|b| b.read.is_some()).map(|b| std::mem::take(&mut b.edits));
-                        let start = old.as_ref().map_or(0, |b| b.key.iter().zip(&plan.parts).take_while(|(a, b)| a == b).count());
                         if let Some(b) = &mut old {
+                            new_trees = std::mem::take(&mut b.trees);
                             kept_last = b.read.take().zip(b.last[0].take()).map(|(read, last)| (read, last, (b.fonts, b.refont)));
                         }
-                        let mut edited = None;
-                        // Sheets that came, went or changed in the middle: put them in their place.
-                        if let Some(b) = old.take_if(|b| share && b.shared && start < b.key.len()) {
-                            let end = b.key[start..].iter().rev().zip(plan.parts[start..].iter().rev()).take_while(|(a, b)| a == b).count();
-                            let (out, put) = (start..b.key.len() - end, &plan.parts[start..plan.parts.len() - end]);
-                            if b.rules.sheets().0 == b.key.len() + 1 && put.iter().all(|p| p.1.is_none()) {
-                                let texts: Vec<&str> = put.iter().map(|p| p.2.as_str()).collect();
-                                let mut none = Vec::new();
-                                let changed = edits.as_mut().unwrap_or(&mut none);
-                                edited = rule_cache::unshare(b.rules).and_then(|r| r.edit(&mut doc, out, &texts, changed)).map(|r| (r, plan.parts.len()));
-                            }
-                        }
-                        let old = old.filter(|b| {
-                            start == b.key.len() && b.inputs.is_none() && plan.inputs.is_none() && (!trees || {
-                                let had: std::collections::HashSet<NodeId> = b.key.iter().map(|p| p.0).filter(|&t| t != root).collect();
-                                plan.parts[b.key.len()..].iter().all(|p| !had.contains(&p.0))
-                            })
-                        });
-                        let kept = edited.or_else(|| old.and_then(|b| rule_cache::unshare(b.rules).map(|r| (r, b.key.len()))));
+                        // Only the sheets that came, went or changed: the rules of the other ones stay, with their numbers. Rules that other documents
+                        // use cannot change: they are taken back only when this document and the cache are their only holders.
+                        let simple = !self.style.has_pending.get() && plan.inputs.is_none();
+                        let mut none = Vec::new();
+                        let kept = old.filter(|b| simple && b.inputs.is_none()).and_then(|b| update_rules(&mut doc, b, &plan.parts, edits.as_mut().unwrap_or(&mut none), &mut new_trees));
                         if kept.is_none() {
                             (kept_last, edits) = (None, None);
+                            new_trees.clear();
                         }
-                        let (mut rules, from) = match kept {
-                            Some(kept) => kept,
-                            None => {
-                                let mut rules = RuleSet::new(vp);
-                                rules.add(&mut doc, UA_CSS, Origin::UserAgent);
-                                (rules, 0)
-                            }
-                        };
-                        // Trees with the same list of sheets (same layers and same texts) share the rules of the first: the cost is the number of
-                        // different lists. A tree with a retained CSSOM input has rules of its own.
-                        let (skip, same) = if trees { shared_trees(&plan, root) } else { (Vec::new(), Vec::new()) };
-                        for (index, (scope, layer, text)) in plan.parts.iter().enumerate().skip(from) {
-                            if skip.get(index) == Some(&true) {
-                                continue;
-                            }
-                            if let Some(inputs) = plan.inputs.as_ref().and_then(|all| all.get(&index)) {
-                                rules.add_inputs(&mut doc, text, Origin::Author, layer.as_deref(), *scope, inputs);
-                                continue;
-                            }
-                            if *scope == root {
-                                rules.add_in_layer(&mut doc, text, Origin::Author, layer.as_deref());
-                            } else {
-                                rules.add_scoped(&mut doc, text, Origin::Author, layer.as_deref(), *scope);
-                            }
-                            if let Some(edits) = &mut edits {
-                                edits.push(rules.sheets().1);
-                            }
-                        }
-                        if !same.is_empty() {
-                            kept_last = None;
-                        }
-                        for (scope, with) in same {
-                            rules.share_scope(scope, with);
-                        }
+                        let rules = kept.unwrap_or_else(|| build_rules(&mut doc, vp, &plan));
                         if let Some(((_, (key, ..), _), edits)) = kept_last.as_mut().zip(edits) {
                             // The styles are of the rules before: no read may take them as they are.
                             key.0 = u64::MAX;
@@ -1010,7 +1051,7 @@ impl<E: Eng> Dom<E> {
                     return Err(self.lim("computed-rules"));
                 }
                 let (read, last, (fonts, refont)) = kept_last.map_or((None, None, ((0, 0), false)), |(read, last, fonts)| (Some(read), Some(last), fonts));
-                *cache = Some(Built { vp, key: plan.parts, pieces, inputs: plan.inputs, rules, shared: share, last: [last, None], chain: None, motion: Cell::new(None), read, odd: OnceCell::new(), stamp, sheets: None, fonts, edits: new_edits, refont });
+                *cache = Some(Built { vp, key: plan.parts, pieces, inputs: plan.inputs, rules, shared: share, last: [last, None], chain: None, motion: Cell::new(None), read, odd: OnceCell::new(), stamp, sheets: None, fonts, edits: new_edits, trees: new_trees, refont });
                 if share {
                     rule_cache::settle();
                 }
@@ -1123,7 +1164,7 @@ impl<E: Eng> Dom<E> {
             let st = Rc::make_mut(styles);
             let new = chains(&doc);
             // The plan above read the sheets of the document as they are now, and it gave the same rules.
-            if let Some(changed) = restyle_marks(it, &built.rules, &doc, st, &marks, &old, &new, Some((&built.edits, built.refont)))? {
+            if let Some(changed) = restyle_marks(it, &built.rules, &doc, st, &marks, &old, &new, Some((&built.edits, &built.trees, built.refont)))? {
                 crate::force::style("restyle", t0, changed.len() as u64);
                 // The styles change in place and keep their address: a layout made from them stays only if no size changed. With a `::first-line` rule
                 // a color counts too (`Tree::line_style`).
@@ -1145,6 +1186,7 @@ impl<E: Eng> Dom<E> {
                 *k = key;
                 built.read = Some(new);
                 built.edits.clear();
+                built.trees.clear();
                 built.refont = false;
                 self.computed.restyles.set(self.computed.restyles.get() + 1);
                 return Ok(styles.clone());
@@ -1165,6 +1207,7 @@ impl<E: Eng> Dom<E> {
         }
         if slot == 0 {
             built.edits.clear();
+            built.trees.clear();
             built.refont = false;
         }
         if read {
@@ -1617,9 +1660,9 @@ impl<E: Eng> Dom<E> {
 
 /// Restyle `styles` (kept by `RuleSet::compute_kept` with `rules`) for the changes `marks` and the user state chains `old` to `new`.
 /// Gives the elements whose style changed, with their old style number. `None` when only a new cascade is right: a change touched
-/// a `<style>`, `<link>` or `<base>` element (`edits`: only a `<base>`, as `rules` are of the sheets of the document now, and `edits` are the ones that came or went, and whether the faces of the page changed), the rules read what changed in a way that `RuleSet::roots` does not bound, or
+/// a `<style>`, `<link>` or `<base>` element (`edits`: only a `<base>`, as `rules` are of the sheets of the document now, and `edits` are the ones that came or went, the shadow trees that got other sheets, and whether the faces of the page changed), the rules read what changed in a way that `RuleSet::roots` does not bound, or
 /// `RuleSet::restyle` cannot.
-fn restyle_marks<E: Eng>(it: &mut E::Vm, rules: &RuleSet, doc: &bare_html::dom::Document, styles: &mut Styles, marks: &[Mark], old: &[Vec<NodeId>; 3], new: &[Vec<NodeId>; 3], edits: Option<(&[u32], bool)>) -> R<E, Option<Vec<(NodeId, u32)>>> {
+fn restyle_marks<E: Eng>(it: &mut E::Vm, rules: &RuleSet, doc: &bare_html::dom::Document, styles: &mut Styles, marks: &[Mark], old: &[Vec<NodeId>; 3], new: &[Vec<NodeId>; 3], edits: Option<(&[u32], &[NodeId], bool)>) -> R<E, Option<Vec<(NodeId, u32)>>> {
     let sheets = ["base", "style", "link"].map(|n| doc.find_atom(n));
     let sheets = if edits.is_some() { &sheets[..1] } else { &sheets[..] };
     let sheet = |n: NodeId| matches!(*doc.data(n), NodeData::Element { name, .. } if sheets.contains(&Some(name)));
@@ -1657,7 +1700,11 @@ fn restyle_marks<E: Eng>(it: &mut E::Vm, rules: &RuleSet, doc: &bare_html::dom::
     Scopes::user_roots(scopes.focus, &old[2], &new[2], doc, &mut roots);
     let mut changed = Vec::new();
     let (tested, styled) = (rules.tested_candidates(), rules.styled_elements());
-    if let Some((edits, refont)) = edits.filter(|e| !e.0.is_empty() || e.1) {
+    if let Some((_, trees, _)) = edits {
+        // The sheets of a tree style its host, what is in the tree, the nodes that its slots take and the parts of the hosts in it.
+        roots.extend(trees.iter().filter_map(|t| doc.shadow_host(doc.node_at(t.index())?)).map(|host| (host, true)));
+    }
+    if let Some((edits, _, refont)) = edits.filter(|e| !e.0.is_empty() || e.2) {
         it.charge_o(doc.len() as u64 / 4)?;
         if refont && !rules.font_roots(doc, styles, &mut roots) || !edits.is_empty() && !rules.sheet_roots(doc, styles, edits, &mut roots) {
             return Ok(None);
