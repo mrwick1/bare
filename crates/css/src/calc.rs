@@ -60,6 +60,11 @@ impl Linear {
         self.0[PCT]
     }
 
+    /// Has it an `ex`, a `ch` or a `lh`?
+    pub fn reads_font(&self) -> bool {
+        self.0[EX] != 0.0 || self.0[CH] != 0.0 || self.0[LH] != 0.0
+    }
+
     /// The number of pixels of everything except the percent. `em` is `font_size` pixels, `rem` is `root` pixels,
     /// and `view` gives the window and the container.
     pub fn to_px(self, font_size: f32, root: f32, (w, h, cw, ch, ex, zero, lh): View) -> f32 {

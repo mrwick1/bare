@@ -94,6 +94,8 @@ mod font_shapes_tests;
 #[cfg(test)]
 mod font_units_tests;
 #[cfg(test)]
+mod font_change_tests;
+#[cfg(test)]
 mod hints_quirks_tests;
 #[cfg(test)]
 mod selector_eof_tests;

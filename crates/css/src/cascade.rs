@@ -804,6 +804,7 @@ pub(crate) fn form_reach(doc: &Document, el: NodeId, name: &str) -> Option<Scope
         // The options of a `select`.
         "multiple" | "size" => Scope::Subtree,
         "name" if radio(doc, el) => return None,
+        "type" if is(&["button"]) && crate::form::button_form(doc, el, name).is_none() => Scope::Own,
         "type" | "checked" | "selected" => return None,
         _ => Scope::None,
     })
@@ -1063,6 +1064,8 @@ impl RuleSet {
                         Some(Scope::Own) => scope = scope.max(sc.form),
                         // After a `+` or `~`, the siblings of the elements inside are inside too.
                         Some(Scope::Subtree) => scope = scope.max(sc.form.max(Scope::Subtree)),
+                        // The buttons of the form can be the default one now, or no longer.
+                        _ if let Some(form) = crate::form::button_form(doc, el, doc.atom_str(name)) => out.push((form, true)),
                         // An element that is not in the document reaches no other element: linking it restyles its subtree.
                         _ => return !Self::connected(doc, el),
                     }
@@ -1389,6 +1392,23 @@ impl RuleSet {
         }
         self.fonts.sort_by_key(|f| place[f.sheet as usize]);
         Some(self)
+    }
+
+    /// The roots for `restyle` when the faces of the page changed: the elements whose style reads the sizes of a font. `false`: `styles` keep no cache.
+    pub fn font_roots(&self, doc: &Document, styles: &mut Styles, out: &mut Vec<(NodeId, bool)>) -> bool {
+        let Some(k) = styles.kept.as_deref_mut() else { return false };
+        let font = std::mem::take(&mut k.memo.font);
+        if font.is_empty() {
+            return true;
+        }
+        // The next look makes the style again. A list that is empty now is as good as none.
+        k.memo.cache.values_mut().for_each(|list| list.retain(|c| !font.contains(&c.style)));
+        let nodes = styles.of_node.iter().enumerate().filter(|(_, s)| font.contains(s)).map(|(n, _)| n);
+        let parts = styles.generated.iter().filter(|(_, pair)| pair.iter().any(|s| font.contains(s))).map(|(&n, _)| n as usize);
+        out.extend(nodes.chain(parts).filter_map(|n| doc.node_at(n)).map(|n| (n, false)));
+        // An element that has its old style after the restyle still reads the font.
+        k.memo.font = font;
+        true
     }
 
     /// The roots for `restyle` after the sheets `changed` came or went (`edit`, or `add` at the end): each element that one of their rules matches.
@@ -1850,7 +1870,7 @@ impl RuleSet {
         let mut way = Way { want, path: Vec::new(), sorted: Vec::new(), on: false, at: 0 };
         let mut styles = Styles { styles: vec![ComputedStyle::initial()], of_node: vec![NONE; doc.len()], calcs: Vec::new(), grids: Vec::new(), customs: var::Sets::default(), spaced: false, wrapping: false, contents: false, used: 0, kept: None, partial: false, generated: HashMap::default(), pseudo_nodes: RefCell::default(), letters: RefCell::default() };
         // Style 0 is the starting style. It is the parent style of the `html` element.
-        let mut cx = Cx { view: self.view(), boxed: Cell::new(false), root_font_size: 16.0, layer_order: self.layer_order(), declared: &self.side, inline: RefCell::default(), computed: RefCell::default(), grids: RefCell::default(), customs: RefCell::new(self.sets()), merges: RefCell::default(), zoom: std::cell::Cell::new((1.0, 1.0)), flow: Cell::default() };
+        let mut cx = Cx { view: self.view(), boxed: Cell::new(false), root_font_size: 16.0, layer_order: self.layer_order(), declared: &self.side, inline: RefCell::default(), computed: RefCell::default(), grids: RefCell::default(), customs: RefCell::new(self.sets()), merges: RefCell::default(), zoom: std::cell::Cell::new((1.0, 1.0)), flow: Cell::default(), font: Cell::default() };
         let style_atom = doc.find_atom("style");
         let hints = crate::hints::Hints::new(doc);
         let mut filter = AncestorFilter::new(TRACK);
@@ -2151,6 +2171,7 @@ impl RuleSet {
             merges: RefCell::default(),
             zoom: std::cell::Cell::new((1.0, 1.0)),
             flow: Cell::default(),
+            font: Cell::default(),
         }
     }
 
@@ -2506,17 +2527,28 @@ impl RuleSet {
             }
         }
         self.ensure(matched);
-        let mut style = self.cascade_as::<0, PENDING>(matched, inline, hint, &styles.styles[parent as usize], cx, input);
-        if style.2 != 0 {
-            self.picture_pass::<PENDING>(matched, (inline, hint), &mut style, &styles.styles[parent as usize], cx, input);
-        } else if styles.styles[parent as usize].2 != 0 {
-            style.2 = inherited_pictures(styles.styles[parent as usize].2);
-        }
-        if (style.2 | styles.styles[parent as usize].2) & crate::rare::groups::LAYOUT != 0 {
-            style = self.turned::<PENDING>(matched, (inline, hint), style, &styles.styles[parent as usize], cx, input);
-        }
-        if style.has(crate::rare::groups::ZOOM) {
-            style = self.zoomed::<PENDING>(matched, (inline, hint), style, &styles.styles[parent as usize], cx, input);
+        let around = &styles.styles[parent as usize];
+        let make = || {
+            let mut style = self.cascade_as::<0, PENDING>(matched, inline, hint, around, cx, input);
+            if style.2 != 0 {
+                self.picture_pass::<PENDING>(matched, (inline, hint), &mut style, around, cx, input);
+            } else if around.2 != 0 {
+                style.2 = inherited_pictures(around.2);
+            }
+            if (style.2 | around.2) & crate::rare::groups::LAYOUT != 0 {
+                style = self.turned::<PENDING>(matched, (inline, hint), style, around, cx, input);
+            }
+            if style.has(crate::rare::groups::ZOOM) {
+                style = self.zoomed::<PENDING>(matched, (inline, hint), style, around, cx, input);
+            }
+            style
+        };
+        let mut style = make();
+        let font = cx.font.get() == Font::Asked;
+        if font {
+            cx.font.set(Font::Read);
+            style = make();
+            cx.font.set(Font::Unread);
         }
         // Two different rule lists may give the same style (`div div` inside `div`). Then they share it, and the children of both
         // have the same parent style, so they find each other in the cache.
@@ -2533,6 +2565,9 @@ impl RuleSet {
             memo.by_hash.entry(hash).or_default().push(id);
             id
         });
+        if font {
+            memo.font.insert(id);
+        }
         if shared {
             memo.cache.entry(key).or_default().push(CacheEntry { parent, rules: matched.into(), hint: hint.map(Into::into), style: id });
         }
@@ -2933,10 +2968,10 @@ impl RuleSet {
                 Value::Length(Length::Calc(i)) => {
                     let lin = cx.linear(i);
                     let (x, pct) = if calc::is_tree(lin) {
-                        let m = cx.expr(i).map(&|l: &Linear| [l.to_px(fs, cx.root_font_size, cx.view.get()), l.pct()]);
+                        let m = cx.expr(i).map(&|l: &Linear| [cx.px(l, fs), l.pct()]);
                         if m.any(&|l| l[1] != 0.0) { (f32::NAN, 0.0) } else { (m.eval(&|l| l[0]), 0.0) }
                     } else {
-                        (lin.to_px(fs, cx.root_font_size, cx.view.get()), lin.pct())
+                        (cx.px(&lin, fs), lin.pct())
                     };
                     match (x, pct) {
                         (x, _) if x.is_nan() => initial(p),
@@ -2956,9 +2991,9 @@ impl RuleSet {
                             &|list| {
                                 if calc::is_tree(list[0]) {
                                     let m = calc::decode(&|i| list[i], 0).0;
-                                    return (m.eval(&|l: &Linear| l.to_px(fs, cx.root_font_size, cx.view.get())), 0.0);
+                                    return (m.eval(&|l: &Linear| cx.px(l, fs)), 0.0);
                                 }
-                                (list[0].to_px(fs, cx.root_font_size, cx.view.get()), list[0].pct())
+                                (cx.px(&list[0], fs), list[0].pct())
                             },
                             current,
                         );
@@ -3123,6 +3158,8 @@ struct Memo {
     cache: Cache,
     /// From the hash of a style to the numbers of the styles with that hash: to find a style that we made already.
     by_hash: HashMap<u64, Vec<u32>, BuildHasherDefault<Fnv>>,
+    /// The styles that read the sizes of a font (`ex`, `ch`, `lh`): other faces give other styles (`RuleSet::font_roots`).
+    font: std::collections::HashSet<u32, BuildHasherDefault<Fnv>>,
 }
 
 /// A hash of the values of a style.
@@ -3180,6 +3217,18 @@ struct Cx<'a> {
     zoom: std::cell::Cell<(f32, f32)>,
     /// The flow of the element when it has vertical text and is computed again for it (`RuleSet::turned`).
     flow: Cell<Flow>,
+    font: Cell<Font>,
+}
+
+/// Does the style that is made now know the sizes of its font (`ex`, `ch`, `lh`)? A look at the font costs much, and few styles need one.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Font {
+    #[default]
+    Unread,
+    /// A value needs it.
+    Asked,
+    /// The style is made again, with the font.
+    Read,
 }
 
 /// The computed `calc()` values, each one once. Two elements with the same value get the same number, so that their styles can be shared.
@@ -3190,6 +3239,23 @@ struct Computed {
 }
 
 impl Cx<'_> {
+    /// The number of pixels of `l` without its percent.
+    #[inline]
+    fn px(&self, l: &Linear, font_size: f32) -> f32 {
+        if l.reads_font() {
+            self.asks_font();
+        }
+        l.to_px(font_size, self.root_font_size, self.view.get())
+    }
+
+    /// The style has an `ex`, a `ch` or a `lh`. `style_of` makes it again with the font when the font is not known yet.
+    #[cold]
+    fn asks_font(&self) {
+        if self.font.get() == Font::Unread {
+            self.font.set(Font::Asked);
+        }
+    }
+
     /// `ex`, `ch` and `lh` are the ones of `style` from now on.
     #[cold]
     #[inline(never)]
@@ -4325,7 +4391,7 @@ fn start() -> &'static [Value; Property::CORE] {
 #[cold]
 #[inline(never)]
 fn font_size_math(i: u32, parent_size: f32, cx: &Cx<'_>) -> f32 {
-    cx.expr(i).eval(&|l: &Linear| l.to_px(parent_size, cx.root_font_size, cx.view.get()) + l.pct() * parent_size / 100.0)
+    cx.expr(i).eval(&|l: &Linear| cx.px(l, parent_size) + l.pct() * parent_size / 100.0)
 }
 
 /// The sizes of the words, and the ones for `monospace` (Blink, `FontSizeFunctions`, for the initial sizes 16 and 13).
@@ -4392,7 +4458,7 @@ fn font_size(winner: Option<Value>, parent_size: f32, cx: &Cx<'_>) -> f32 {
             if calc::is_tree(lin) {
                 return font_size_math(i, parent_size, cx);
             }
-            lin.to_px(parent_size, cx.root_font_size, cx.view.get()) + lin.pct() * parent_size / 100.0
+            cx.px(&lin, parent_size) + lin.pct() * parent_size / 100.0
         }
         Some(Value::Length(l)) => length_to_px(l, parent_size, cx),
         _ => parent_size,
@@ -4414,9 +4480,15 @@ fn length_to_px(l: Length, font_size: f32, cx: &Cx<'_>) -> f32 {
         Length::Cqh(x) => x * ch / 100.0,
         Length::Cqmin(x) => x * cw.min(ch) / 100.0,
         Length::Cqmax(x) => x * cw.max(ch) / 100.0,
-        Length::Ex(x) => x * ex * font_size,
-        Length::Ch(x) => x * zero * font_size,
-        Length::Lh(x) => x * lh * font_size,
+        Length::Ex(x) | Length::Ch(x) | Length::Lh(x) => {
+            cx.asks_font();
+            let unit = match l {
+                Length::Ex(_) => ex,
+                Length::Ch(_) => zero,
+                _ => lh,
+            };
+            x * unit * font_size
+        }
         Length::Percent(x) => x,
         // Callers keep a percent as a percent, and they do the `calc()` themselves. This is not reached for them.
         Length::Calc(_) => 0.0,
@@ -4481,7 +4553,7 @@ fn own_font(winners: &[Option<Value>; Property::CORE], parent: &ComputedStyle, f
 #[inline(always)]
 fn compute(winners: &[Option<Value>; Property::CORE], mut set: u128, parent: &ComputedStyle, cx: &Cx<'_>) -> ComputedStyle {
     use Property::*;
-    let font_units = crate::values::FONT_UNITS.get();
+    let font_units = cx.font.get() == Font::Read;
     if font_units {
         cx.set_font_units(parent);
     }
@@ -4573,7 +4645,7 @@ fn compute(winners: &[Option<Value>; Property::CORE], mut set: u128, parent: &Co
 #[cold]
 #[inline(never)]
 fn resolve_math(p: Property, i: u32, fs: f32, cx: &Cx<'_>) -> Value {
-    let m = cx.expr(i).map(&|l: &Linear| [l.to_px(fs, cx.root_font_size, cx.view.get()), l.pct()]);
+    let m = cx.expr(i).map(&|l: &Linear| [cx.px(l, fs), l.pct()]);
     if p == Property::LineHeight || !m.any(&|l| l[1] != 0.0) {
         Value::Length(Length::Px(m.eval(&|l| l[0] + l[1] * fs / 100.0)))
     } else {
@@ -4596,7 +4668,7 @@ fn resolve(p: Property, v: Value, out: &[Value; Property::CORE], parent: &Comput
             if calc::is_tree(lin) {
                 return resolve_math(p, i, fs, cx);
             }
-            let (x, pct) = (lin.to_px(fs, cx.root_font_size, cx.view.get()), lin.pct());
+            let (x, pct) = (cx.px(&lin, fs), lin.pct());
             if p == Property::LineHeight {
                 px(x + pct * fs / 100.0)
             } else if pct == 0.0 {
@@ -4613,7 +4685,7 @@ fn resolve(p: Property, v: Value, out: &[Value; Property::CORE], parent: &Comput
                 Length::Percent(_) => l,
                 Length::Calc(i) => calc::compute_declared(i, &|l| {
                     let l = zoom::sum(l, cx.zoom.get().0, 1.0);
-                    [l.to_px(fs, cx.root_font_size, cx.view.get()), l.pct()]
+                    [cx.px(&l, fs), l.pct()]
                 }),
                 l => Length::Px(length_to_px(zoom::scaled(l, cx.zoom.get().0), fs, cx)),
             });
