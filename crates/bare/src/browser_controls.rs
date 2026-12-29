@@ -399,6 +399,9 @@ const STEP: u16 = 128;
 const BAD: u16 = 256;
 const CUSTOM: u16 = 512;
 
+/// The radio buttons of a form by name: is one `required`, and is one checked?
+pub(crate) type RadioGroups = std::collections::HashMap<String, (bool, bool)>;
+
 /// The flags (in the order of the `ValidityState` members) and the message that Chrome shows for them.
 struct Verdict {
     flags: u16,
@@ -464,7 +467,8 @@ impl<E: Eng> Dom<E> {
         Ok(!self.is_disabled_control(it, n)?)
     }
 
-    fn verdict(&self, it: &mut E::Vm, n: NodeId) -> R<E, Verdict> {
+    /// `radios`: the groups of the form, when the caller checks all of its controls. Else a radio button walks the page for its group.
+    fn verdict(&self, it: &mut E::Vm, n: NodeId, radios: Option<&RadioGroups>) -> R<E, Verdict> {
         if let Some((flags, msg)) = self.face_verdict(n) {
             return Ok(Verdict { flags, msg });
         }
@@ -483,9 +487,16 @@ impl<E: Eng> Dom<E> {
                 ("select", _) if required && crate::browser_select::value_missing(self, it, n)? => v.add(MISSING, || "Please select an item in the list.".into()),
                 ("input", "checkbox") if !self.input_checked(n) => v.add(MISSING, || "Please check this box if you want to proceed.".into()),
                 ("input", "radio") => {
-                    let group = self.radio_group(it, n)?;
-                    let required = required || group.iter().any(|&o| has(&self.doc.borrow(), o, "required"));
-                    if required && !self.input_checked(n) && !group.iter().any(|&o| self.input_checked(o)) {
+                    let (mut must, mut checked) = (required, self.input_checked(n));
+                    if let Some(all) = radios {
+                        let group = get(&self.doc.borrow(), n, "name").and_then(|name| all.get(name).copied()).unwrap_or_default();
+                        (must, checked) = (must || group.0, checked || group.1);
+                    } else if !checked {
+                        let group = self.radio_group(it, n)?;
+                        must = must || group.iter().any(|&o| has(&self.doc.borrow(), o, "required"));
+                        checked = group.iter().any(|&o| self.input_checked(o));
+                    }
+                    if must && !checked {
                         v.add(MISSING, || "Please select one of these options.".into());
                     }
                 }
@@ -564,8 +575,20 @@ impl<E: Eng> Dom<E> {
     }
 
     /// Does `n` fail its constraints, and is it a candidate? (The check of `checkValidity`, of the form and of submission.)
-    pub(crate) fn is_invalid(&self, it: &mut E::Vm, n: NodeId) -> R<E, bool> {
-        Ok(self.will_validate(it, n)? && self.verdict(it, n)?.flags != 0)
+    pub(crate) fn is_invalid(&self, it: &mut E::Vm, n: NodeId, radios: Option<&RadioGroups>) -> R<E, bool> {
+        Ok(self.will_validate(it, n)? && self.verdict(it, n, radios)?.flags != 0)
+    }
+
+    /// The radio groups of the controls of one form.
+    pub(crate) fn radio_groups(&self, controls: &[NodeId]) -> RadioGroups {
+        let (doc, mut out) = (self.doc.borrow(), RadioGroups::new());
+        for &n in controls {
+            if doc.is_html(n, "input") && input_kind(&doc, n) == "radio" && let Some(name) = get(&doc, n, "name").filter(|s| !s.is_empty()) {
+                let group = out.entry(name.to_string()).or_default();
+                *group = (group.0 || has(&doc, n, "required"), group.1 || self.input_checked(n));
+            }
+        }
+        out
     }
 }
 
@@ -592,7 +615,7 @@ fn validation_message<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>
 
 /// The `validationMessage` of `n`.
 pub(crate) fn message_of<E: Eng>(d: &Dom<E>, it: &mut E::Vm, n: NodeId) -> R<E, String> {
-    Ok(if d.will_validate(it, n)? { d.verdict(it, n)?.msg } else { String::new() })
+    Ok(if d.will_validate(it, n)? { d.verdict(it, n, None)?.msg } else { String::new() })
 }
 
 fn set_custom_validity<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
@@ -645,7 +668,7 @@ fn flag<'s, const I: u32, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>
         None => None,
     };
     let Some(n) = owner else { return Err(s.type_error("Illegal invocation")) };
-    let f = old::<E, _>(s, |it| d.verdict(it, n))?.flags;
+    let f = old::<E, _>(s, |it| d.verdict(it, n, None))?.flags;
     Ok(s.boolean(if I == 10 { f == 0 } else { f & (1 << I) != 0 }))
 }
 
@@ -848,15 +871,7 @@ impl<E: Eng> Dom<E> {
         let doc = self.doc.borrow();
         if let Some(id) = get(&doc, label, "for") {
             let root = root_of::<E>(&doc, it, label)?;
-            let (mut cur, mut depth) = (root, 0);
-            while !id.is_empty() && let Some((c, d)) = crate::browser_dom::next_in(&doc, root, cur, depth) {
-                it.charge_o(1)?;
-                (cur, depth) = (c, d);
-                if doc.attr(c, Atom::ID) == Some(id) {
-                    return Ok(labelable(self, &doc, c).then_some(c));
-                }
-            }
-            return Ok(None);
+            return Ok(crate::browser_dom::first_with_id::<E>(it, &doc, root, id)?.filter(|&c| labelable(self, &doc, c)));
         }
         let (mut cur, mut depth) = (label, 0);
         while let Some((c, d)) = crate::browser_dom::next_in(&doc, label, cur, depth) {
@@ -872,23 +887,39 @@ impl<E: Eng> Dom<E> {
 
 /// The labels of `control` in tree order, for `Src::Labels`.
 pub(crate) fn label_ids<E: Eng>(d: &Dom<E>, it: &mut E::Vm, control: NodeId) -> R<E, Vec<NodeId>> {
-    let (root, all) = {
+    let (mut named, mut out) = (Vec::new(), Vec::new());
+    {
         let doc = d.doc.borrow();
-        let root = root_of::<E>(&doc, it, control)?;
-        let (mut cur, mut depth, mut all) = (root, 0, Vec::new());
+        if !labelable(d, &doc, control) {
+            return Ok(out);
+        }
+        let (mut root, mut above) = (control, Vec::new());
+        while let Some(p) = doc.parent(root) {
+            it.charge_o(1)?;
+            above.push(p);
+            root = p;
+        }
+        let id = doc.attr(control, Atom::ID).filter(|v| !v.is_empty());
+        let (mut cur, mut depth, mut first) = (root, 0, None);
         while let Some((c, dp)) = crate::browser_dom::next_in(&doc, root, cur, depth) {
             it.charge_o(1)?;
             (cur, depth) = (c, dp);
+            if first.is_none() && id.is_some() && doc.attr(c, Atom::ID) == id {
+                first = Some(c);
+            }
             if doc.is_html(c, "label") {
-                all.push(c);
+                match get(&doc, c, "for") {
+                    Some(f) if Some(f) == id => named.push((c, true)),
+                    None if above.contains(&c) => named.push((c, false)),
+                    _ => {}
+                }
             }
         }
-        (root, all)
-    };
-    let _ = root;
-    let mut out = Vec::new();
-    for l in all {
-        if d.label_control(it, l)? == Some(control) {
+        // A `for` names the first element with the ID only.
+        named.retain(|l| !l.1 || first == Some(control));
+    }
+    for (l, by_id) in named {
+        if by_id || d.label_control(it, l)? == Some(control) {
             out.push(l);
         }
     }
