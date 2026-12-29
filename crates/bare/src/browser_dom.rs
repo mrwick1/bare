@@ -4,6 +4,7 @@
 //! - Read JS arguments first (`string_arg` may run `toString`), then borrow the document. No JS runs under a borrow.
 //! - Every walk charges `it.charge` for each node it visits, and every result is capped before it grows.
 
+use crate::eng::Ops;
 use crate::eng::{Eng, Fault};
 use crate::browser::*;
 use bare_css::matching::{HasMeter, matches, subject_matches};
