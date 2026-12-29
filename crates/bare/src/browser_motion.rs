@@ -355,6 +355,8 @@ impl<E: Eng> Dom<E> {
         let mut begins: Vec<(NodeId, Anim)> = Vec::new();
         // The elements whose transitions can end here: the list of theirs is read at each change.
         let moving: HashSet<NodeId> = self.motion.s.borrow().transitions.keys().map(|k| k.0).collect();
+        // Many elements share one style: the answer of `unchanged` for each pair of an old and a new one, by address.
+        let mut same: HashMap<(*const ComputedStyle, *const ComputedStyle), bool> = HashMap::new();
         let mut next = Some(doc.root());
         while let Some(n) = next {
             it.charge_o(1)?;
@@ -366,7 +368,7 @@ impl<E: Eng> Dom<E> {
             let new_grid = |i: u32| Some(styles.grid(i));
             let before = old.as_ref().and_then(|o| o.style(n));
             // Nearly all elements: they show what they showed, so nothing starts.
-            let items = if moving.contains(&n) || before.is_some_and(|b| !unchanged(b, s)) { transition_items(styles, s, before) } else { Vec::new() };
+            let items = if moving.contains(&n) || before.is_some_and(|b| !*same.entry((b, s)).or_insert_with(|| unchanged(b, s))) { transition_items(styles, s, before) } else { Vec::new() };
             for item in items {
                 seen_props.insert((n, item.name.clone()));
                 let Some(before) = before else { continue };
