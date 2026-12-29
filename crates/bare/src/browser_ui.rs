@@ -1509,7 +1509,7 @@ impl<E: Eng> Browser<E> {
             let dirty = dirty_boxes(&dom.doc.borrow(), &f.styles, &marks, &moved);
             if dirty.is_empty() && out != Change::Move {
                 // The `::before` and `::after` styles can have new numbers, and no layout runs to give them to their nodes.
-                bare_css::generated::sync(&mut dom.doc.borrow_mut(), &f.styles);
+                dom.sync_generated(&f.styles);
                 return Ok(Some(out));
             }
             let kept = f.layout.take_kept();

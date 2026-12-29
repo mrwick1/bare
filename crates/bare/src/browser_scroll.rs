@@ -433,9 +433,7 @@ impl<E: Eng> Dom<E> {
         };
         let t0 = crate::force::start();
         // A `::before` or `::after` can have a style with a new number.
-        if let Ok(mut doc) = self.doc.try_borrow_mut() {
-            bare_css::generated::sync(&mut doc, styles);
-        }
+        self.sync_generated(styles);
         let doc = self.doc.borrow();
         let mut layout = bare_layout::layout_moved(&doc, styles, kept);
         it.charge_o(layout.fragments.len() as u64 + 1)?;
@@ -503,6 +501,15 @@ impl<E: Eng> Dom<E> {
         Ok(lay)
     }
 
+    /// The `::before` and `::after` nodes of `styles`, unless `moved_texts` made them just now.
+    pub(crate) fn sync_generated(&self, styles: &Styles) {
+        if !self.geometry.synced.take()
+            && let Ok(mut doc) = self.doc.try_borrow_mut()
+        {
+            bare_css::generated::sync(&mut doc, styles);
+        }
+    }
+
     /// Add the elements that have a `::before` or `::after` with another text than in the layout that made `kept` to `moved`. A counter or a quote counts the boxes
     /// before it, and `attr()` reads an attribute, so no change names these boxes.
     pub(crate) fn moved_texts(&self, styles: &Styles, kept: &Kept, moved: &mut Vec<NodeId>) {
@@ -510,6 +517,7 @@ impl<E: Eng> Dom<E> {
             && let Ok(mut doc) = self.doc.try_borrow_mut()
         {
             bare_css::generated::sync(&mut doc, styles);
+            self.geometry.synced.set(true);
             moved.extend(doc.pseudo_since(kept.texts()));
         }
     }
