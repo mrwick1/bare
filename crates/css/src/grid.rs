@@ -256,7 +256,7 @@ impl Grid {
 }
 
 /// The computed grid values, each one once: two elements with the same list share a number, so their styles can be shared too.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Kept {
     pub list: Vec<Grid>,
     by_hash: HashMap<u64, Vec<u32>>,

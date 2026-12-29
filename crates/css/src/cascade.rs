@@ -2946,6 +2946,7 @@ fn dark_list(value: &Grid) -> bool {
 }
 
 /// What one element in the cache is. Two elements with the same parent style and the same rules have the same style.
+#[derive(Clone)]
 struct CacheEntry {
     parent: u32,
     rules: Box<[u32]>,
@@ -2958,7 +2959,7 @@ struct CacheEntry {
 type Cache = HashMap<u64, Vec<CacheEntry>, BuildHasherDefault<Fnv>>;
 
 /// What we remember while we compute the styles of one document.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Memo {
     /// From the parent style and the matched rules to the style.
     cache: Cache,
@@ -3240,6 +3241,7 @@ impl Way {
 }
 
 /// The styles of a document.
+#[derive(Clone)]
 pub struct Styles {
     /// The different styles. Many elements share one.
     styles: Vec<ComputedStyle>,
@@ -3275,6 +3277,7 @@ pub struct Styles {
 
 /// What `RuleSet::restyle` needs from the cascade that made the styles: the style cache and the indexes of the value lists, so
 /// that the same values get the same numbers.
+#[derive(Clone)]
 struct StyleKeep {
     memo: Memo,
     calcs: HashMap<[u32; 2], u32, BuildHasherDefault<Fnv>>,
