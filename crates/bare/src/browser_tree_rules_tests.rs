@@ -51,6 +51,7 @@ fn random_page(seed: u64) -> String {
     let mut js = format!("var SHEETS = {}, PAGE = {};\n", texts(&SHEETS), texts(&PAGE));
     js.push_str(
         "var T = [], out = [];
+const sheet = t => { const s = new CSSStyleSheet(); s.replaceSync(t); return s; };
 const style = t => Object.assign(document.createElement('style'), { textContent: t });
 function tree(list, at) { const h = document.createElement('x-a'); document.body.insertBefore(h, document.body.children[at] || null); const r = h.attachShadow({ mode: 'open' });
  r.innerHTML = '<p class=a></p><p class=b></p><slot></slot><x-i exportparts=q></x-i>'; r.prepend(...list.map(s => style(SHEETS[s])));
@@ -66,7 +67,7 @@ function dump() { for (const h of T) { if (!h.isConnected) continue; const r = h
     js.push_str("dump();\n");
     for _ in 0..6 {
         let (t, s) = (format!("T[{}]", r.next(trees)), format!("style(SHEETS[{}])", r.next(SHEETS.len())));
-        let line = match r.next(10) {
+        let line = match r.next(12) {
             0 | 1 => format!("tree([{}], {});", list(&mut r), r.next(9)),
             2 => format!("{t}.shadowRoot.prepend({s});"),
             3 => format!("{t}.shadowRoot.append({s});"),
@@ -74,7 +75,9 @@ function dump() { for (const h of T) { if (!h.isConnected) continue; const r = h
             5 => format!("{{ const s = {t}.shadowRoot.querySelector('style'); if (s) s.remove(); }}"),
             6 => format!("{t}.remove();"),
             7 => format!("document.body.prepend({t});"),
-            8 => format!("document.head.insertBefore(style(PAGE[{}]), document.head.children[{}] || null);", r.next(PAGE.len()), r.next(3)),
+            8 => format!("{t}.shadowRoot.adoptedStyleSheets = [{}].map(i => sheet(SHEETS[i]));", list(&mut r)),
+            9 => format!("{t}.shadowRoot.adoptedStyleSheets = [];"),
+            10 => format!("document.head.insertBefore(style(PAGE[{}]), document.head.children[{}] || null);", r.next(PAGE.len()), r.next(3)),
             _ => format!("{{ const s = document.head.children[{}]; if (s) s.remove(); }} {t}.className = 'on';", r.next(3)),
         };
         js.push_str(&line);
@@ -104,6 +107,31 @@ fn same_with_new_rules(seeds: std::ops::Range<u64>) {
 #[test]
 fn random_changes_of_the_sheets_give_the_styles_of_new_rules() {
     same_with_new_rules(1..40);
+}
+
+fn after(src: &str) -> String {
+    let mut b = Browser::new(tree::parse("<!doctype html><body>"), BrowserLimits::default(), EvalLimits::default(), HeapLimits::default()).expect("browser");
+    let make = "const out = [], big = '/*' + '-'.repeat(5000) + '*/', sheet = t => { const s = new CSSStyleSheet(); s.replaceSync(t); return s; };
+function tree(...sheets) { const h = document.createElement('x-a'); document.body.append(h); h.attachShadow({ mode: 'open' }).innerHTML = '<p>t</p>'; h.shadowRoot.adoptedStyleSheets = sheets; return h; }
+const read = h => { const g = (e, k) => getComputedStyle(e)[k]; out.push(g(h, 'marginTop') + ' ' + g(h.shadowRoot.firstChild, 'width')); };";
+    js(&mut b, &format!("{make}\n{src}; out.join()"))
+}
+
+#[test]
+fn a_tree_that_gets_or_loses_all_its_sheets_is_styled_again() {
+    let src = "const a = tree(sheet('p { width: 3px }')), b = tree(); read(a); read(b);
+b.shadowRoot.adoptedStyleSheets = [sheet(big + ':host { margin-top: 5px } p { width: 7px }')]; read(b); read(a);
+b.shadowRoot.adoptedStyleSheets = [sheet('p { width: 8px }')]; read(b);
+b.shadowRoot.adoptedStyleSheets = []; b.shadowRoot.firstChild.style.width = '9px'; read(b); read(a)";
+    let got: Vec<String> = after(src).split(',').map(str::to_string).collect();
+    assert_eq!((&got[0][..], &got[2][..], &got[3][..], &got[4][..], &got[5][..], &got[6][..]), ("0px 3px", "5px 7px", "0px 3px", "0px 8px", "0px 9px", "0px 3px"));
+}
+
+#[test]
+fn a_big_sheet_with_a_layer_keeps_the_order_of_each_tree() {
+    let src = "const s = big + '@layer y, x; @layer y { p { width: 1px } } @layer x { p { width: 2px } }';
+read(tree(sheet(s))); read(tree(sheet('@layer x, y;'), sheet(s))); read(tree(sheet(s), sheet('i { color: red }')))";
+    assert_eq!(after(src), "0px 2px,0px 1px,0px 2px");
 }
 
 /// `SEEDS=from..to`: more of the same.
