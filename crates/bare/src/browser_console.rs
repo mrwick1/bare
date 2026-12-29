@@ -13,7 +13,7 @@
 //!   `Debug` of a record, of the stats and of the limits shows only counts, never an argument.
 //!
 //! Bounds (`ConsoleLimits`, checked before anything is allocated)
-//! - `max_args`: arguments of one call. More is `Fault::Limit(Host("console-args"))`, fatal, like every other host cap.
+//! - `max_args`: kept arguments of one call. The rest is dropped, and the page goes on: airbnb.com logs with more than 64.
 //! - `max_records`: kept records. When the sink is full the oldest record is dropped and `dropped` goes up by one.
 //!   With 0 nothing is kept and every call counts as dropped.
 //! - Each call charges `1 + args` steps. `max_format_bytes` bounds UTF-8 output bytes and UTF-16 text input units
@@ -69,7 +69,7 @@ use std::fmt;
 pub struct ConsoleLimits {
     /// Kept records. The oldest is dropped (and counted) when this is full.
     pub max_records: usize,
-    /// Arguments of one call. `console-args`.
+    /// Kept arguments of one call. The rest is dropped.
     pub max_args: usize,
     /// UTF-8 output bytes and UTF-16 input units allowed by the driver formatter. `console-format`.
     pub max_format_bytes: usize,
@@ -208,7 +208,7 @@ impl<E: Eng> Console<E> {
 }
 
 impl<E: Eng> Console<E> {
-    /// Keep a call of `args`. The caller has checked `max_args` and charged the steps.
+    /// Keep a call of `args`. The caller has cut them to `max_args` and charged the steps.
     fn push(&self, level: ConsoleLevel, args: &[E::Raw]) {
         let lim = self.lim.get();
         let mut st = self.st.borrow_mut();
@@ -228,20 +228,16 @@ impl<E: Eng> Console<E> {
 }
 
 fn record_vec<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, level: ConsoleLevel, args: &[E::Raw]) -> Res<'s, Local<'s>> {
-    if args.len() > d.console.lim.get().max_args {
-        return Err(d.lim_s(s, "console-args"));
-    }
+    let args = &args[..args.len().min(d.console.lim.get().max_args)];
     s.charge(1 + args.len() as u64)?;
     d.console.push(level, args);
     Ok(s.undefined())
 }
 
-/// `record_vec` of the arguments `from..to` of a call. The cap is checked before anything is copied, and the arguments are read in place.
+/// `record_vec` of the arguments `from..to` of a call. The arguments are cut to the cap before anything is copied, and read in place.
 fn record<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, level: ConsoleLevel, a: Args<'s>, from: usize, to: usize) -> Res<'s, Local<'s>> {
+    let to = to.min(from.saturating_add(d.console.lim.get().max_args));
     let n = to.min(a.len()).saturating_sub(from);
-    if n > d.console.lim.get().max_args {
-        return Err(d.lim_s(s, "console-args"));
-    }
     s.charge(1 + n as u64)?;
     let undefined = s.undefined();
     let it = s.engine();
@@ -318,13 +314,9 @@ fn group_end<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, _: Args<'s
 /// A one-string record of the host (`label: 1.234 ms`, a warning) followed by the arguments `from..` of `rest`.
 fn say<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, level: ConsoleLevel, text: &str, rest: Option<Args<'s>>, from: usize) -> Res<'s, Local<'s>> {
     let l = d.js_str_s(s, text)?;
-    let n = rest.map_or(0, |a| a.len().saturating_sub(from));
-    if n + 1 > d.console.lim.get().max_args {
-        return Err(d.lim_s(s, "console-args"));
-    }
     let mut args: Vec<E::Raw> = vec![bare_js_api::Engine::raw(s.engine(), l)];
     if let Some(a) = rest {
-        args.extend((from..a.len()).map(|i| raw_arg::<E>(s, a, i).expect("in range")));
+        args.extend((from..a.len()).take(d.console.lim.get().max_args).map(|i| raw_arg::<E>(s, a, i).expect("in range")));
     }
     record_vec(d, s, level, &args)
 }
