@@ -851,6 +851,7 @@ pub struct Dom<E: Eng = New> {
     pub(crate) attr: crate::browser_attr::AttrHost<E>,
     /// `Document.getElementsByName` and the live `NodeList` (`browser_nodelist.rs`).
     pub(crate) nl: crate::browser_nodelist::NodeListHost<E>,
+    pub(crate) finds: crate::browser_platform_query::Finds,
     /// `HTMLSelectElement`, `HTMLOptionElement` and the option lists (`browser_select.rs`).
     pub(crate) sel: crate::browser_select::SelHost<E>,
     /// `HTMLElement.dataset` and `DOMStringMap` (`browser_dataset.rs`).
@@ -2167,6 +2168,7 @@ impl<E: Eng> Browser<E> {
             clicking: Default::default(),
             attr: Default::default(),
             nl: Default::default(),
+            finds: Default::default(),
             sel: Default::default(),
             dataset: Default::default(),
             form_names: Default::default(),
