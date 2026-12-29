@@ -1027,7 +1027,7 @@ mod tests {
     #[test]
     fn a_coding_that_the_client_cannot_undo_is_an_error_and_a_gzip_body_is_decoded() {
         let server = serve(|path| match path {
-            "/dir/a.js" => Reply::js(b"zzz".to_vec()).header("Content-Encoding", "zstd"),
+            "/dir/a.js" => Reply::js(b"zzz".to_vec()).header("Content-Encoding", "compress"),
             "/dir/b.js" => Reply::js("x").header("Content-Encoding", "Identity"),
             "/dir/c.js" => Reply::js(GZ.to_vec()).header("Content-Encoding", "gzip"),
             "/dir/d.js" => Reply::js("this is not a gzip body").header("Content-Encoding", "gzip"),
@@ -1035,7 +1035,7 @@ mod tests {
         });
         const GZ: &[u8] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x2b\xcf\xcc\x4b\xc9\x2f\xd7\x4b\xaf\x52\xb0\x55\x30\xb4\x06\x00\x1f\x90\xf0\xc6\x0e\x00\x00\x00";
         let (_, _, loaded) = load_html(&server, "<script src=a.js></script><script src=b.js></script><script src=c.js></script><script src=d.js></script><script src=e.js></script>", &Limits::default());
-        assert_eq!(loaded.results[0].as_ref().unwrap_err(), &LoadError::Encoding("zstd".into()));
+        assert_eq!(loaded.results[0].as_ref().unwrap_err(), &LoadError::Encoding("compress".into()));
         assert!(loaded.results[1].is_ok());
         assert_eq!(loaded.results[2].as_ref().unwrap().text, "window.gz = 1;");
         // A bad gzip body is a read error, never source text.

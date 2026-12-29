@@ -116,7 +116,8 @@ fn a_root_that_the_peer_sends_is_not_trusted() {
     // The server sends its own root after the leaf. The client trusts only `other`.
     let srv = Server::start(&server_pki, "good", &["-WWW", "-cert_chain", "root.pem"], false);
     let why = cert_error(client::connect(dial(srv.port), "localhost", &roots(&other)));
-    assert!(why.contains("NoIssuer"), "{why}");
+    // Both roots have one name. OpenSSL can make a root with no authority key id: then only the signature tells them apart.
+    assert!(why.contains("NoIssuer") || why.contains("BadSignature"), "{why}");
 }
 
 #[test]
