@@ -14,6 +14,7 @@ We built and ran unchanged `main` on the MacBook.
 
 - The release build of `bare`, `bare-drive` and `bare-mcp` passes in 2 min 53 s. The binaries need only system libraries.
 - A local page loads, runs and paints.
+- With a trial patch that skips the text in the certificate file, example.com, Wikipedia, Hacker News and GitHub load and settle (one run each). Peak memory was 5 to 78 MB. The patch is not in the repository.
 - offstage compiles for `darwin/arm64`. Its real-Bare test (`TestBareBrowser`) passes the browser steps before its report check. It fails there because reports refuse macOS.
 - Of the `bare-os`, `net`, `window`, `tls`, `media`, `rtc` and `mcp` tests, 13 test targets fail. We read the cause of three (below). The other ten are not examined.
 
