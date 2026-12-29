@@ -38,8 +38,9 @@
 //! mode: `Kids::poll`, the round returns after one pass and never waits). Children run in slot order, a child's own children inside
 //! its turn. So the order is fixed: the iframe elements in the order that the driver met them (document order for the frames of the
 //! parsed page, then the order of insertion), depth first.
-//! A frame of a live page is live too: its turn waits for no script, sheet or reply, and a later turn goes on. The turn of a worker, and of
-//! any child of a page that is not live, waits for its replies and blocks the parent.
+//! A frame of a live page is live too: its turn waits for no script, sheet or reply, and a later turn goes on. So is a worker: its messages
+//! wait in the outbox of the page until its script ran (`Child::ran`). The turn of a service worker, and of any child of a page that is not live,
+//! waits for its replies and blocks the parent.
 //!
 //! Messages. `postMessage` on a `RemoteWindow` clones the message in the sender and puts it in the outbox of the sender's `Dom`
 //! (`Kids::outbox`: target side, target origin, sender origin, a heap-free `State`, the transfer list as data). The driver moves it, so
@@ -220,7 +221,7 @@ struct Child<E: Eng> {
     started: bool,
     /// The iframe element has got its `load`.
     notified: bool,
-    /// A `data:` worker: its script ran when the page was made.
+    /// A script of the page ran. A worker has a listener for messages then at the earliest.
     ran: bool,
     /// The page clock minus the child clock.
     delta: f64,
@@ -809,8 +810,13 @@ impl<E: Eng> Kids<E> {
     /// Does the outbox hold a message that the next turn takes? A turn can end (`sliced`) with a message that a handler posted for a
     /// child. A Worker that still loads keeps its messages for its page, so they are not work.
     fn out_ready(&self) -> bool {
-        let kids = self.kids.borrow();
-        self.outbox.borrow().iter().any(|m| !matches!(m.to, Side::Child(i) if matches!(kids.get(i as usize), Some(Some(Child { state: State::Loading(_), .. })))))
+        let (kids, slots) = (self.kids.borrow(), self.slots.borrow());
+        let early = |i: usize| match kids.get(i) {
+            Some(Some(Child { state: State::Loading(_), .. })) => true,
+            Some(Some(Child { state: State::Run(_), ran: false, started: true, .. })) => matches!(slots.get(i), Some(Some(Slot { of: Of::Worker(..), .. }))),
+            _ => false,
+        };
+        self.outbox.borrow().iter().any(|m| !matches!(m.to, Side::Child(i) if early(i as usize)))
     }
 
     /// Live: can a turn do something for a child now (`Some(true)`), or does a child wait for the network (`Some(false)`)?
@@ -881,8 +887,8 @@ impl<E: Eng> Browser<E> {
         if self.uses_virtual_clock() {
             b.use_virtual_clock();
         }
-        // A frame of a live page waits for no download in its turn either: the page and the other frames go on.
-        if self.live() && matches!(of, Of::Frame(_)) {
+        // A frame or a worker of a live page waits for no download in its turn either: the page and its other children go on.
+        if self.live() && !matches!(of, Of::Service(_)) {
             b.dom.fetch.live.set(true);
             b.dom.scripts.split.set(true);
         }
@@ -1086,7 +1092,9 @@ impl<E: Eng> Browser<E> {
                             Err(e) => t.diags.push(format!("frame {}: a message was dropped: {e:?}", ch.label)),
                         }
                     }
-                    for m in std::mem::take(&mut down) {
+                    // A worker that waits for its script has no listener yet: its messages stay in the outbox.
+                    let early = self.live() && matches!(of, Of::Worker(..)) && !ch.ran;
+                    for m in if early { Vec::new() } else { std::mem::take(&mut down) } {
                         t.work += 1;
                         let r = b.it.host_scope_o(|it| {
                             let source = match m.via {
@@ -1116,7 +1124,6 @@ impl<E: Eng> Browser<E> {
                         }
                         b.dom.kids.poll_to.set(Some(to));
                     }
-                    let first = !ch.started;
                     let child_cfg = b.dom.kids.cfg().expect("child is configured");
                     let r = if ch.started {
                         let mut c = child_cfg.client.fork();
@@ -1128,8 +1135,9 @@ impl<E: Eng> Browser<E> {
                         b.run_page(PageConfig { url, client: c, limits: cfg.page.clone(), fetch: Some((f, cfg.fetch)) })
                     };
                     t.tasks += r.tasks;
-                    // The first turn of a worker runs its script element: no script ran when the script did not load.
-                    let unloaded = first && matches!(of, Of::Worker(..)) && !ch.ran && r.scripts_run == 0;
+                    // A worker has one script element: no script ran when the script did not load.
+                    ch.ran |= r.scripts_run > 0;
+                    let unloaded = matches!(of, Of::Worker(..)) && !ch.ran && (b.loaded() || !self.live());
                     let closed = b.dom.kids.closed.get();
                     if r.tasks > 0 || r.scripts_run > 0 || b.ready_level() != ready || b.dom.kids.did.take() {
                         t.work += 1;
