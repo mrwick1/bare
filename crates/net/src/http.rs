@@ -355,8 +355,9 @@ impl Plan<'_> {
     /// `Authorization` header must not answer a request without it (after a logout), so such a request bypasses the
     /// cache until the cache stores variants. A POST changes things on the server: never a cache.
     /// The Fetch Metadata (`Sec-Fetch-*`) and the `Referer` of a subresource are not such headers: the browser sets them, and a reply does not depend on them.
+    /// The `Accept` of a picture is not one: a reply that depends on it says so with `Vary`, and `vary_ok` keeps it out.
     fn cacheable(&self) -> bool {
-        self.method == Method::Get && self.headers.iter().all(|(n, _)| n.get(..10).is_some_and(|p| p.eq_ignore_ascii_case("sec-fetch-")) || n.eq_ignore_ascii_case("referer"))
+        self.method == Method::Get && self.headers.iter().all(|(n, _)| n.get(..10).is_some_and(|p| p.eq_ignore_ascii_case("sec-fetch-")) || n.eq_ignore_ascii_case("referer") || n.eq_ignore_ascii_case("accept"))
     }
 }
 

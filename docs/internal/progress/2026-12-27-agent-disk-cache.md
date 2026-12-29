@@ -58,6 +58,16 @@ The workers of a client are shared by all its forks (`parallel.rs`). A worker is
 - New: the CRL files go to `<cache>/crl` for a process that has a disk session. Public data, named by a hash of the CRL address (one per issuer, not per site).
 - A memory session reads what the disk session of its own process put in the shared memory cache (this was true before). It never reads or writes the disk itself.
 
+### A leak on main that this change found (2026-12-29)
+
+`send_once_mode` stored a `public` reply to a request with a caller header such as `x-auth-token` as shared. Another profile of the same process then got the reply from the memory cache, and the reply also went to disk in `bare`. The leak came with #1517, which let such replies into the cache. `Plan::named` now finds a request with an author header other than `sec-fetch-*`, `accept`, `accept-language` and `referer`. The reply of such a request belongs to the profile that asked, and never goes to disk.
+
+### Servers of this machine
+
+A development server often sends `max-age` for a file that changes a minute later. `bare-mcp` and `bare-drive` keep the replies of loopback hosts off the disk, so a new process always sees the new file. A caller that sets `BARE_CACHE_DIR` gets the cache for these hosts too.
+
+Tests: `crates/net/src/http_private_cache_tests.rs` (5): a token header, `private` and `no-store` replies, a profile with a login, `Vary: Cookie`, and a server of this machine.
+
 ## Correctness
 
 Covered by the tests of `2026-11-22-http-disk-cache.md`: stale entries and revalidation with `ETag` and `Last-Modified`, a 304 that makes a reply private, `private` and `no-store`, a corrupt, truncated or old-version file, concurrent writers, the size cap and the order of eviction. New tests: a killed writer (a half-written `.pending` and a torn `.size`), a read-only folder, a file where the folder should be, the fork leak, and the MCP rules above. A full disk fails the write like a read-only folder: the writer ignores the error, and the request is not slower (the write is on the writer thread).
@@ -93,7 +103,7 @@ Machine: archMachine (Ryzen 9 5900HX), shared with other builds (load average 18
 - `CPUQuota=25%` (`systemd-run --user --scope -p CPUQuota=25%`): 21 assets 0 ms: 63 → 63 (first), 69 → 33 (second); 87 assets at 20 ms: 241 → 242 (first), 243 → 78 (second). The 87 assets page at 0 ms gains nothing on the third visit (146 against 147 ms): it is CPU bound.
 - `bare-drive` (the page of 6 assets, `drivecheck.py`): default profile 3 → 1 requests, `--profile-mode memory` 3 → 3, `BARE_CACHE_DIR=` empty 3 → 3, `BARE_DATA_DIR=` empty 3 → 3.
 
-Scripts and data: `~/.cache/10wh/fix/agent-disk-cache/` (`srv.py`, `bench.py`, `ibench.py`, `bigfolder.py`, `drivecheck.py`).
+Scripts and data: `~/.cache/10wh-notes/fix/agent-disk-cache/` (`srv.py`, `bench.py`, `ibench.py`, `bigfolder.py`, `drivecheck.py`).
 
 ## Tests
 
