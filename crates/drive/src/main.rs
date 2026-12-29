@@ -202,7 +202,7 @@ fn drive() -> i32 {
             only,
             args: pass,
             cores: std::thread::available_parallelism().map_or(1, |n| n.get()),
-            avail_kib: mem_available_kib(),
+            avail_kib: bare_os::metrics::available_kib(),
             quiet: !opt.progress,
             retries,
             exe: None,
@@ -273,12 +273,6 @@ fn status_kib(field: &str) -> u64 {
         return if field == "VmHWM:" { m.peak_rss_bytes } else { m.rss_bytes }.unwrap_or(0) >> 10;
     };
     s.lines().find_map(|l| l.strip_prefix(field)?.trim().strip_suffix("kB")?.trim().parse().ok()).unwrap_or(0)
-}
-
-/// `MemAvailable` in KiB (the memory that a program can take without swapping), or 0.
-fn mem_available_kib() -> u64 {
-    let s = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    s.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.trim().strip_suffix("kB")?.trim().parse().ok()).unwrap_or(0)
 }
 
 /// The bytes in use in the glibc heap (all arenas and the mmap blocks), in KiB.

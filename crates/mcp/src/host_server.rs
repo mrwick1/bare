@@ -197,7 +197,7 @@ impl Server {
             env!("CARGO_PKG_VERSION"),
             std::process::id(),
             kib("VmRSS:", "/proc/self/status") >> 10,
-            crate::mem_available_kib() >> 10,
+            bare_os::metrics::available_kib() >> 10,
             std::env::var("BARE_MCP_HOST_START").unwrap_or_else(|_| "by hand".into()),
         );
         let _ = writeln!(&*conn, "{}", json!({"ok": true, "text": text}));

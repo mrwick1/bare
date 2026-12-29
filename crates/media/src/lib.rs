@@ -33,7 +33,7 @@ mod off {
 }
 
 const PADDING: usize = 64;
-const EAGAIN: c_int = -11;
+const EAGAIN: c_int = if cfg!(target_os = "macos") { -35 } else { -11 };
 const EOF: c_int = -541_478_725;
 const PIX_BGRA: c_int = 28;
 /// `AVCodecContext.flags` in FFmpeg 9.

@@ -23,6 +23,7 @@ impl Env {
         let (data, xdg) = (root.join("data"), root.join("x"));
         std::fs::create_dir_all(&data).unwrap();
         std::fs::create_dir_all(&xdg).unwrap();
+        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&xdg, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -51,7 +52,7 @@ impl Env {
             .env("XDG_RUNTIME_DIR", &self.xdg)
             .env("BARE_MCP_HOST_IDLE_MS", self.idle_ms.to_string())
             .env("BARE_MCP_TOOLS", "all")
-            .env("BARE_MCP_HOST_SYSTEMD_XDG", std::env::var_os("BARE_MCP_HOST_SYSTEMD_XDG").or_else(|| std::env::var_os("XDG_RUNTIME_DIR")).unwrap());
+            .env("BARE_MCP_HOST_SYSTEMD_XDG", std::env::var_os("BARE_MCP_HOST_SYSTEMD_XDG").or_else(|| std::env::var_os("XDG_RUNTIME_DIR")).unwrap_or_default());
         if let Some(d) = cwd {
             c.current_dir(d);
         }

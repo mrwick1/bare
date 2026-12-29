@@ -1,5 +1,6 @@
 //! Section 11.6 of `design-shared-profiles.md`: ten agents start at once and one host serves them. An agent that arrives while the host ends
 //! gets a working session. The host ends after its last agent.
+#![cfg(target_os = "linux")] // The shared host is Linux only.
 #[path = "host_common/mod.rs"]
 mod common;
 use common::{Env, alive};

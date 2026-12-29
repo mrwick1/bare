@@ -39,6 +39,34 @@ pub struct Snapshot {
     pub allocator_live_bytes: Option<u64>,
 }
 
+/// The memory that a program can take without swapping, in KiB, or 0 when the system does not say: `MemAvailable` on Linux, the free and the
+/// inactive pages on macOS.
+pub fn available_kib() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn mach_host_self() -> u32;
+            fn host_statistics64(host: u32, flavor: i32, out: *mut u32, count: *mut u32) -> i32;
+            fn getpagesize() -> i32;
+        }
+        const HOST_VM_INFO64: i32 = 4;
+        // `vm_statistics64` starts with the counts of the free, active and inactive pages. The kernel writes at most `count` numbers.
+        let mut out = [0u32; 128];
+        let mut count = out.len() as u32;
+        // SAFETY: `out` has room for `count` numbers.
+        let ok = unsafe { host_statistics64(mach_host_self(), HOST_VM_INFO64, out.as_mut_ptr(), &mut count) } == 0;
+        if !ok {
+            return 0;
+        }
+        (u64::from(out[0]) + u64::from(out[2])) * (unsafe { getpagesize() } as u64 >> 10)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let s = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        s.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.trim().strip_suffix("kB")?.trim().parse().ok()).unwrap_or(0)
+    }
+}
+
 /// Read available process counters. Platforms other than Linux, macOS and
 /// Windows return all `None`. Linux CPU time has clock-tick resolution, truncated to
 /// whole microseconds.
@@ -392,6 +420,8 @@ mod macos_tests {
         assert!(after.peak_rss_bytes.unwrap() + (1 << 20) >= after.rss_bytes.unwrap(), "{after:?}");
         assert!(after.cpu_user_us.unwrap() >= before.cpu_user_us.unwrap() + 20_000, "{before:?} {after:?}");
         assert!(after.cpu_system_us.is_some() && after.thread_count.unwrap() >= 2);
+        let available = super::available_kib();
+        assert!(available > 1 << 10 && available < 1 << 30, "{available}");
         drop(block);
     }
 }

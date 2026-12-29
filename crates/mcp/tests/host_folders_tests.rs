@@ -1,6 +1,7 @@
 //! Section 11.7 of `design-shared-profiles.md` through real processes, and section 8.3: two agents with the same session name, the same
 //! request id and the same relative path do not meet. Each agent's relative paths start in its own working folder: downloads, uploads,
 //! secrets files, state files and `run_suite`.
+#![cfg(target_os = "linux")] // The shared host is Linux only.
 #[path = "host_common/mod.rs"]
 mod common;
 use common::{Client, Env, site};
