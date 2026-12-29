@@ -713,6 +713,8 @@ mod browser_work_bound_tests;
 #[cfg(test)]
 mod browser_mutation_tests;
 #[cfg(test)]
+mod browser_mutation_delivery_tests;
+#[cfg(test)]
 mod browser_intersection_tests;
 #[cfg(test)]
 mod browser_vitals_tests;
@@ -738,6 +740,8 @@ mod browser_svg_em_size_tests;
 mod browser_cssfix_tests;
 #[cfg(test)]
 mod browser_storage_tests;
+#[cfg(test)]
+mod browser_storage_items_tests;
 #[cfg(test)]
 mod browser_cookie_tests;
 #[cfg(test)]
