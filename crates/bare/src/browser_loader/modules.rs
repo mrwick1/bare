@@ -8,8 +8,9 @@
 //! An inline module is not importable and has `import.meta.url` of the document.
 //!
 //! Graph: the module of a script and its static imports are fetched at the turn of the script, once for each URL in a document (the
-//! result is kept in `Modules::ids`; a failure is not tried again). The dependencies of one module start in parallel when there are
-//! two or more. A fetch is `Expect::Script` (2xx, JavaScript MIME type, size caps) and counts in the fetch and byte budgets. A text
+//! result is kept in `Modules::ids`; a failure is not tried again). `gather` downloads the whole graph first: the imports of a file start as
+//! soon as that file is here, so the wait is the longest chain of the graph, not the sum of its branches.
+//! A fetch is `Expect::Script` (2xx, JavaScript MIME type, size caps) and counts in the fetch and byte budgets. A text
 //! that `<link rel=modulepreload>` fetched is used first. Fetching blocks the page thread, as it does for a classic script, so no
 //! module fetch is ever pending outside a task: the page cannot settle while one runs.
 //!
@@ -32,12 +33,13 @@
 //! the promise with the namespace. A fetch or resolution failure rejects with a `TypeError`, a syntax error with a `SyntaxError`.
 
 use crate::eng::{Eng, Fault, Ops, PState, Val};
-use super::{EvTarget, Flow, Run, Stop, WS, download, label};
+use super::{EvTarget, Flow, Net, Run, Stop, WS, download, label};
 use crate::resources::{self, Expect, JS_TYPES, Target};
 use bare_html::dom::NodeId;
 use bare_js_api::Persistent;
+use bare_net::parallel::Task;
 use bare_url::Url;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// The depth of a chain of imports that the loader follows (it recurses on the page thread).
 const MAX_DEPTH: u32 = 128;
@@ -45,6 +47,8 @@ const MAX_DEPTH: u32 = 128;
 /// Module state of one document.
 #[derive(Default)]
 pub(crate) struct Modules {
+    /// Resolved URL to a module that `gather` parsed and that no graph has taken yet, or to its syntax error.
+    ready: HashMap<String, Result<u32, Persistent>>,
     /// Resolved URL to the module id of the engine, for the modules whose graph loaded.
     ids: HashMap<String, u32>,
     /// Resolved URL to why its fetch failed.
@@ -452,19 +456,95 @@ impl<E: Eng> Run<'_, E> {
         if depth > MAX_DEPTH {
             return Err(Load::Net(format!("module graph deeper than {MAX_DEPTH}")));
         }
-        let text = match text {
-            Some(t) => t,
-            None => self.module_text(url).map_err(Load::Net)?,
-        };
-        let id = match self.b.it.module_parse_o(&text, &key) {
-            Ok(id) => id,
-            Err(Fault::Throw(v)) => return Err(Load::Throw(self.b.it.persist_value(v))),
-            Err(e) => return Err(Load::Fatal(e)),
+        let ready = self.dom.scripts.modules.borrow_mut().ready.remove(&key);
+        let id = match (text, ready) {
+            (None, Some(r)) => r.map_err(Load::Throw)?,
+            (text, _) => {
+                let text = text.map_or_else(|| self.module_text(url), Ok).map_err(Load::Net)?;
+                self.parse_module(&text, &key)?
+            }
         };
         self.dom.scripts.modules.borrow_mut().ids.insert(key.clone(), id);
         made.push(key);
         self.load_deps(id, url, depth, made)?;
         Ok(id)
+    }
+
+    fn parse_module(&mut self, text: &str, url: &str) -> Result<u32, Load<E>> {
+        self.b.it.module_parse_o(text, url).map_err(|e| match e {
+            Fault::Throw(v) => Load::Throw(self.b.it.persist_value(v)),
+            e => Load::Fatal(e),
+        })
+    }
+
+    /// Download and parse the modules at `urls`, and all that they import, for the `load_rec` that follows. The imports of a file start when it is
+    /// here: they wait for no other branch. A failure is no result here: `load_rec` meets it again, in the order of the graph.
+    fn gather(&mut self, urls: Vec<Url>, depth: u32) -> Result<(), Load<E>> {
+        let mut todo: Vec<(Url, u32)> = urls.into_iter().map(|u| (u, depth)).collect();
+        let mut seen = HashSet::new();
+        // The files that wait for a start, and the ones on their way with their key in `Net::started`.
+        let (mut queue, mut flying) = (VecDeque::new(), Vec::new());
+        loop {
+            for (u, depth) in todo.drain(..) {
+                let key = u.to_string();
+                let m = self.dom.scripts.modules.borrow();
+                let known = m.ids.contains_key(&key) || m.ready.contains_key(&key) || m.failed.contains_key(&key);
+                if !known && depth <= MAX_DEPTH && seen.insert(key) {
+                    queue.push_back((u, depth));
+                }
+            }
+            let ends = bare_net::parallel::ends();
+            let mut here = None;
+            // One download alone gains nothing from a worker thread, while the server is quick.
+            let together = queue.len() + flying.len() >= 2 || self.net.client.parallel_pays();
+            while let Some((u, depth)) = queue.pop_front() {
+                let has = self.dom.scripts.preloads.borrow().has_script(&u) || self.https_only && u.scheme == bare_url::Scheme::Http;
+                let net_key = Net::key(Expect::Module, &u);
+                if !has && together {
+                    let kept = self.kept();
+                    self.net.start(Expect::Module, &u, &self.lim.resources, self.deadline, kept);
+                }
+                if self.net.started.contains_key(&net_key) {
+                    flying.push((u, depth, net_key));
+                } else if has || flying.is_empty() {
+                    here = Some((u, depth));
+                    break;
+                } else {
+                    // The window is full.
+                    queue.push_front((u, depth));
+                    break;
+                }
+            }
+            let (url, depth) = match here {
+                Some(h) => h,
+                None if flying.is_empty() => return Ok(()),
+                None => {
+                    let done = flying.iter().position(|(_, _, k)| self.net.started.get(k).is_none_or(Task::done));
+                    // On the virtual clock the first one: only a wait for it moves the clock.
+                    match done.or_else(|| bare_net::vclock::on().then_some(0)) {
+                        Some(i) => {
+                            let (u, depth, _) = flying.remove(i);
+                            (u, depth)
+                        }
+                        None if bare_net::trace::blocked(|| bare_net::parallel::wait_end(ends, self.deadline)) => continue,
+                        None => return Ok(()),
+                    }
+                }
+            };
+            let Ok(text) = self.module_text(&url) else { continue };
+            let key = url.to_string();
+            let parsed = match self.parse_module(&text, &key) {
+                Ok(id) => {
+                    self.ensure_map(&url);
+                    let m = self.dom.scripts.modules.borrow();
+                    todo.extend(self.b.it.module_requests_o(id).iter().filter(|s| !is_data(s)).filter_map(|s| m.resolve(s, &url).ok()).map(|u| (u, depth + 1)));
+                    Ok(id)
+                }
+                Err(Load::Throw(v)) => Err(v),
+                Err(e) => return Err(e),
+            };
+            self.dom.scripts.modules.borrow_mut().ready.insert(key, parsed);
+        }
     }
 
     /// The module of a `data:` URL: its text is in the URL, so there is no download. Cached by the URL text, like any module. Its own
@@ -498,32 +578,18 @@ impl<E: Eng> Run<'_, E> {
         Ok(id)
     }
 
-    /// Resolve the imports of module `id` (at `url`), fetch them (in parallel from two), and give them to the engine.
+    /// Resolve the imports of module `id` (at `url`), load them, and give them to the engine.
     fn load_deps(&mut self, id: u32, url: &Url, depth: u32, made: &mut Vec<String>) -> Result<(), Load<E>> {
         let specs = self.b.it.module_requests_o(id);
         let mut urls = Vec::with_capacity(specs.len());
         for s in &specs {
             urls.push(if is_data(s) { Dep::Data(s.clone()) } else { Dep::Url(self.resolve_spec(s, url)?) });
         }
-        {
-            let m = self.dom.scripts.modules.borrow();
-            let preloads = self.dom.scripts.preloads.borrow();
-            let todo: Vec<&Url> = urls
-                .iter()
-                .filter_map(|d| match d {
-                    Dep::Url(u) => Some(u),
-                    Dep::Data(_) => None,
-                })
-                .filter(|u| !m.ids.contains_key(&u.to_string()) && !m.failed.contains_key(&u.to_string()) && !preloads.has_script(u))
-                .filter(|u| !(self.https_only && u.scheme == bare_url::Scheme::Http))
-                .collect();
-            if todo.len() >= 2 || (!todo.is_empty() && self.net.client.parallel_pays()) {
-                let kept = self.kept();
-                for u in todo {
-                    self.net.start(Expect::Module, u, &self.lim.resources, self.deadline, kept);
-                }
-            }
-        }
+        let files = urls.iter().filter_map(|d| match d {
+            Dep::Url(u) => Some(copy(u)),
+            Dep::Data(_) => None,
+        });
+        self.gather(files.collect(), depth + 1)?;
         let mut deps = Vec::with_capacity(urls.len());
         for u in &urls {
             deps.push(match u {
@@ -628,27 +694,15 @@ impl<E: Eng> Run<'_, E> {
             return Ok(false);
         }
         self.start_module_links();
-        // The calls of one checkpoint ask for their files together: start every download first, as `load_deps` does for the imports of
-        // one module. Each `load_graph` below then takes its file from a worker, and the page thread does not wait for one reply at a time.
-        let mut todo: Vec<Url> = Vec::new();
-        for r in &reqs {
-            if is_data(&r.specifier) {
-                continue;
-            }
-            let Some(base) = self.import_base(r.referrer) else { continue };
-            let Ok(u) = self.resolve_spec(&r.specifier, &base) else { continue };
-            let (m, preloads) = (self.dom.scripts.modules.borrow(), self.dom.scripts.preloads.borrow());
-            let key = u.to_string();
-            let wanted = !m.ids.contains_key(&key) && !m.failed.contains_key(&key) && !preloads.has_script(&u) && !(self.https_only && u.scheme == bare_url::Scheme::Http);
-            if wanted && !todo.iter().any(|t| t.to_string() == key) {
-                todo.push(u);
+        // The calls of one checkpoint ask for their files together.
+        let mut files = Vec::new();
+        for r in reqs.iter().filter(|r| !is_data(&r.specifier)) {
+            if let Some(base) = self.import_base(r.referrer) {
+                files.extend(self.resolve_spec(&r.specifier, &base).ok());
             }
         }
-        if todo.len() >= 2 || (!todo.is_empty() && self.net.client.parallel_pays()) {
-            let kept = self.kept();
-            for u in &todo {
-                self.net.start(Expect::Module, u, &self.lim.resources, self.deadline, kept);
-            }
+        if let Err(Load::Fatal(e)) = self.gather(files, 0) {
+            return Err(self.fatal(e, "import()"));
         }
         for r in reqs {
             self.budget()?;
