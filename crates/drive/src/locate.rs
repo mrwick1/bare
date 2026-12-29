@@ -22,7 +22,7 @@ use bare::control::Handle;
 use bare::page::Page;
 use bare_css::cascade::Styles;
 use bare_css::values::{Keyword, Property, Value as Css};
-use bare_html::dom::{Document, NodeData, NodeId};
+use bare_html::dom::{Atom, Document, NodeData, NodeId};
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -39,8 +39,16 @@ pub enum Text {
 impl Text {
     pub fn matches(&self, s: &str) -> bool {
         match self {
-            Text::Is(t) => norm(s) == norm(t),
+            Text::Is(t) => s.split_whitespace().eq(t.split_whitespace()),
             Text::Has(t) => norm(s).to_lowercase().contains(&norm(t).to_lowercase()),
+        }
+    }
+
+    /// Can a part of `s` match, where white space or an end is on both sides of the part?
+    fn within(&self, s: &str) -> bool {
+        match self {
+            Text::Is(t) => norm(s).contains(&norm(t)),
+            Text::Has(_) => self.matches(s),
         }
     }
 }
@@ -119,6 +127,8 @@ pub(crate) fn find_in(page: &mut Page, loc: &Locator, css_scope: Option<&str>, r
         return Ok(Found { shown: page.query_all(sel)?, hidden: 0 });
     }
     let roots: Option<HashSet<NodeId>> = css_scope.map(|sel| page.query_all(sel).map(|hits| hits.into_iter().map(|h| h.node).collect())).transpose()?;
+    #[cfg(test)]
+    FINDS.with(|n| n.set(n.get() + 1));
     let all = page.query_all(css.unwrap_or("*"))?;
     let list = page
         .inspect(|doc, frame| {
@@ -144,7 +154,29 @@ pub(crate) fn find_in(page: &mut Page, loc: &Locator, css_scope: Option<&str>, r
                 }
                 false
             };
-            let hits: Vec<(Handle, bool)> = all.iter().filter(|h| inside(h.node) && cx.wanted(h.node, loc)).map(|&h| (h, css.is_some() || cx.rendered(h.node))).collect();
+            // The elements that are in the text of an element that no part of matches: they cannot match, and their text is not made again.
+            let (mut missed, mut read) = (Vec::new(), Vec::new());
+            let mut wanted = |n: NodeId| {
+                let Locator::Text(t) = loc else { return cx.wanted(n, loc) };
+                if missed.get(n.index()) == Some(&true) || cx.in_head(n) {
+                    return false;
+                }
+                read.clear();
+                let text = cx.text_of(n, &mut read);
+                if t.matches(&text) {
+                    return true;
+                }
+                if !read.is_empty() && !t.within(&text) {
+                    for i in read.iter().map(|n| n.index()) {
+                        if missed.len() <= i {
+                            missed.resize(i + 1, false);
+                        }
+                        missed[i] = true;
+                    }
+                }
+                false
+            };
+            let hits: Vec<(Handle, bool)> = all.iter().filter(|h| inside(h.node) && wanted(h.node)).map(|&h| (h, css.is_some() || cx.rendered(h.node))).collect();
             if !matches!(loc, Locator::Text(_)) {
                 return hits;
             }
@@ -279,6 +311,9 @@ pub fn title(page: &mut Page) -> Option<String> {
 /// The calls of `Cx::walk` on this thread: a test counts them to see that a name does not walk the document again.
 #[cfg(test)]
 thread_local!(pub(crate) static WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+/// The searches of the page on this thread.
+#[cfg(test)]
+thread_local!(pub(crate) static FINDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 
 pub(crate) struct Cx<'a> {
     pub(crate) doc: &'a Document,
@@ -287,6 +322,8 @@ pub(crate) struct Cx<'a> {
     ids: OnceCell<HashMap<&'a str, NodeId>>,
     /// The `<label for>` elements of each tree root, by `for`, in tree order. Built per root at the first labelled control in it.
     fors: RefCell<HashMap<NodeId, Rc<HashMap<&'a str, Vec<NodeId>>>>>,
+    /// The attribute names that were asked for, with their atoms: a search asks each element for the same few names.
+    atoms: RefCell<Vec<(&'static str, Option<Atom>)>>,
 }
 
 /// The roles that take their name from the content (accname 1.2, "name from: contents").
@@ -297,11 +334,20 @@ const FROM_CONTENT: &[&str] = &[
 
 impl<'a> Cx<'a> {
     pub(crate) fn new(doc: &'a Document, styles: &'a Styles) -> Self {
-        Cx { doc, styles, ids: OnceCell::new(), fors: RefCell::default() }
+        Cx { doc, styles, ids: OnceCell::new(), fors: RefCell::default(), atoms: RefCell::default() }
     }
 
-    pub(crate) fn attr(&self, n: NodeId, name: &str) -> Option<&'a str> {
-        self.doc.find_atom(name).and_then(|a| self.doc.attr(n, a))
+    pub(crate) fn attr(&self, n: NodeId, name: &'static str) -> Option<&'a str> {
+        let mut atoms = self.atoms.borrow_mut();
+        let atom = match atoms.iter().find(|(k, _)| std::ptr::eq(*k, name)) {
+            Some(&(_, atom)) => atom,
+            None => {
+                let atom = self.doc.find_atom(name);
+                atoms.push((name, atom));
+                atom
+            }
+        };
+        self.doc.attr(n, atom?)
     }
 
     pub(crate) fn tag(&self, n: NodeId) -> &'a str {
@@ -350,12 +396,16 @@ impl<'a> Cx<'a> {
     pub(crate) fn in_head(&self, n: NodeId) -> bool {
         let mut cur = Some(n);
         while let Some(c) = cur {
-            if matches!(self.tag(c), "head" | "script" | "style" | "template" | "noscript") {
+            if self.head_tag(c) {
                 return true;
             }
             cur = self.doc.parent(c);
         }
         false
+    }
+
+    fn head_tag(&self, n: NodeId) -> bool {
+        matches!(self.tag(n), "head" | "script" | "style" | "template" | "noscript")
     }
 
     /// The role of the element: its `role` attribute (the first word), else its implicit role.
@@ -518,6 +568,11 @@ impl<'a> Cx<'a> {
 
     /// The rendered text of an element (`innerText` without its line rules), or the value of a button `<input>`.
     pub(crate) fn text(&self, n: NodeId) -> String {
+        self.text_of(n, &mut Vec::new())
+    }
+
+    /// `text`, and the elements in `n` whose own text is a part of it go to `read`.
+    fn text_of(&self, n: NodeId, read: &mut Vec<NodeId>) -> String {
         if self.tag(n) == "input" {
             return match self.input_type(n).as_str() {
                 "button" | "submit" | "reset" => self.attr(n, "value").unwrap_or("").to_string(),
@@ -525,18 +580,25 @@ impl<'a> Cx<'a> {
             };
         }
         let mut out = String::new();
-        self.text_into(n, &mut out);
+        self.text_into(n, self.in_head(n), &mut out, read);
         out
     }
 
-    fn text_into(&self, n: NodeId, out: &mut String) {
+    /// `head`: `in_head(n)`.
+    fn text_into(&self, n: NodeId, head: bool, out: &mut String, read: &mut Vec<NodeId>) {
+        // The parent of a child of the flat tree is another node when the child is in a slot or in a shadow tree.
+        let in_head = |c| self.head_tag(c) || self.doc.parent(c).is_some_and(|p| if p == n { head } else { self.in_head(p) });
         for c in self.doc.flat_children(n) {
             match self.doc.data(c) {
                 NodeData::Text(span) => out.push_str(self.doc.text(*span)),
-                NodeData::Element { .. } if self.boxed(c) && !self.in_head(c) => {
+                NodeData::Element { .. } if self.boxed(c) && !in_head(c) => {
                     out.push(' ');
-                    self.text_into(c, out);
+                    self.text_into(c, false, out, read);
                     out.push(' ');
+                    // The text of a button `<input>` is its value.
+                    if self.tag(c) != "input" {
+                        read.push(c);
+                    }
                 }
                 _ => {}
             }

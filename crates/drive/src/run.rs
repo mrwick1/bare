@@ -233,6 +233,10 @@ enum Try {
     Stop(Fail),
 }
 
+#[cfg(test)]
+#[path = "run_no_match_tests.rs"]
+mod no_match_tests;
+
 /// What the driver keeps between steps (it goes to the page thread and back).
 #[derive(Default)]
 struct Memo {
@@ -253,8 +257,40 @@ struct Memo {
     js: Option<(String, Instant, Fail)>,
     /// When the next `expect js` check may run, set when a try skipped it. An idle page does not fail the step before that time.
     js_next: Option<Instant>,
+    /// The last search that found no element that is shown: a retry on a page that did not change gives that answer again.
+    none: Option<NoMatch>,
     /// The step of now has `force`: an `aria-disabled` target is not refused.
     force: bool,
+}
+
+struct NoMatch {
+    loc: Locator,
+    /// `Page::search_key` at the search.
+    key: (usize, String, [u64; 8]),
+    hidden: usize,
+    /// What `locate::near` said, when it was asked.
+    near: Option<Option<(String, bool)>>,
+}
+
+impl Memo {
+    /// `locate::find`, and what it found last time when that was nothing and the page did not change. A selector is cheap to ask again.
+    fn find(&mut self, p: &mut Page, loc: &Locator) -> Result<locate::Found, String> {
+        let key = if matches!(loc, Locator::Css(_)) { None } else { p.search_key() };
+        if let Some(n) = self.none.as_ref().filter(|n| Some(&n.key) == key.as_ref() && n.loc == *loc) {
+            return Ok(locate::Found { shown: Vec::new(), hidden: n.hidden });
+        }
+        let found = locate::find(p, loc)?;
+        self.none = key.filter(|_| found.shown.is_empty()).map(|key| NoMatch { loc: loc.clone(), key, hidden: found.hidden, near: None });
+        Ok(found)
+    }
+
+    /// `locate::near`, after a `find` of `loc` that found nothing.
+    fn near(&mut self, p: &mut Page, loc: &Locator) -> Option<(String, bool)> {
+        match &mut self.none {
+            Some(n) => n.near.get_or_insert_with(|| locate::near(p, loc)).clone(),
+            None => locate::near(p, loc),
+        }
+    }
 }
 
 const JS_CHECK_EVERY: Duration = Duration::from_millis(100);
@@ -1467,13 +1503,13 @@ fn short(s: &str) -> String {
 }
 
 /// The elements of `loc`, with a ref resolved from the memo.
-fn found_in(p: &mut Page, m: &Memo, loc: &Locator) -> Result<locate::Found, Try> {
+fn found_in(p: &mut Page, m: &mut Memo, loc: &Locator) -> Result<locate::Found, Try> {
     if let Locator::Ref(r) = loc {
         let h = m.refs.get(*r, p.generation()).map_err(|e| Try::Stop(fail("stale_ref", e)))?;
         let shown = if p.connected(h) && p.visible_box(h).is_ok() { vec![h] } else { vec![] };
         return Ok(locate::Found { hidden: usize::from(shown.is_empty()), shown });
     }
-    locate::find(p, loc).map_err(|e| Try::Again(fail("page", e)))
+    m.find(p, loc).map_err(|e| Try::Again(fail("page", e)))
 }
 
 /// The one element that `loc` names now.
@@ -1485,7 +1521,7 @@ fn one(p: &mut Page, m: &mut Memo, loc: &Locator) -> Result<Handle, Try> {
         }
         return Ok(h);
     }
-    let found = locate::find(p, loc).map_err(|e| if e.contains("not valid") { Try::Stop(fail("not_found", e)) } else { Try::Again(fail("page", e)) })?;
+    let found = m.find(p, loc).map_err(|e| if e.contains("not valid") { Try::Stop(fail("not_found", e)) } else { Try::Again(fail("page", e)) })?;
     let key = loc.to_string();
     match found.shown.as_slice() {
         [h] => {
@@ -1496,7 +1532,7 @@ fn one(p: &mut Page, m: &mut Memo, loc: &Locator) -> Result<Handle, Try> {
             Some(&old) if old.doc == p.generation() && !p.connected(old) => Try::Again(fail("detached", format!("{loc} matched {} before; it left the document", p.describe(old)))),
             _ if found.hidden > 0 => Try::Again(fail("hidden", format!("{loc}: {} element(s) match, none is rendered (display: none, visibility: hidden or aria-hidden)", found.hidden))),
             // A rendered element with a near name: the locator is wrong, so waiting would not help.
-            _ => match locate::near(p, loc) {
+            _ => match m.near(p, loc) {
                 Some((near, true)) => Try::Stop(fail("not_found", format!("no element matches {loc}; {near}"))),
                 Some((near, false)) => Try::Again(fail("not_found", format!("no element matches {loc}; {near}"))),
                 None => Try::Again(fail("not_found", format!("no element matches {loc}"))),
