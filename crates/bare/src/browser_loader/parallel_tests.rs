@@ -307,7 +307,7 @@ fn a_slow_fetch_does_not_hold_back_the_requests_queued_after_it() {
 fn dynamic_scripts_download_together_and_run_in_order() {
     big(|| {
         let html = "<body><script>var log = [];
-            for (var i = 0; i < 12; i++) { var s = document.createElement('script'); s.src = '/s' + i + '.js'; document.head.appendChild(s) }
+            for (var i = 0; i < 12; i++) { var s = document.createElement('script'); s.src = '/s' + i + '.js'; s.async = false; document.head.appendChild(s) }
         </script>";
         let (srv, meet) = together();
         let (log, r, _) = run(html, &srv);
