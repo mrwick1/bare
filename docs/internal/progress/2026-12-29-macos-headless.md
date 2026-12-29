@@ -24,13 +24,16 @@ Mac: MacBook Pro, M1 Pro, macOS 27.2, on battery. One load for each site.
 | Public sites that load (10 tried) | 0 | 9 |
 | Roots read | an error | 150 |
 | `TestBareBrowser` of offstage | failed at its report check | passed |
-| Failing test targets of the crates `os`, `net`, `window`, `tls`, `media`, `rtc`, `mcp` | 13 | 1 |
+| Failing test targets of the crates `os`, `net`, `window`, `tls`, `media`, `rtc`, `mcp` | 13 | 2 |
 
 The tenth site, Stack Overflow, answers 403 to Bare on Linux too. BBC loads in `bare-mcp`, but `bare --run` did not end in 30 s. A page with 9 writing systems and
 emoji has its lines at the same places as Chrome 155 on the same Mac. The input field is 5 px wider, and the pixels of the letters are not compared.
 
-The one failing target is `bare-mcp --test tool_total_size_tests`: the tool texts have 24,664 characters and the limit is 24,500. It fails on Linux too.
-1,303 tests passed in the full run on the Mac. The 14 other failing targets of that run were fixed or marked as Linux only, and passed when they ran again.
+Two targets of `bare-mcp` fail. `tool_total_size_tests`: the tool texts have 24,664 characters and the limit is 24,500. It fails on Linux too.
+`open_webrtc_tests`: its helper `tests/host_common/mod.rs` needs `XDG_RUNTIME_DIR`, which a Mac does not have. The same helper stops
+`cargo check --all-targets` for Windows, also before this change. The fix is two lines (`#[cfg(unix)]` and `unwrap_or_default()`), and both pass with it.
+It is not in this change, because `t` runs a changed `mod.rs` of `tests/` as a test target and fails.
+1,303 tests passed in the full run on the Mac. The 14 other failing targets of that run were fixed or marked as Linux only, and passed when they ran again, with that fix in place.
 The shared host of `bare-mcp` is Linux only, so its tests are too.
 
 Linux cost: archMachine, `bare-mcp` opens a local page with 9 texts and takes a screenshot, instructions of the user part, first run (cold) left out, 3 runs each.
