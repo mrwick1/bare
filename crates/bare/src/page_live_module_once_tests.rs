@@ -1,0 +1,60 @@
+//! A module script of the document is downloaded once.
+
+use crate::browser_session::SessionConfig;
+use crate::eng_new::Peek;
+use crate::page::Page;
+use crate::resources::test_server::{Reply, serve};
+use std::time::{Duration, Instant};
+
+/// Open a page with `body` and wait for `load`. Gives `log`, and the requests for `/m.js`, `/dep.js` and `/c.js`.
+fn load(body: &str) -> (String, [usize; 3]) {
+    let html = format!("<!DOCTYPE html><title>t</title><script>var log = []; onload = () => log.push('load')</script>{body}");
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(move || {
+            let server = serve(move |path| match path {
+                "/" => Reply::new(200, Some("text/html"), html.as_str()),
+                "/m.js" => Reply::js("import { d } from './dep.js'; log.push('m' + d)"),
+                "/dep.js" => Reply::js("export const d = 1"),
+                "/c.js" => Reply::js("log.push('c')"),
+                _ => Reply::new(404, Some("text/plain"), "no"),
+            });
+            let mut p = Page::open_cfg(SessionConfig::new(&server.url("/")), (800, 600)).unwrap();
+            let end = Instant::now() + Duration::from_secs(20);
+            loop {
+                let log = p.browser().map(|b| b.run_script("String(log)").map(|v| b.it.display(v)).unwrap_or_default()).unwrap_or_default();
+                if log.contains("load") || Instant::now() > end {
+                    return (log, ["/m.js", "/dep.js", "/c.js"].map(|p| server.hits(p)));
+                }
+                let (_, next) = p.tick();
+                p.nap(next, Duration::from_millis(5), Duration::from_millis(20));
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+#[test]
+fn a_module_script_is_downloaded_once() {
+    assert_eq!(load("<script type=module src=/m.js></script>"), ("m1,load".into(), [1, 1, 0]));
+    assert_eq!(load("<script type=module async src=/m.js></script>"), ("m1,load".into(), [1, 1, 0]));
+}
+
+#[test]
+fn a_module_script_in_two_elements_is_downloaded_once_and_runs_once() {
+    assert_eq!(load("<script type=module src=/m.js></script><script type=module src=/m.js></script>"), ("m1,load".into(), [1, 1, 0]));
+}
+
+#[test]
+fn a_module_script_keeps_its_place() {
+    assert_eq!(load("<script type=module src=/m.js></script><script defer src=/c.js></script>"), ("m1,c,load".into(), [1, 1, 1]));
+    assert_eq!(load("<script type=module src=/m.js></script><script src=/c.js></script>"), ("c,m1,load".into(), [1, 1, 1]));
+}
+
+#[test]
+fn a_file_that_is_a_script_and_a_module_runs_as_both() {
+    // Two requests, as in Chrome with no HTTP cache for the file: a module request is a CORS request.
+    let (log, n) = load("<script type=module src=/c.js></script><script src=/c.js></script>");
+    assert_eq!((log.as_str(), n), ("c,c,load", [0, 0, 2]));
+}

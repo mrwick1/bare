@@ -1707,9 +1707,9 @@ impl<E: Eng> Run<'_, E> {
         if !self.split || self.cache[t].is_some() || self.dom.scripts.preloads.borrow().has_script(&self.disc.targets[t].url) {
             return false;
         }
-        let u = &self.disc.targets[t].url;
-        let url = Url { scheme: u.scheme, host: u.host.clone(), port: u.port, path: u.path.clone() };
-        self.on_the_way(Expect::Script, &url, usize::MAX)
+        let resources::Target { expect, url: u } = &self.disc.targets[t];
+        let (expect, url) = (*expect, Url { scheme: u.scheme, host: u.host.clone(), port: u.port, path: u.path.clone() });
+        self.on_the_way(expect, &url, usize::MAX)
     }
 
     /// The run ends: keep the downloads (live) and the place of a split document that has not loaded, and give the result.
