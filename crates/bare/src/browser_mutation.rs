@@ -39,7 +39,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-const MAX_OBSERVERS: usize = 1024;
+const MAX_OBSERVERS: usize = 1 << 16;
 const MAX_REGS: usize = 1 << 14;
 const MAX_RECORDS: usize = 1 << 16;
 
