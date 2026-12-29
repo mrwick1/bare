@@ -734,6 +734,10 @@ impl Client {
     /// A request that is not safe went through: the stored replies of its URL are old (RFC 9111 section 4.4), also those of CORS requests
     /// of the same origin.
     fn forget_all(&self, url: &Url, plan: &Plan) {
+        // A page that only posts pays for no key.
+        if self.cache.lock().unwrap().map.is_empty() && self.disk(&url.host).is_none() {
+            return;
+        }
         self.forget(&cache_key(url));
         if let Some(origin) = plan.origin() {
             for kind in ["cors", "anonymous"] {
