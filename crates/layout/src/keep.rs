@@ -95,6 +95,8 @@ pub struct Kept {
     height: f32,
     /// The version of the web faces that the layout was made with (`web::version`): a face that loaded changes every width of its text.
     fonts: u32,
+    /// `Document::pseudo_texts` at the layout.
+    texts: u64,
     /// How many fragments the layout copied from the last one.
     reused: usize,
     /// Memory for the fragments of the next layout (`recycle`).
@@ -132,6 +134,11 @@ impl Kept {
     /// The size of the window of the layout that made this.
     pub fn viewport(&self) -> (f32, f32) {
         self.viewport
+    }
+
+    /// `Document::pseudo_texts` at the layout that made this: the text of each box of `Document::pseudo_since` is another one now.
+    pub fn texts(&self) -> u64 {
+        self.texts
     }
 
     /// How many fragments the layout that made this copied from the one before it.
@@ -218,7 +225,7 @@ impl<'a> Keep<'a> {
     }
 
     /// The end of the layout: keep the fragments before `absolute`, and the offsets and scrollbars.
-    pub(crate) fn finish(mut self, out: &[Fragment], rel: &Fast<(f32, f32)>, bars: &Fast<crate::fragment::Bars>, lines: &crate::Lines, height: f32) -> Kept {
+    pub(crate) fn finish(mut self, out: &[Fragment], rel: &Fast<(f32, f32)>, bars: &Fast<crate::fragment::Bars>, lines: &crate::Lines, height: f32, texts: u64) -> Kept {
         let mut buf = self.old.take().map_or(std::mem::take(&mut self.spare), |o| o.0);
         buf.clear();
         buf.extend_from_slice(out);
@@ -227,6 +234,7 @@ impl<'a> Keep<'a> {
         self.kept.bars.clone_from(bars);
         self.kept.lines.clone_from(lines);
         self.kept.height = height;
+        self.kept.texts = texts;
         self.kept.find_items();
         self.kept
     }

@@ -261,7 +261,7 @@ fn layout_with<'a>(doc: &'a Document, styles: &'a Styles, viewport: (f32, f32), 
     if cx.statics > 0 {
         fragment::drop_statics(&mut cx.out);
     }
-    let kept = cx.keep.take().map(|k| k.finish(&cx.out, &cx.rel, &cx.bars, &cx.lines, height));
+    let kept = cx.keep.take().map(|k| k.finish(&cx.out, &cx.rel, &cx.bars, &cx.lines, height, doc.pseudo_texts()));
     placed(cx, viewport, height, kept)
 }
 

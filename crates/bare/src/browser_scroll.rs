@@ -433,9 +433,7 @@ impl<E: Eng> Dom<E> {
         };
         let t0 = crate::force::start();
         // A `::before` or `::after` can have a style with a new number.
-        if let Ok(mut doc) = self.doc.try_borrow_mut() {
-            bare_css::generated::sync(&mut doc, styles);
-        }
+        self.sync_generated(styles);
         let doc = self.doc.borrow();
         let mut layout = bare_layout::layout_moved(&doc, styles, kept);
         it.charge_o(layout.fragments.len() as u64 + 1)?;
@@ -487,7 +485,11 @@ impl<E: Eng> Dom<E> {
             // the ones of the last layout, if that kept any and nothing far from a change reads it.
             Some((log, lay)) if !self.reads_far(styles) => {
                 let mut kept = Rc::try_unwrap(lay).ok().and_then(|mut l| l.layout.take_kept());
-                let dirty = kept.as_ref().map(|_| crate::browser_ui::dirty_boxes(&self.doc.borrow(), styles, &log.marks, &log.moved));
+                let mut moved = log.moved;
+                if let Some(k) = &kept {
+                    self.moved_texts(styles, k, &mut moved);
+                }
+                let dirty = kept.as_ref().map(|_| crate::browser_ui::dirty_boxes(&self.doc.borrow(), styles, &log.marks, &moved));
                 // A change that no box is known for: all is laid out again.
                 let dirty = dirty.filter(|d| !d.is_empty());
                 self.layout_areas(it, styles, Some((kept.take(), dirty.as_deref())))?
@@ -499,8 +501,29 @@ impl<E: Eng> Dom<E> {
         Ok(lay)
     }
 
-    /// Can a change move a box that is not above or in the changed one? A counter or a quote counts the boxes before it, `attr()` reads the attribute
-    /// in the layout, and `::first-letter` and `::first-line` go to another block when the first one leaves.
+    /// The `::before` and `::after` nodes of `styles`, unless `moved_texts` made them just now.
+    pub(crate) fn sync_generated(&self, styles: &Styles) {
+        if !self.geometry.synced.take()
+            && let Ok(mut doc) = self.doc.try_borrow_mut()
+        {
+            bare_css::generated::sync(&mut doc, styles);
+        }
+    }
+
+    /// Add the elements that have a `::before` or `::after` with another text than in the layout that made `kept` to `moved`. A counter or a quote counts the boxes
+    /// before it, and `attr()` reads an attribute, so no change names these boxes.
+    pub(crate) fn moved_texts(&self, styles: &Styles, kept: &Kept, moved: &mut Vec<NodeId>) {
+        if bare_css::generated::reads_text(styles)
+            && let Ok(mut doc) = self.doc.try_borrow_mut()
+        {
+            bare_css::generated::sync(&mut doc, styles);
+            self.geometry.synced.set(true);
+            moved.extend(doc.pseudo_since(kept.texts()));
+        }
+    }
+
+    /// Can a change move a box that is not above or in the changed one? `::first-letter` and `::first-line` go to another block when the first
+    /// one leaves.
     fn reads_far(&self, styles: &Styles) -> bool {
         bare_css::generated::reads_far(styles) || self.font_rules().is_none_or(|r| r.has_first_line())
     }
