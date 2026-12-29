@@ -487,6 +487,8 @@ pub struct Document {
     more_docs: bool,
     // The `::before` and `::after` nodes of each element that has one, by `NodeId::index` of the element (`pseudo.rs`).
     pseudo_of: HashMap<u32, [Option<pseudo::Gen>; 2], BuildHasherDefault<Fnv>>,
+    /// How many times the text of a pseudo node changed.
+    pseudo_texts: u64,
     // The way back: the element and the side (`0` before, `1` after) of each `::before` and `::after` node.
     pseudo_hosts: HashMap<u32, (NodeId, u8), BuildHasherDefault<Fnv>>,
     // The contents of each HTML `template` that has any, by `NodeId::index` of the template: a fragment node that is not a child of the template.
@@ -1284,6 +1286,7 @@ impl Document {
             template_content: HashMap::default(),
             more_docs: false,
             pseudo_of: HashMap::default(),
+            pseudo_texts: 0,
             pseudo_hosts: HashMap::default(),
             watcher: None,
             custom: HashMap::default(),

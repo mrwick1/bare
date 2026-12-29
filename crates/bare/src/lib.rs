@@ -788,6 +788,8 @@ mod browser_sheet_list_tests;
 #[cfg(test)]
 mod browser_sheet_growth_tests;
 #[cfg(test)]
+mod browser_far_text_tests;
+#[cfg(test)]
 mod browser_finds_tests;
 #[cfg(test)]
 mod browser_nodelist_tree_tests;

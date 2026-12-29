@@ -17,6 +17,8 @@ pub(super) struct Gen {
     node: NodeId,
     /// Does a style show it now?
     shown: bool,
+    /// `Document::pseudo_texts` when its text changed last.
+    at: u64,
 }
 
 /// The names of the pseudo nodes, by side.
@@ -79,6 +81,8 @@ impl Document {
                 && self.text(span) != text
             {
                 self.nodes[t.index()].data = NodeData::Text(self.push_text(text));
+                self.pseudo_texts += 1;
+                self.pseudo_of.get_mut(&key).and_then(|p| p[which as usize].as_mut()).expect("found").at = self.pseudo_texts;
             }
             return node;
         }
@@ -87,9 +91,20 @@ impl Document {
         self.nodes[t.index()].parent = Some(node);
         self.nodes[node.index()].first_child = Some(t);
         self.nodes[node.index()].last_child = Some(t);
-        self.pseudo_of.entry(key).or_default()[which as usize] = Some(Gen { node, shown: true });
+        self.pseudo_of.entry(key).or_default()[which as usize] = Some(Gen { node, shown: true, at: 0 });
         self.pseudo_hosts.insert(node.index() as u32, (el, which));
         node
+    }
+
+    /// How many times the text of a pseudo node changed.
+    pub fn pseudo_texts(&self) -> u64 {
+        self.pseudo_texts
+    }
+
+    /// The elements with a pseudo node that has another text than when `pseudo_texts` gave `then`.
+    pub fn pseudo_since(&self, then: u64) -> impl Iterator<Item = NodeId> + '_ {
+        let all = (then != self.pseudo_texts).then_some(&self.pseudo_of);
+        all.into_iter().flatten().filter(move |(_, p)| p.iter().flatten().any(|g| g.at > then)).map(|(&el, _)| NodeId::from_index(el as usize))
     }
 
     /// Hide the pseudo node of `el` on side `which`. It stays for the next `show_pseudo`.
