@@ -784,8 +784,8 @@ fn a_data_state_toggle_needs_no_full_cascade() {
     assert_eq!(n(&mut b, "var t = document.getElementById('t'); getComputedStyle(t).color"), ("rgb(0, 0, 0)".into(), 1, 0));
     assert_eq!(n(&mut b, "t.dataset.state = 'open'; getComputedStyle(t).color"), ("rgb(255, 0, 0)".into(), 1, 1));
     assert_eq!(n(&mut b, "t.disabled = true; getComputedStyle(t).opacity"), ("0.5".into(), 1, 2));
-    // The type of a button can change the default button of its form, another element: a full cascade.
-    assert_eq!(n(&mut b, "t.type = 'reset'; getComputedStyle(t).color"), ("rgb(255, 0, 0)".into(), 2, 2));
+    // The type of a button can change the default button of its form, another element: a restyle of the form.
+    assert_eq!(n(&mut b, "t.type = 'reset'; getComputedStyle(t).color"), ("rgb(255, 0, 0)".into(), 1, 3));
 }
 
 #[test]
