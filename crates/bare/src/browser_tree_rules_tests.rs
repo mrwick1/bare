@@ -26,7 +26,7 @@ impl Rng {
 }
 
 /// `B` in a text stands for a long comment: the sheet is then big enough for rules of its own (`UNIT_FROM`).
-const SHEETS: [&str; 13] = [
+const SHEETS: [&str; 14] = [
     "B p { color: red } .a { width: 11px } :host { margin-top: 1px }",
     "B p { color: blue } :host { height: 7px } ::slotted(i) { color: red }",
     "B .a { color: green; width: 12px } p::before { content: 'x'; color: red } x-i::part(q) { color: blue }",
@@ -39,9 +39,10 @@ const SHEETS: [&str; 13] = [
     "p.a { color: red } p.b { color: blue } p { height: 2px } p::before { content: 'y'; color: lime }",
     "p { color: revert-layer } @layer z { p { width: 3px !important } }",
     "@property --z { syntax: '*'; inherits: true } :host { --z: 8px } p { width: var(--z) }",
+    "@property --z { syntax: '<length>'; inherits: false; initial-value: 4px } p { width: var(--z) }",
     "",
 ];
-const PAGE: [&str; 5] = ["x-a { color: olive }", "B x-a::part(q) { color: navy } i { width: 6px }", "@layer m { x-a { height: 9px } }", "body > x-a:first-child { width: 77px }", "B x-a { height: 8px } p { color: gold }"];
+const PAGE: [&str; 7] = ["x-a { color: olive }", "B x-a::part(q) { color: navy } i { width: 6px }", "@layer m { x-a { height: 9px } }", "body > x-a:first-child { width: 77px }", "B x-a { height: 8px } p { color: gold }", "x-a { margin-top: var(--z) }", "@property --z { syntax: '<length>'; inherits: false; initial-value: 21px }"];
 
 fn random_page(seed: u64) -> String {
     let mut r = Rng(seed.wrapping_mul(2685821657736338717).wrapping_add(88172645463325252));

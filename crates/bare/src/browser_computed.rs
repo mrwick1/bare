@@ -445,6 +445,9 @@ fn update_rules(doc: &mut bare_html::dom::Document, old: Built, parts: &[PlanPar
     }
     if !had.is_empty() || !lists.is_empty() {
         trees.extend(add_trees(doc, &mut rules, &lists, &had));
+        if rules.tree_registers() {
+            return None;
+        }
     }
     Some(rules)
 }

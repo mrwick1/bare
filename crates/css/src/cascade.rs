@@ -1507,6 +1507,11 @@ impl RuleSet {
         (self.page.len(), self.source)
     }
 
+    /// Does a sheet of a shadow tree have something that every element can read?
+    pub fn tree_registers(&self) -> bool {
+        self.inner.iter().any(|&s| self.sheets[s as usize].registers)
+    }
+
     /// Keep a copy of the text of a sheet, and parse it without reading the blocks of its rules (`ensure` reads them).
     fn parse_sheet<'t>(&mut self, text: &'t str) -> Vec<Rule<'t>> {
         self.source = self.sources.len() as u32;
@@ -1725,8 +1730,11 @@ impl RuleSet {
                     continue;
                 }
                 // `@property --x { syntax; inherits; initial-value }` goes in `registered`. It adds no rule: `var::Sets` reads it when a value
-                // is looked up. A later `@property` of the same name wins. Types are not checked.
+                // is looked up. A later `@property` of the same name wins. Types are not checked. One in a shadow tree does nothing, as in Chrome.
                 Rule::At(at) if &*at.name == "property" => {
+                    if scope != 0 {
+                        continue;
+                    }
                     self.sheets[self.source as usize].registers = true;
                     let AtBody::Declarations(ds) = &at.body else { continue };
                     let name = at.prelude.trim();
