@@ -656,13 +656,14 @@ impl Page {
         images.lazy_seen = (*epoch, s);
     }
 
-    /// Make a frame, and queue the lazy pictures near the window. Gives whether pictures are on their way.
+    /// Make a frame, and queue the lazy pictures near the window. Gives whether there was one.
     pub(crate) fn load_near(&mut self) -> bool {
+        let waited = self.images.lazy.len();
         self.images.lazy_new = false;
         self.images.lazy_seen = (u64::MAX, self.source.browser().map(|b| b.scroll().clone()).unwrap_or_default());
         self.frame_now();
         self.lazy_step(None);
-        self.images.pending()
+        self.images.lazy.len() < waited
     }
 
     /// Ask for the lazy pictures between `top` and `bottom` (window coordinates): a capture will show that part of the page. Gives whether pictures
