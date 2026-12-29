@@ -60,7 +60,9 @@ fn a_restyle_adds_and_removes_the_boxes() {
     let mut step = |doc: &mut Document, change: &dyn Fn(&mut Document)| {
         change(doc);
         let mut roots = Vec::new();
-        assert!(doc.take_damage(DAMAGE_FRAME).unwrap().into_iter().all(|m| rules.roots(doc, m, &mut roots)));
+        let marks = doc.take_damage(DAMAGE_FRAME).unwrap();
+        rules.place_roots(doc, &marks, &mut roots);
+        assert!(marks.into_iter().all(|m| rules.roots(doc, m, &mut roots)));
         let mut changed = Vec::new();
         assert!(rules.restyle(doc, &mut st, &roots, &mut changed));
         (st.generated(t, AFTER).is_some(), changed.iter().any(|c| c.0 == t))

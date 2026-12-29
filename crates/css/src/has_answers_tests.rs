@@ -27,6 +27,7 @@ fn styled(css: &str, edit: impl FnOnce(&mut Document)) -> u64 {
     let marks = doc.take_damage(DAMAGE_FRAME).unwrap();
     let mut roots = Vec::new();
     assert!(marks.iter().all(|&m| rules.roots(&doc, m, &mut roots)));
+    rules.place_roots(&doc, &marks, &mut roots);
     assert!(rules.has_roots(&doc, &mut styles, &marks, &[], &mut roots));
     let before = rules.styled_elements();
     assert!(rules.restyle(&doc, &mut styles, &roots, &mut Vec::new()));

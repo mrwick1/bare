@@ -185,7 +185,7 @@ impl HasNames {
         }
         match mark {
             Mark::Link { parent, node } => self.reads_link(doc, parent, node, true),
-            Mark::Unlink { parent, node } => self.reads_link(doc, parent, node, false),
+            Mark::Unlink { parent, node, .. } => self.reads_link(doc, parent, node, false),
             Mark::Text { node } => doc.parent(node).is_some_and(|p| self.reads_text(doc, p)),
             Mark::Ui { .. } => self.form || self.ring,
             // No selector in an argument reads a picture or the size of a container.

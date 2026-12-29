@@ -1502,7 +1502,7 @@ fn restyle_marks<E: Eng>(it: &mut E::Vm, rules: &RuleSet, doc: &bare_html::dom::
     let mut roots = Vec::new();
     for &m in marks {
         let touched = match m {
-            Mark::Link { parent, node } | Mark::Unlink { parent, node } => {
+            Mark::Link { parent, node } | Mark::Unlink { parent, node, .. } => {
                 sheet(parent) || {
                     let mut stack = vec![node];
                     let mut found = false;
@@ -1523,6 +1523,7 @@ fn restyle_marks<E: Eng>(it: &mut E::Vm, rules: &RuleSet, doc: &bare_html::dom::
         }
     }
     use bare_css::selector::{USES_ACTIVE, USES_FOCUS, USES_HOVER};
+    rules.place_roots(doc, marks, &mut roots);
     if !rules.has_roots(doc, styles, marks, &[(USES_HOVER, &old[0], &new[0]), (USES_ACTIVE, &old[1], &new[1]), (USES_FOCUS, &old[2], &new[2])], &mut roots) {
         return Ok(None);
     }
