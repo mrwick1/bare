@@ -56,7 +56,8 @@
 //!   script (or a subtree that holds one), and setting `src` on a connected script that has not started, "prepares" it once.
 //!   The element is marked started, so removing and inserting it again runs nothing. `src`, `type` and the inline text are
 //!   read at that moment. An empty `src` or one that does not resolve to http(s) queues an `error` event.
-//! - External dynamic scripts are tasks, in the order of insertion (all are `async`; the "force async" flag is not modelled).
+//! - External dynamic scripts are tasks. Each runs when its download is in, so a slow one holds no other (of those that are in, the first
+//!   inserted runs first). Scripts with `async = false` run in the order of insertion. The `async` property gives only the attribute.
 //!   Inline dynamic scripts cannot run inside `appendChild` (the engine does not nest scripts). They run before the next
 //!   microtask job (`Host::between_jobs`), so a promise continuation of the inserting code sees what they define. Code after
 //!   `appendChild` in the same job still runs first. A script that throws is reported and the run goes on.
@@ -290,7 +291,8 @@ pub struct Intercept {
 // ---------------------------------------------------------------------------------------------- host state
 
 enum Ext {
-    Fetch(NodeId, Url),
+    /// With its key in `Net::started`.
+    Fetch(NodeId, resources::Target, String),
     /// `src` is empty or does not resolve: an `error` event.
     Fail(NodeId),
     /// `src` is a `blob:` URL of the Blob URL store: its text, or the reason it cannot be read. It runs in its turn, with no download.
@@ -314,7 +316,10 @@ pub(crate) struct Scripts<E: Eng> {
     pub(crate) base: RefCell<Option<String>>,
     started: RefCell<HashSet<NodeId>>,
     inline: RefCell<VecDeque<(NodeId, String)>>,
-    external: RefCell<VecDeque<Ext>>,
+    /// With `true`: a script with `async = false`. Such scripts run in the order of insertion. Any other one runs when it is in.
+    external: RefCell<VecDeque<(Ext, bool)>>,
+    /// The scripts whose `async` a script set to false: the "force async" flag of the element is off.
+    unforced: RefCell<HashSet<NodeId>>,
     pending_bytes: Cell<usize>,
     /// The most bytes of pending inline text (`PageLimits::max_pending_script_bytes`).
     caps: Cell<usize>,
@@ -340,6 +345,26 @@ pub(crate) struct Scripts<E: Eng> {
     parse: RefCell<Option<Box<Parse>>>,
 }
 
+impl<E: Eng> Scripts<E> {
+    /// The place in `external` of the script that can run now: the first one whose download is in (`net` has the downloads), but no
+    /// `async = false` script before an earlier one. The first one of the queue also when its download has not started: it starts then.
+    fn next_external(&self, net: Option<&Net>) -> Option<usize> {
+        let mut held = false;
+        self.external.borrow().iter().enumerate().position(|(i, (e, ordered))| {
+            if *ordered && std::mem::replace(&mut held, true) {
+                return false;
+            }
+            match e {
+                Ext::Fail(_) | Ext::Text(..) => true,
+                Ext::Fetch(_, t, key) => match net.and_then(|n| n.started.get(key)) {
+                    Some(t) => t.done(),
+                    None => i == 0 || self.preloads.borrow().has_script(&t.url),
+                },
+            }
+        })
+    }
+}
+
 impl<E: Eng> Dom<E> {
     /// Scripts that wait to run (inline and external dynamic scripts).
     pub(crate) fn scripts_queued(&self) -> usize {
@@ -352,8 +377,8 @@ impl<E: Eng> Dom<E> {
         let st = self.st.borrow();
         let mut keep = |n: &NodeId| out.extend(st.wrapper(*n).map(E::obj_raw));
         s.inline.borrow().iter().for_each(|(n, _)| keep(n));
-        s.external.borrow().iter().for_each(|e| match e {
-            Ext::Fetch(n, _) | Ext::Fail(n) | Ext::Text(n, _) => keep(n),
+        s.external.borrow().iter().for_each(|(e, _)| match e {
+            Ext::Fetch(n, ..) | Ext::Fail(n) | Ext::Text(n, _) => keep(n),
         });
         s.current.get().iter().for_each(keep);
     }
@@ -486,7 +511,7 @@ impl<E: Eng> Dom<E> {
             return Ok(());
         }
         let mut is_module = false;
-        let (src, text) = {
+        let (src, text, has_async) = {
             let doc = self.doc.borrow();
             let attr = |n: &str| doc.find_atom(n).and_then(|a| doc.attr(el, a));
             match attr("type").map(|t| t.trim_matches(WS)) {
@@ -499,8 +524,8 @@ impl<E: Eng> Dom<E> {
                 return Ok(());
             }
             match attr("src") {
-                Some(src) => (Some(src.to_string()), String::new()),
-                None => (None, resources::inline_source(&doc, el).into_owned()),
+                Some(src) => (Some(src.to_string()), String::new(), attr("async").is_some()),
+                None => (None, resources::inline_source(&doc, el).into_owned(), false),
             }
         };
         if is_module {
@@ -510,16 +535,22 @@ impl<E: Eng> Dom<E> {
         match src {
             Some(src) => {
                 s.started.borrow_mut().insert(el);
+                let ordered = !has_async && s.unforced.borrow().contains(&el);
                 let raw = src.trim_matches(WS);
                 if crate::browser_web::is_blob_url(raw) {
-                    s.external.borrow_mut().push_back(if is_module { Ext::Fail(el) } else { Ext::Text(el, self.blob_script(raw, max_bytes)) });
+                    s.external.borrow_mut().push_back((if is_module { Ext::Fail(el) } else { Ext::Text(el, self.blob_script(raw, max_bytes)) }, ordered));
                     return Ok(());
                 }
                 let url = crate::browser_elements::base(self).filter(|_| !raw.is_empty()).and_then(|b| b.u.join(raw).ok());
-                s.external.borrow_mut().push_back(match url {
-                    Some(u) => Ext::Fetch(el, u),
+                let ext = match url {
+                    Some(url) => {
+                        let expect = if is_module { Expect::Module } else { Expect::Script };
+                        let key = Net::key(expect, &url);
+                        Ext::Fetch(el, resources::Target { expect, url }, key)
+                    }
                     None => Ext::Fail(el),
-                });
+                };
+                s.external.borrow_mut().push_back((ext, ordered));
             }
             None if text.is_empty() => {}
             None => {
@@ -613,6 +644,11 @@ fn script_async<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: A
 }
 
 fn set_script_async<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let n = d.el_s(s, this)?;
+    let on = arg_s::<E>(s, a, 0);
+    if !s.to_boolean(on) {
+        d.scripts.unforced.borrow_mut().insert(n);
+    }
     set_flag(d, s, this, a, "async")
 }
 
@@ -1008,10 +1044,7 @@ impl<E: Eng> Browser<E> {
             return Some(true);
         }
         let net = s.net.borrow();
-        let script = s.external.borrow().front().map(|e| match e {
-            Ext::Fail(_) | Ext::Text(..) => true,
-            Ext::Fetch(_, u) => net.as_ref().and_then(|n| n.started.get(&Net::key(Expect::Script, u))).is_none_or(|t| t.done()),
-        });
+        let script = (!s.external.borrow().is_empty()).then(|| s.next_external(net.as_deref()).is_some());
         // The sheets, preloads and parsed scripts that a turn did not wait for: is one of them in?
         let waits = net.as_ref().filter(|n| !n.waits.is_empty()).map(|n| n.waits.iter().any(|k| n.started.get(k).is_none_or(|t| t.done())));
         // A split document goes on at once, unless it stopped for a download, or ran every task it had (`rounds`: then a download of a
@@ -1047,19 +1080,19 @@ impl<E: Eng> Browser<E> {
         let loaded = self.loaded();
         let net = s.net.borrow();
         if let Some(n) = net.as_ref() {
-            // The script that runs next, if it waits for its download.
-            let next = s.external.borrow().front().and_then(|e| if let Ext::Fetch(_, u) = e { Some(Net::key(Expect::Script, u)) } else { None });
+            let external = s.external.borrow();
+            let script = |k: &String| external.iter().any(|(e, _)| matches!(e, Ext::Fetch(_, _, key) if key == k));
             for (k, t) in &n.started {
                 if t.done() {
                     continue;
                 }
                 let (what, url) = k.split_once(' ').unwrap_or(("", k));
                 let kind = match what {
-                    "Script" => "script",
+                    "Script" | "Module" => "script",
                     "Style" => "stylesheet",
                     _ => "preload",
                 };
-                let holds = n.waits.contains(k) || next.as_ref() == Some(k) || (!loaded && !n.hints.contains(k));
+                let holds = n.waits.contains(k) || script(k) || (!loaded && !n.hints.contains(k));
                 let age = n.born.get(k).map_or(Duration::ZERO, |b| b.elapsed());
                 out.push(crate::page::Waiting { kind, method: "GET", url: url.to_string(), age, holds, state: "" });
             }
@@ -1566,20 +1599,26 @@ impl<E: Eng> Run<'_, E> {
     /// One queued dynamic external script. Gives false when none is queued.
     fn run_dynamic(&mut self) -> Result<bool, Stop> {
         self.prefetch();
-        if self.live_now() && self.live_wait() {
-            return Ok(false);
+        let live = self.live_now();
+        if live {
+            self.start_dynamic();
         }
-        let next = self.dom.scripts.external.borrow_mut().pop_front();
-        let Some(next) = next else { return Ok(false) };
+        let at = match self.dom.scripts.next_external(Some(&self.net)) {
+            Some(i) => i,
+            // It waits in the queue for a later turn.
+            None if live => return Ok(false),
+            None => 0,
+        };
+        let next = self.dom.scripts.external.borrow_mut().remove(at);
+        let Some((next, _)) = next else { return Ok(false) };
         self.budget()?;
         self.feed_if_ran()?;
         match next {
             Ext::Fail(node) => self.finish_external(node, "dynamic script", "", Err("empty or bad src".into()))?,
             Ext::Text(node, text) => self.finish_external(node, "blob script", "<anonymous>", text)?,
-            Ext::Fetch(node, url) => {
-                let what = label(&url);
-                let module = self.dom.scripts.modules.borrow().nodes.contains(&node);
-                let target = resources::Target { expect: if module { Expect::Module } else { Expect::Script }, url };
+            Ext::Fetch(node, target, _) => {
+                let what = label(&target.url);
+                let module = target.expect == Expect::Module;
                 let preloaded = if module && self.net.client.has_embedder_policy() { None }
                     else { self.dom.scripts.preloads.borrow_mut().take_script(&target.url) };
                 let text = match preloaded {
@@ -1591,7 +1630,7 @@ impl<E: Eng> Run<'_, E> {
                         r
                     }
                 };
-                if self.dom.scripts.modules.borrow().nodes.contains(&node) {
+                if module {
                     self.finish_module(node, &what, &target.url, text, true)?;
                     self.after_js()?;
                 } else {
@@ -1602,8 +1641,6 @@ impl<E: Eng> Run<'_, E> {
         Ok(true)
     }
 
-    /// Live, after `load`: start the downloads of the queued dynamic scripts, and say whether the first one is still on its way. Then it
-    /// waits in the queue for a later turn, and the scripts after it too (they run in the order of the queue).
     /// One turn for each child page. Its tasks count in the budget of this page, its `load` events go to the iframe elements.
     fn kids_round(&mut self, advance: bool, wait: bool) -> Result<usize, Stop> {
         self.budget()?;
@@ -1620,23 +1657,17 @@ impl<E: Eng> Run<'_, E> {
         Ok(n)
     }
 
-    fn live_wait(&mut self) -> bool {
+    /// Live: start the downloads of the queued dynamic scripts.
+    fn start_dynamic(&mut self) {
         let kept = self.kept();
-        let first = {
-            let (ext, pre) = (self.dom.scripts.external.borrow(), self.dom.scripts.preloads.borrow());
-            let mut room = self.lim.resources.max_fetches.saturating_sub(self.res.fetches);
-            for e in ext.iter().take(WINDOW) {
-                if let Ext::Fetch(_, u) = e && room > 0 && !pre.has_script(u) && !(self.https_only && u.scheme == bare_url::Scheme::Http) {
-                    room -= 1;
-                    self.net.start_with(Expect::Script, u, &self.lim.resources, self.deadline, kept);
-                }
+        let (ext, pre) = (self.dom.scripts.external.borrow(), self.dom.scripts.preloads.borrow());
+        let mut room = self.lim.resources.max_fetches.saturating_sub(self.res.fetches);
+        for (e, _) in ext.iter().take(WINDOW) {
+            if let Ext::Fetch(_, t, key) = e && room > 0 && !self.net.started.contains_key(key) && !pre.has_script(&t.url) && !(self.https_only && t.url.scheme == bare_url::Scheme::Http) {
+                room -= 1;
+                self.net.start_with(t.expect, &t.url, &self.lim.resources, self.deadline, kept);
             }
-            match ext.front() {
-                Some(Ext::Fetch(_, u)) => Some(Net::key(Expect::Script, u)),
-                _ => None,
-            }
-        };
-        first.is_some_and(|k| self.net.started.get(&k).is_some_and(|t| !t.done()))
+        }
     }
 
     /// Live: the slice of the turn is used up. A turn first runs one task or one round, whatever it spent before (a style pass of a large
@@ -1772,9 +1803,9 @@ impl<E: Eng> Run<'_, E> {
         }
         let preloads = self.dom.scripts.preloads.borrow();
         let external = self.dom.scripts.external.borrow();
-        for e in external.iter().take(WINDOW) {
-            if let Ext::Fetch(_, u) = e && todo.len() < room && allowed(self.https_only, u) && !preloads.has_script(u) {
-                todo.push((Expect::Script, u, false));
+        for (e, _) in external.iter().take(WINDOW) {
+            if let Ext::Fetch(_, t, key) = e && todo.len() < room && !self.net.started.contains_key(key) && allowed(self.https_only, &t.url) && !preloads.has_script(&t.url) {
+                todo.push((t.expect, &t.url, false));
             }
         }
         // The modules that `<link rel=modulepreload>` names: the page imports them later, one level of the graph at a time. Each waits in
@@ -2249,8 +2280,8 @@ pub(crate) fn held<E: Eng>(d: &Dom<E>, out: &mut Vec<NodeId>) {
     out.extend(s.current.get());
     out.extend(s.write_anchor.get().into_iter().flat_map(|(a, b, c)| [Some(a), b, c]).flatten());
     out.extend(s.inline.borrow().iter().map(|(n, _)| *n));
-    out.extend(s.external.borrow().iter().map(|e| match e {
-        Ext::Fetch(n, _) | Ext::Fail(n) | Ext::Text(n, _) => *n,
+    out.extend(s.external.borrow().iter().map(|(e, _)| match e {
+        Ext::Fetch(n, ..) | Ext::Fail(n) | Ext::Text(n, _) => *n,
     }));
 }
 
@@ -2258,6 +2289,7 @@ pub(crate) fn held<E: Eng>(d: &Dom<E>, out: &mut Vec<NodeId>) {
 pub(crate) fn forget<E: Eng>(d: &Dom<E>, gone: &dyn Fn(NodeId) -> bool) {
     let s = &d.scripts;
     s.started.borrow_mut().retain(|&n| !gone(n));
+    s.unforced.borrow_mut().retain(|&n| !gone(n));
     s.handlers.borrow_mut().retain(|&(n, _), _| !gone(n));
     s.modules.borrow_mut().nodes.retain(|&n| !gone(n));
     s.preloads.borrow_mut().forget(gone);
