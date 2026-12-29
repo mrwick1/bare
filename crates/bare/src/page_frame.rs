@@ -17,7 +17,8 @@ pub(crate) struct View {
     id: u32,
     /// The number of the document in the child page.
     doc: u64,
-    frame: crate::browser_ui::Frame,
+    /// `None`: a driver looked at the child pages of the child only.
+    frame: Option<crate::browser_ui::Frame>,
     key: (usize, [u64; 8]),
     /// The views of the child pages of the child.
     views: Vec<View>,
@@ -58,15 +59,16 @@ impl Page {
             let v = self.views.remove(i);
             if v.doc == doc_no {
                 // The tasks of the child ran since: its next frame looks at the key.
-                (inner.frame, inner.key, inner.views, inner.stale) = (Some(v.frame), v.key, v.views, true);
+                (inner.frame, inner.key, inner.views, inner.stale) = (v.frame, v.key, v.views, true);
             }
         }
         let r = f(&mut inner);
-        if let Some(frame) = inner.frame.take() {
+        let (frame, views) = (inner.frame.take(), std::mem::take(&mut inner.views));
+        if frame.is_some() || !views.is_empty() {
             if self.views.len() == VIEWS {
                 self.views.remove(0);
             }
-            self.views.push(View { id, doc: doc_no, frame, key: inner.key, views: std::mem::take(&mut inner.views) });
+            self.views.push(View { id, doc: doc_no, frame, key: inner.key, views });
         }
         if let Source::Browser(b) = inner.source
             && let AnyBrowser::New(b) = *b

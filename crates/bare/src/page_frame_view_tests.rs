@@ -6,10 +6,13 @@ use std::time::{Duration, Instant};
 
 const KID: &str = "<!doctype html><style>.off{display:none}.wide{width:90px;padding:3px}</style><p id=a>one</p><div id=b><b>two</b> <i>three</i></div><ul id=l><li>x<li>y</ul>";
 
-fn page(frames: usize) -> Page {
-    let html = format!("<!doctype html>{}", format!("<iframe width=200 height=150 srcdoc=\"{KID}\"></iframe>").repeat(frames));
+fn open(html: &str) -> Page {
     let url: String = html.bytes().map(|b| format!("%{b:02x}")).collect();
-    let mut p = Page::open(&format!("data:text/html;charset=utf-8,{url}"), (600, 400)).unwrap();
+    Page::open(&format!("data:text/html;charset=utf-8,{url}"), (600, 400)).unwrap()
+}
+
+fn page(frames: usize) -> Page {
+    let mut p = open(&format!("<!doctype html>{}", format!("<iframe width=200 height=150 srcdoc=\"{KID}\"></iframe>").repeat(frames)));
     let end = Instant::now() + Duration::from_secs(20);
     while p.loading() || (0..frames).any(|id| p.in_frame(id as u32, |f| f.browser().is_some_and(|b| b.loaded())) != Some(true)) {
         assert!(Instant::now() < end, "the frames did not load");
@@ -85,4 +88,17 @@ fn a_new_document_in_the_frame_gets_a_new_layout() {
         p.tick();
     }
     look(&mut p, 0, "1");
+}
+
+#[test]
+fn a_frame_in_a_frame_keeps_its_layout() {
+    let mut p = open("<!doctype html><iframe srcdoc=\"<iframe srcdoc='<p>deep</p>'></iframe>\"></iframe>");
+    let end = Instant::now() + Duration::from_secs(20);
+    // The layout of the frame between is never asked for.
+    let deep = |p: &mut Page| p.in_frame(0, |f| f.in_frame(0, |g| (g.query_all("p").is_ok_and(|v| v.len() == 1) && g.frame_now().is_some(), g.renders))).flatten();
+    while !deep(&mut p).is_some_and(|(loaded, _)| loaded) {
+        assert!(Instant::now() < end, "the inner frame did not load");
+        p.tick();
+    }
+    assert_eq!(deep(&mut p), Some((true, 0)));
 }
