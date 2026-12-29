@@ -78,10 +78,10 @@
 //! snapshot of sorted, combined entries. Timeouts are the client's (120 s
 //! a reply). A request that already started its blocking I/O cannot be interrupted; [`Browser::abort_fetches`] only rejects
 //! requests that are still queued.
-//! Cache (`Client::send_once_mode`, the cache that scripts and styles use): a GET of the document origin with cookies on and no `Authorization`,
+//! Cache (`Client::send_once_mode`, the cache that scripts and styles use): a GET with cookies on, or of a CORS request (it carries `Origin`: a copy for each origin, with and without cookies), and no `Authorization`,
 //! `Range`, condition or cache header of its own reads and writes the client cache, by `cache`: `default`, `force-cache` (a fresh reply answers; a
 //! stale one goes to the network), `no-cache` (always the network, then stored), `reload` (network, then stored), `no-store` (neither), `only-if-cached` (fresh or `TypeError`;
-//! `same-origin` mode only). A reply from the cache has a record like one from the server (`Rec.cached`, completion, capture). Only a 200 with an explicit `max-age` (or a validator) is stored, whole. A CORS request (it carries `Origin`), `credentials: "omit"`,
+//! `same-origin` mode only). A reply from the cache has a record like one from the server (`Rec.cached`, completion, capture). Only a 200 with an explicit `max-age` (or a validator) is stored, whole. A `credentials: "omit"` request of the document origin,
 //! a request that a rule matches and a stream always go to the network. The request headers `Cache-Control` and `Pragma` that the standard adds to
 //! `reload`, `no-cache` and `no-store` are not sent.
 //! `signal` (`browser_abort.rs`): an aborted signal rejects the promise with its reason at once; a later abort rejects a request that is still queued. A request that runs its blocking I/O is not interrupted. `request.signal` is a new signal that follows `init.signal`.
