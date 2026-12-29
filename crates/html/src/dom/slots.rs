@@ -3,11 +3,10 @@
 
 use super::*;
 
-/// The slot assignment of a document at one `revision`. Made the first time that a slot or the flat tree is read after a change, so a
+/// The slot assignment of a document. Made the first time that a slot or the flat tree is read after a change of an input, so a
 /// page without shadow roots never makes it.
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub(super) struct Slots {
-    rev: u64,
     /// Each `<slot>` of a shadow tree (also one that takes nothing) and the nodes that it takes, in order.
     assigned: HashMap<u32, Vec<NodeId>, BuildHasherDefault<Fnv>>,
     /// Each taken node: its slot and its place in the list of the slot.
@@ -15,19 +14,80 @@ pub(super) struct Slots {
 }
 
 impl Document {
-    /// The slot assignment now. `revision` moves at every change of the tree and of an attribute, which are the inputs.
+    /// The slot assignment now. It stays until a change of an input drops it (`slots_moved`).
     fn slots(&self) -> std::cell::Ref<'_, Slots> {
-        if self.slots.borrow().as_ref().is_none_or(|s| s.rev != self.revision) {
+        if self.slots.borrow().is_none() {
             let made = self.make_slots();
             *self.slots.borrow_mut() = Some(made);
         }
+        #[cfg(test)]
+        assert!(self.slots.borrow().as_ref() == Some(&self.make_slots()), "a change of a slot was not seen");
         std::cell::Ref::map(self.slots.borrow(), |s| s.as_ref().expect("made above"))
+    }
+
+    /// The slot assignment is out of date.
+    #[inline(always)]
+    pub(super) fn slots_moved(&mut self) {
+        if self.slots.get_mut().is_some() {
+            self.slots_drop();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn slots_drop(&mut self) {
+        *self.slots.get_mut() = None;
+    }
+
+    /// `node` joins or leaves `parent`: the assignment changes when `parent` is a host, or when `node` has a `<slot>` in it.
+    #[inline(always)]
+    pub(super) fn slots_linked(&mut self, node: NodeId, parent: NodeId) {
+        if self.slots.get_mut().is_some() {
+            self.slots_linked_cold(node, parent);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn slots_linked_cold(&mut self, node: NodeId, parent: NodeId) {
+        if self.shadow_of.contains_key(&(parent.index() as u32)) || self.may_hold_slot(node) {
+            self.slots_moved();
+        }
+    }
+
+    /// The attribute `name` of an element with the tag `tag` changes.
+    #[inline(always)]
+    pub(super) fn slots_attr(&mut self, tag: Atom, name: Atom) {
+        if self.slots.get_mut().is_some() {
+            self.slots_attr_cold(tag, name);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn slots_attr_cold(&mut self, tag: Atom, name: Atom) {
+        if self.atom_str(name) == "slot" || self.atom_str(name) == "name" && self.atom_str(tag) == "slot" {
+            self.slots_moved();
+        }
+    }
+
+    /// Is a `<slot>` in the subtree of `node`? A big subtree gives `true`: the walk must not cost more than a new assignment.
+    fn may_hold_slot(&self, node: NodeId) -> bool {
+        let mut stack = vec![node];
+        for _ in 0..64 {
+            let Some(n) = stack.pop() else { return false };
+            if matches!(self.nodes[n.index()].data, NodeData::Element { name, .. } if self.atom_str(name) == "slot") {
+                return true;
+            }
+            stack.extend(self.children(n));
+        }
+        !stack.is_empty()
     }
 
     /// DOM Standard "assign slottables for a tree" for every shadow root: the first `<slot>` of a name, in tree order, takes the light
     /// children of the host (elements by their `slot` attribute, text by the empty name).
     fn make_slots(&self) -> Slots {
-        let mut out = Slots { rev: self.revision, ..Slots::default() };
+        let mut out = Slots::default();
         let Some(slot) = self.find_atom("slot") else { return out };
         let name = self.find_atom("name");
         let mut first: HashMap<&str, NodeId> = HashMap::new();
@@ -103,14 +163,12 @@ impl Document {
     /// nodes that it takes. Else a slot makes no box and the nodes pass to its parent. `None` for a light child that no slot takes.
     #[inline(never)]
     pub(super) fn shadowed_parent(&self, id: NodeId, p: NodeId, style: bool) -> Option<NodeId> {
-        if let Some(host) = self.shadow_host(p) {
-            return Some(host);
-        }
+        let NodeData::Element { name, .. } = self.nodes[p.index()].data else { return Some(self.shadow_host(p).unwrap_or(p)) };
         if self.shadow_root(p).is_some() {
             let slot = self.assigned_slot(id)?;
             return if style { Some(slot) } else { self.shadowed_up(slot) };
         }
-        if self.is_slot(p) {
+        if self.atom_str(name) == "slot" && self.is_slot(p) {
             // The fallback shows only while the slot takes nothing.
             return if !self.assigned_nodes(p).is_empty() { None } else if style { Some(p) } else { self.shadowed_up(p) };
         }
