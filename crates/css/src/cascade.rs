@@ -1216,13 +1216,15 @@ impl RuleSet {
             + bigs
             + slots(&self.shadows)
             + self.parts.capacity() * 4
+            + self.sheets.capacity() * size_of::<Sheet>()
+            + self.page.capacity() * 4
             + reach
             + self.keyframes.iter().map(|(k, v)| k.len() + std::mem::size_of_val(v) + v.iter().map(|f| size_of_val(f) + size_of_val(&f.1[..])).sum::<usize>()).sum::<usize>()
     }
 
     /// The number of selectors in the set.
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.len() - self.dead
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1236,7 +1238,7 @@ impl RuleSet {
 
     /// The number of rules that no shadow tree holds: those of the document and of the browser.
     pub fn len_outside(&self) -> usize {
-        self.entries.len() - self.shadows.values().map(|t| t.len).sum::<usize>()
+        self.len() - self.shadows.values().map(|t| t.len).sum::<usize>()
     }
 
     /// Replace retained inline CSSOM state. An empty map disables the extra source lookup.
@@ -1341,7 +1343,8 @@ impl RuleSet {
             }
             self.dead += sheet.entries.len();
         }
-        if self.dead * 2 > self.entries.len() {
+        // Also a sheet with no rules leaves a place behind.
+        if self.dead * 2 > self.entries.len() || self.sources.len() > self.page.len() * 2 + 64 {
             return None;
         }
         for &s in &out {

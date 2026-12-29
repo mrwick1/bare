@@ -131,3 +131,22 @@ fn random_edits_give_the_styles_of_a_new_page() {
     }
     assert!(kept > 100, "{kept}");
 }
+
+/// A page that writes the same sheet again and again: the rules that left do not pile up, and the page stays right.
+#[test]
+fn a_sheet_that_changes_many_times() {
+    let mut b = page(PAGE);
+    js(&mut b, "x.offsetWidth");
+    let len = b.font_rules().expect("rules").len();
+    for i in 1..2000 {
+        let text = if i % 3 == 0 { String::new() } else { format!(".a{{width:{i}px;color:red}}.b{{width:20px}}p{{height:{i}px}}") };
+        js(&mut b, &format!("first.textContent = '{text}'; document.getElementById('s2').textContent = '.c p{{margin:{i}px}}'"));
+        if i % 97 == 0 || i > 1990 {
+            assert_eq!(js(&mut b, "getComputedStyle(x).color + getComputedStyle(x).marginTop"), format!("{}{i}px", if i % 3 == 0 { "rgb(0, 0, 0)" } else { "rgb(255, 0, 0)" }));
+        } else {
+            js(&mut b, "x.offsetTop");
+        }
+    }
+    let rules = b.font_rules().expect("rules");
+    assert!(rules.len() <= len && rules.heap_bytes() < 2_000_000, "{} {}", rules.len(), rules.heap_bytes());
+}
