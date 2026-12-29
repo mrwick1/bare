@@ -1663,7 +1663,7 @@ impl<E: Eng> Run<'_, E> {
         let (ext, pre) = (self.dom.scripts.external.borrow(), self.dom.scripts.preloads.borrow());
         let mut room = self.lim.resources.max_fetches.saturating_sub(self.res.fetches);
         for (e, _) in ext.iter().take(WINDOW) {
-            if let Ext::Fetch(_, t, _) = e && room > 0 && !pre.has_script(&t.url) && !(self.https_only && t.url.scheme == bare_url::Scheme::Http) {
+            if let Ext::Fetch(_, t, key) = e && room > 0 && !self.net.started.contains_key(key) && !pre.has_script(&t.url) && !(self.https_only && t.url.scheme == bare_url::Scheme::Http) {
                 room -= 1;
                 self.net.start_with(t.expect, &t.url, &self.lim.resources, self.deadline, kept);
             }
@@ -1804,7 +1804,7 @@ impl<E: Eng> Run<'_, E> {
         let preloads = self.dom.scripts.preloads.borrow();
         let external = self.dom.scripts.external.borrow();
         for (e, _) in external.iter().take(WINDOW) {
-            if let Ext::Fetch(_, t, _) = e && todo.len() < room && allowed(self.https_only, &t.url) && !preloads.has_script(&t.url) {
+            if let Ext::Fetch(_, t, key) = e && todo.len() < room && !self.net.started.contains_key(key) && allowed(self.https_only, &t.url) && !preloads.has_script(&t.url) {
                 todo.push((t.expect, &t.url, false));
             }
         }
