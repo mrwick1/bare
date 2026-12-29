@@ -739,6 +739,8 @@ mod browser_cssfix_tests;
 #[cfg(test)]
 mod browser_storage_tests;
 #[cfg(test)]
+mod browser_storage_items_tests;
+#[cfg(test)]
 mod browser_cookie_tests;
 #[cfg(test)]
 mod browser_cookie_http_tests;
