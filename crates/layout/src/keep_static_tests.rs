@@ -64,3 +64,42 @@ fn an_edit_next_to_blocks_with_absolute_boxes_uses_them() {
         }
     }
 }
+
+/// The place of a box in columns can be out of its positioned parent. A box that waits before the parent must not make it place the box again.
+#[test]
+fn a_box_that_waits_does_not_place_the_boxes_of_the_next_block_again() {
+    let page = |before: &str| {
+        let mut doc = bare_html::tree::parse(&format!("<!doctype html><body>{before}<div class=o><div class=z><li class=o><div class=e>a b c d e f g h<div class=g>x</div></div></li></div></div>"));
+        let mut rules = RuleSet::new((800.0, 600.0));
+        rules.add(&mut doc, UA_CSS, Origin::UserAgent);
+        rules.add(&mut doc, ".o{position:relative}.z{columns:2}.e{float:left;width:20px;height:20px}.g{position:absolute}.u{position:fixed}", Origin::Author);
+        let st = rules.compute(&doc);
+        crate::dump(&doc, &crate::layout(&doc, &st, (800.0, 600.0))).matches("\"x\"").count()
+    };
+    assert_eq!((page(""), page("<i class=u>y</i>")), (1, 1));
+}
+
+/// A flex item in columns: its blocks are cut, so an edit in the item cannot take them from the last layout.
+#[test]
+fn an_edit_in_an_item_that_columns_cut() {
+    let mut doc = bare_html::tree::parse(&format!("<!doctype html><body><div class=z><div class=j><div><div>{}</div><p id=t>end</p></div></div></div>", "row<br>".repeat(30)));
+    let mut rules = RuleSet::new((800.0, 600.0));
+    rules.add(&mut doc, UA_CSS, Origin::UserAgent);
+    rules.add(&mut doc, ".z{columns:2}.j{display:flex}", Origin::Author);
+    let st = rules.compute(&doc);
+    let mut layout = crate::layout_kept(&doc, &st, (800.0, 600.0), u64::MAX, None, None);
+    let mut text = doc.root();
+    while let Some(n) = doc.last_child(text) {
+        text = n;
+    }
+    for step in 1..4 {
+        doc.set_text(text, &"word ".repeat(step * 40));
+        let mut dirty = vec![false; doc.len()];
+        for n in std::iter::successors(Some(text), |&n| doc.flat_parent(n)) {
+            dirty[n.index()] = true;
+        }
+        let kept = layout.kept.take();
+        layout = crate::layout_kept(&doc, &st, (800.0, 600.0), u64::MAX, kept, Some(&dirty));
+        assert_eq!(crate::dump(&doc, &layout), crate::dump(&doc, &crate::layout(&doc, &st, (800.0, 600.0))), "{step}");
+    }
+}

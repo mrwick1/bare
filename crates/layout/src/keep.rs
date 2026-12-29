@@ -36,7 +36,7 @@ pub(crate) enum Item {
     No,
     /// From the last run of the item: the `Rec`s of the blocks inside it are about these fragments.
     Laid,
-    /// From an older run that was put back: no block inside may be taken from them.
+    /// From an older run that was put back, or cut in columns: no block inside may be taken from them.
     Put,
 }
 
@@ -277,6 +277,15 @@ impl<'a> Keep<'a> {
     /// `node` is an item with a new result: its `Rec` as a block is not about it.
     pub(crate) fn set_item(&mut self, node: NodeId, item: Item) {
         self.write(node, Rec { item, ..Rec::default() });
+    }
+
+    /// The columns cut these fragments: the next layout can take no block from the items inside.
+    pub(crate) fn cut(&mut self, all: &[Fragment]) {
+        for f in all {
+            if f.kind == Kind::Box && self.kept.item(f.node) == Item::Laid {
+                self.set_item(f.node, Item::Put);
+            }
+        }
     }
 
     fn write(&mut self, node: NodeId, rec: Rec) {
