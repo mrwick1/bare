@@ -214,7 +214,8 @@ pub fn layout_moved(doc: &Document, styles: &Styles, mut kept: keep::Kept) -> La
     let flows = flow::Flows::new(doc, styles, viewport);
     let mut cx = context(doc, styles, kept.room(0), Lines::default(), flows.as_ref(), u64::MAX, None, false, None);
     let height = kept.again(&mut cx);
-    placed(cx, viewport, height, Some(kept))
+    let by_node = std::mem::take(&mut kept.by_node);
+    Layout { by_node, ..placed(cx, viewport, height, Some(kept)) }
 }
 
 /// `layout_within`, but no inline box is culled: each has a fragment on each line, even with nothing to paint, and each `br` has

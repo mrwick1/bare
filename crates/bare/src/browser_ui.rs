@@ -1509,10 +1509,7 @@ impl<E: Eng> Browser<E> {
                 bare_css::generated::sync(&mut dom.doc.borrow_mut(), &f.styles);
                 return Ok(Some(out));
             }
-            let mut kept = f.layout.kept.take();
-            if let Some(k) = &mut kept {
-                k.recycle(std::mem::take(&mut f.layout.fragments));
-            }
+            let kept = f.layout.take_kept();
             // Only transforms changed when no box is dirty.
             (f.layout, f.areas, f.bars) = if dirty.is_empty() { dom.layout_moved(it, &f.styles, kept)? } else { dom.layout_areas(it, &f.styles, Some((kept, Some(&dirty))))? };
             dom.clamp_scroll(&f.styles, &f.layout, &f.areas, f.bars);

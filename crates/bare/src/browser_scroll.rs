@@ -389,13 +389,6 @@ fn need_bars(a: &Areas, vp: (f32, f32), bars: (bool, bool)) -> (bool, bool) {
     (want(oy, a.page.1, vp.1 - if bars.1 { bar } else { 0.0 }), want(ox, a.page.0, vp.0 - if bars.0 { bar } else { 0.0 }))
 }
 
-/// What `layout` kept, with the memory of its fragments for the next one.
-pub(crate) fn recycled(layout: Layout) -> Option<Kept> {
-    let mut k = layout.kept?;
-    k.recycle(layout.fragments);
-    Some(k)
-}
-
 impl<E: Eng> Dom<E> {
     /// One bounded layout of the page with its bars: the layout runs again at the smaller size when a bar appears or goes away.
     /// The bars are remembered, so a page that keeps them is laid out once. Gives the layout, the scroll containers and the bars.
@@ -488,12 +481,12 @@ impl<E: Eng> Dom<E> {
         let (layout, areas, bars) = match old.and_then(|s| Some((s.log?, s.lay))) {
             // Only transforms changed.
             Some((_, lay)) if turned => {
-                self.layout_moved(it, styles, Rc::try_unwrap(lay).ok().and_then(|l| recycled(l.layout)))?
+                self.layout_moved(it, styles, Rc::try_unwrap(lay).ok().and_then(|mut l| l.layout.take_kept()))?
             }
             // The styles changed in place since the last layout. A page that does that does it again, so this layout keeps its results, and it uses
             // the ones of the last layout, if that kept any and nothing far from a change reads it.
             Some((log, lay)) if !self.reads_far(styles) => {
-                let mut kept = Rc::try_unwrap(lay).ok().and_then(|l| recycled(l.layout));
+                let mut kept = Rc::try_unwrap(lay).ok().and_then(|mut l| l.layout.take_kept());
                 let dirty = kept.as_ref().map(|_| crate::browser_ui::dirty_boxes(&self.doc.borrow(), styles, &log.marks, &log.moved));
                 // A change that no box is known for: all is laid out again.
                 let dirty = dirty.filter(|d| !d.is_empty());

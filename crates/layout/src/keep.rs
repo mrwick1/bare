@@ -99,6 +99,8 @@ pub struct Kept {
     reused: usize,
     /// Memory for the fragments of the next layout (`recycle`).
     room: Vec<Fragment>,
+    /// `Layout::by_node` of the layout that made this (`Layout::take_kept`): the fragments of `layout_moved` are of the same nodes.
+    pub(crate) by_node: std::sync::OnceLock<crate::fragment::ByNode>,
     /// The number of the layout that made this.
     pub(crate) epoch: u32,
     /// The flex and grid items (`keep_items.rs`).
@@ -208,6 +210,7 @@ impl<'a> Keep<'a> {
         };
         kept.viewport = viewport;
         kept.fonts = fonts;
+        kept.by_node = Default::default();
         kept.reused = 0;
         kept.epoch = kept.epoch.wrapping_add(1);
         kept.items.start(old.as_ref().map(|o| o.1), kept.epoch);
