@@ -581,8 +581,24 @@ impl Session {
     /// that cut it. Waits up to the step time limit for the page to be ready (`settle`), and then says `not ready` if it was not. Refused when a secret shows on the page.
     pub fn screenshot(&mut self, path: PathBuf, r: Option<u32>, full: bool, red: &Redactor) -> Result<String, String> {
         let (red, limit) = (red.clone(), self.timeout);
-        let (late, logs) = self.host.run(move |p| settle(p, bare_net::vclock::instant() + limit))?;
+        let (mut late, logs) = self.host.run(move |p| settle(p, bare_net::vclock::instant() + limit))?;
         self.hist.feed(logs, []);
+        // A picture taller than the window shows lazy pictures that the window did not ask for.
+        if (full || r.is_some())
+            && self.with_refs(move |p, refs| {
+                let y = p.page_height().1;
+                let (top, bottom) = match r.and_then(|r| refs.get(r, p.generation()).ok()).map(|h| p.visible_box(h)) {
+                    Some(Ok(b)) => (b.y, b.y + b.h.min(SHOT_MAX as f32)),
+                    // The whole page, or an element with no size: a lazy picture in it may give it one.
+                    _ => (-y, SHOT_MAX as f32 - y),
+                };
+                p.load_lazy(top, bottom)
+            })?
+        {
+            let (again, logs) = self.host.run(move |p| settle(p, bare_net::vclock::instant() + limit))?;
+            self.hist.feed(logs, []);
+            late = again.or(late);
+        }
         let said = self.with_refs(move |p, refs| {
             if !shown(p, &red) {
                 return Err("withheld: a secret shows on the page".to_string());

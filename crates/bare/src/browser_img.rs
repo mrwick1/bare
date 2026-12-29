@@ -204,6 +204,13 @@ pub(crate) fn src_changed<E: Eng>(d: &Dom<E>, n: NodeId) {
     }
 }
 
+/// `loading` changed: a picture that waited to come near the window may have to load now.
+pub(crate) fn loading_changed<E: Eng>(d: &Dom<E>, n: NodeId) {
+    if d.img.pending.borrow().contains(&n) {
+        request(d, n);
+    }
+}
+
 impl<E: Eng> Dom<E> {
     /// Run a step of an `<img>`: settle the promises of `decode()` and fire `load` or `error`.
     pub(crate) fn img_task(&self, it: &mut E::Vm, n: NodeId, step: u8) -> R<E, ()> {
