@@ -219,7 +219,7 @@ struct Offset {
 /// The first box fragment of `n`. `None`: it has none. An inline box over lines has one fragment for each line. Layout writes the
 /// lines in order, so the first fragment is the first line, as for `getClientRects`.
 fn first_fragment(layout: &bare_layout::fragment::Layout, n: NodeId) -> Option<bare_layout::fragment::Rect> {
-    layout.fragments.iter().find(|f| f.node == n && f.kind == bare_layout::fragment::Kind::Box).map(|f| f.rect)
+    layout.of(n).find(|(_, f)| f.kind == bare_layout::fragment::Kind::Box).map(|(_, f)| f.rect)
 }
 
 /// What `offsetTop` and `offsetLeft` measure from: the first box of an element.
