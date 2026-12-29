@@ -182,7 +182,7 @@ fn job(key: &str, body: &[u8]) -> Job {
 #[test]
 fn deletes_corrupt_truncated_and_wrong_version_entries() {
     let dir = Temp::new();
-    let disk = Disk::new(dir.0.clone());
+    let disk = Disk::new(dir.0.clone(), true);
     let key = "key";
     let job = job(key, BODY);
     let file = dir.0.join(name(job.id));
@@ -216,7 +216,7 @@ fn concurrent_writers_keep_one_complete_file_and_replace_an_existing_file() {
             });
         }
     });
-    let disk = Disk::new(dir.0.clone());
+    let disk = Disk::new(dir.0.clone(), true);
     let (response, _) = disk.get("key").unwrap();
     assert!([b"first".as_slice(), b"second".as_slice()].contains(&response.body.as_slice()));
     assert_eq!(scan(&dir.0).unwrap().1.len(), 1);
@@ -239,7 +239,7 @@ fn evicts_the_least_recently_used_file_before_crossing_the_cap() {
             .set_modified(UNIX_EPOCH + Duration::from_secs(time))
             .unwrap();
     }
-    let disk = Disk::new(dir.0.clone());
+    let disk = Disk::new(dir.0.clone(), true);
     assert!(disk.get("a").is_some());
     // Damage the count before the write. Eviction must use the actual files.
     fs::write(dir.0.join(".size"), [0; 16]).unwrap();

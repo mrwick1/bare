@@ -11,3 +11,14 @@ fn a_request_for_a_picture_asks_for_webp() {
     let _ = crate::images::load(&mut bare_net::http::Client::new(), &format!("http://127.0.0.1:{}/i.png", srv.port), None, &std::sync::Arc::new(AtomicUsize::new(0)), Some(&doc));
     assert!(srv.recs()[0].header("accept")[0].starts_with("image/webp,"));
 }
+
+#[test]
+fn a_picture_comes_from_the_cache_the_second_time() {
+    let srv = serve(|_| reply(200, &[("Content-Type", "image/png"), ("Cache-Control", "public, max-age=3600")], b"x"));
+    let url = format!("http://127.0.0.1:{}/i.png", srv.port);
+    let mut client = bare_net::http::Client::new();
+    for _ in 0..2 {
+        let _ = crate::images::load(&mut client, &url, None, &std::sync::Arc::new(AtomicUsize::new(0)), None);
+    }
+    assert_eq!(srv.recs().len(), 1);
+}
