@@ -125,22 +125,31 @@ pub(crate) struct Shared {
 pub(crate) struct Log {
     pub(crate) marks: Vec<Mark>,
     pub(crate) moved: Vec<NodeId>,
+    /// An element got another transform (`Change::Move`).
+    pub(crate) turned: bool,
 }
 
 /// The most changes that a `Log` holds. Past it the next layout lays out the whole page, as the damage log of the document does.
 const MAX_LOG: usize = 4096;
 
 impl Shared {
-    /// The styles of `lay` were updated in place for `marks`: `moved` are the elements with another style that layout reads.
-    pub(crate) fn update(&mut self, marks: Vec<Mark>, moved: Vec<NodeId>) -> bool {
+    /// The styles of `lay` were updated in place for `marks`: `moved` are the elements with another style that layout reads. `turned`: one got
+    /// another transform.
+    pub(crate) fn update(&mut self, marks: Vec<Mark>, moved: Vec<NodeId>, turned: bool) -> bool {
         self.stale |= !moved.is_empty();
         let log = self.log.get_or_insert_default();
+        log.turned |= turned;
         log.marks.extend(marks);
         log.moved.extend(moved);
         log.marks.len() + log.moved.len() <= MAX_LOG
     }
 
     pub(crate) fn is(&self, k: &SharedKey) -> bool {
+        self.but_turned(k) && !self.log.as_ref().is_some_and(|l| l.turned)
+    }
+
+    /// Does `lay` have these inputs, but for the transforms?
+    pub(crate) fn but_turned(&self, k: &SharedKey) -> bool {
         let (a, b) = (&self.key, k);
         !self.stale && (a.0, a.2, a.3, a.4, a.5, a.6) == (b.0, b.2, b.3, b.4, b.5, b.6) && (!self.attrs || a.1 == b.1)
     }

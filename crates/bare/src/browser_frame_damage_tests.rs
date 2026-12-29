@@ -27,7 +27,7 @@ fn step(p: &mut Page, op: u64, i: u64, k: u64) {
 }
 
 /// What a frame holds: the boxes, the scroll areas, the bars, the element under a grid of points and a hash of the pixels.
-fn snap(p: &mut Page) -> (String, Vec<u32>) {
+pub(crate) fn snap(p: &mut Page) -> (String, Vec<u32>) {
     let (fragments, rest) = {
         let Some(f) = p.frame_now() else { return ("no frame".into(), Vec::new()) };
         (format!("{:?}", f.layout.fragments), format!("{} {} {:?} {:?} {:?} {:?} {:?} {:?}", f.layout.width, f.layout.height, f.layout.view, f.areas.list, f.areas.page, f.bars, f.layout.turns, f.layout.font_requests))
@@ -44,7 +44,7 @@ fn snap(p: &mut Page) -> (String, Vec<u32>) {
 
 /// `pixels`: compare the pixels too. A page whose focus is on a field is left out: a new frame forgets the caret and the scroll of the field
 /// (`Page::release_frame`), so 505 pixels of the field differ (seed 211), with or without this change.
-fn same_frames(kept: &mut Page, twin: &mut Page, what: &str) {
+pub(crate) fn same_frames(kept: &mut Page, twin: &mut Page, what: &str) {
     twin.release_frame();
     let pixels = js(kept, "document.activeElement === document.body || document.activeElement === null") == "true";
     let ((got, gp), (want, wp)) = (snap(kept), snap(twin));

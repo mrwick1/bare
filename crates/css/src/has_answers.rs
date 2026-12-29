@@ -128,7 +128,7 @@ impl Answers {
         let places = marks.iter().filter_map(|m| match *m {
             Mark::Link { parent, .. } | Mark::Unlink { parent, .. } => Some(parent),
             Mark::Text { node: el } | Mark::Attr { el, .. } | Mark::Ui { el } => Some(el),
-            Mark::Image { .. } | Mark::Pixels { .. } | Mark::Container { .. } => None,
+            Mark::Image { .. } | Mark::Animated { .. } | Mark::Pixels { .. } | Mark::Container { .. } => None,
         });
         for from in places.chain(user) {
             let mut up = Some(from);
