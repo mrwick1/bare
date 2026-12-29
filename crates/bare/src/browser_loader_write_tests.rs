@@ -1,6 +1,6 @@
-//! `document.write` from a script in the `head`: what belongs in the `body` goes there.
+//! `document.write` from a script: what a `head` script writes for the `body` goes there, and the scripts in the text run.
 
-use crate::browser_loader_tests::{big, page, quick};
+use crate::browser_loader_tests::{big, js, page, quick};
 
 #[test]
 fn a_write_from_the_head_puts_content_in_the_body() {
@@ -26,5 +26,27 @@ fn writes_into_an_empty_body_keep_their_order() {
     big(|| {
         let html = "<!doctype html><script>var log=[]; for (const c of 'abc') document.write('<p id=' + c + '>' + c + '</p>'); onload = () => log.push([...document.body.children].map(e => e.id).join())</script>\n";
         assert_eq!(page(html, vec![], quick()).0, "a,b,c");
+    });
+}
+
+#[test]
+fn a_written_script_runs_at_its_place() {
+    big(|| {
+        let html = "<head><script>var log=[]; document.addEventListener('DOMContentLoaded', () => log.push('dcl'))</script><script defer src=/d1.js></script>\
+            <script>document.write('<script src=/b.js><\\/script><script defer src=/d2.js><\\/script><script async src=/a.js><\\/script><script>log.push(\"inline\")<\\/script>'); log.push('after')</script>\
+            <script>log.push('next')</script><script defer src=/d3.js></script></head><body><script>log.push('body')</script></body>";
+        let routes = ["/a.js", "/b.js", "/d1.js", "/d2.js", "/d3.js"].map(|p| js(p, &format!("log.push('{p}')"))).into();
+        let (log, result, _) = page(html, routes, quick());
+        assert_eq!(result.script_throws, 0);
+        assert_eq!(log, "after,/b.js,inline,next,body,/d1.js,/d2.js,/d3.js,dcl,/a.js".replace(',', "|"));
+    });
+}
+
+#[test]
+fn a_written_script_can_write_a_script() {
+    big(|| {
+        let html = "<script>var log=[]; document.write('<script src=/b.js><\\/script>')</script><script>log.push('next')</script>";
+        let b = js("/b.js", "log.push('b'); document.write('<script>log.push(\"c\")<\\/script>')");
+        assert_eq!(page(html, vec![b], quick()).0, "b|c|next");
     });
 }

@@ -13,7 +13,7 @@
 //!   A setter writes the number; `progress.max` ignores a value that is not above 0.
 //! - `dialog`: `show()` and `showModal()` add `open`; `close(result)` removes it, sets `returnValue` when `result` is given, and fires
 //!   `close`. `showModal()` on a dialog that is open but not modal is an `InvalidStateError`, as is `show()` on a modal one. Deviations: the
-//!   `close` event fires at once, not in a task; there is no top layer, no backdrop, no focus move and no `cancel` on Escape.
+//!   `close` event fires at once, not in a task; a modal dialog has the largest `z-index` and no top layer (`ua.css`), no backdrop, no focus move and no `cancel` on Escape.
 //!
 //! Absent: `progress.labels` and `meter.labels`, `fieldset.elements` and the validity members of `fieldset` and `output`, `output.htmlFor`,
 //! `output.defaultValue`, `dialog.requestClose()`.
@@ -193,7 +193,16 @@ fn open<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, modal: bool)
     }
     crate::browser_dom::attr_set_s(d, s, n, "open", "")?;
     d.dialogs.borrow_mut().entry(n).or_default().1 = modal;
+    set_modal(d, n, modal);
     Ok(s.undefined())
+}
+
+/// The state that `:modal` reads.
+fn set_modal<E: Eng>(d: &Dom<E>, n: NodeId, modal: bool) {
+    let mut doc = d.doc.borrow_mut();
+    if modal == doc.states(n).is_empty() {
+        doc.set_states(n, if modal { vec![bare_css::selector::MODAL.into()] } else { Vec::new() });
+    }
 }
 
 fn close<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
@@ -207,6 +216,7 @@ fn close<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>
         _ => Some(d.string_arg_s(s, v)?),
     };
     d.doc.borrow_mut().remove_attr(n, "open");
+    set_modal(d, n, false);
     {
         let mut m = d.dialogs.borrow_mut();
         let e = m.entry(n).or_default();

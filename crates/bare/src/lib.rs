@@ -811,6 +811,10 @@ mod browser_cssom_owned_tests;
 #[cfg(test)]
 mod browser_cssom_lazy_tests;
 #[cfg(test)]
+mod browser_cssom_layer_tests;
+#[cfg(test)]
+mod browser_dialog_modal_tests;
+#[cfg(test)]
 mod browser_domparser_move_tests;
 #[cfg(test)]
 mod browser_domparser_xhtml_tests;

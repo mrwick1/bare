@@ -207,6 +207,8 @@ pub struct DisplayList {
     /// The fixed boxes (with `z-index: auto`) that the root holds, and the ones that a box that clips has taken. See `fixed_under`.
     fixed_root: Vec<u32>,
     taken: Vec<u32>,
+    /// The fixed boxes that a fixed box holds in the tree. See `Nested`.
+    nested: Vec<Nested>,
     hoist: Vec<Hoisted>,
     /// The scroll containers around the boxes that wait in `hoist`: (box, padding box). One run for each box.
     chain: Vec<(NodeId, IRect)>,
@@ -342,6 +344,7 @@ impl DisplayList {
         self.adopted.clear();
         self.fixed_root.clear();
         self.taken.clear();
+        self.nested.clear();
         self.hoist.clear();
         self.shapes.clear();
         self.casts.clear();
@@ -624,6 +627,42 @@ pub(crate) fn fixed_under(doc: &Document, frags: &[Fragment], root: &[u32], take
     found
 }
 
+/// A fixed box inside another fixed box (`owner`). Layout puts the fragments of both under the root, but the outer one is a stacking
+/// context: the inner one paints in it, at the place `z` among the boxes that the owner holds, and never against the boxes of the root.
+#[derive(Clone, Copy)]
+pub(crate) struct Nested {
+    pub owner: NodeId,
+    pub frag: u32,
+    pub z: i32,
+}
+
+/// The `Nested` entry of the fixed box at the fragment `j`, if a fixed box holds it. `stack` is the place of a box in its stacking context.
+/// A stacking context between the two gives its own place. An owner that paints as a unit (`opacity`, a turn, a filter, a clip) has a
+/// bitmap with the size of its own fragments, so it holds none: the box stays under the root (a gap).
+pub(crate) fn nested(doc: &Document, tree: &Tree, lay: &Layout, j: usize, stack: impl Fn(&Fragment, &ComputedStyle) -> Option<i32>) -> Option<Nested> {
+    let g = lay.fragments[j];
+    // A modal dialog stands for a box of the top layer, which no box holds.
+    if doc.states(g.node).iter().any(|s| **s == *bare_css::selector::MODAL) {
+        return None;
+    }
+    let mut z = stack(&g, tree.style(g.node)).unwrap_or(0);
+    let mut up = above(doc, g.node);
+    while let Some(a) = up {
+        if let Some(style) = tree.styles.style(a) {
+            if tree.kind(a) == Kind::OutOfFlow && tree.position(a) == Keyword::Fixed {
+                use Property as P;
+                let whole = !matches!(style.get(P::Opacity), Value::Number(o) if o < 1.0)
+                    && lay.turn_of(a).is_none()
+                    && !(style.has(groups::BOX) && style.pictures().iter().any(|(p, _)| matches!(p, P::Filter | P::ClipPath | P::MixBlendMode | P::MaskImage)));
+                return whole.then_some(Nested { owner: a, frag: j as u32, z });
+            }
+            z = stack(&Fragment { node: a, ..g }, style).unwrap_or(z);
+        }
+        up = above(doc, a);
+    }
+    None
+}
+
 /// The parent of a node, the host of a shadow root, or the element of a `::before` or `::after` box.
 fn above(doc: &Document, n: NodeId) -> Option<NodeId> {
     doc.parent_or_host(n).or_else(|| doc.pseudo_host(n).map(|h| h.0))
@@ -817,7 +856,7 @@ impl<'a> Builder<'a> {
                 None => a.page.0 > s.view.w || a.page.1 > s.view.h,
             }
         };
-        if !(fixed || sticky.is_some_and(moves) || style.has(groups::BOX) && effects::lifted(self.tree.styles, style)) {
+        if !(fixed || sticky.is_some_and(moves) || style.has(groups::BOX) && effects::lifted(self.tree.styles, style)) || self.list.nested.iter().any(|n| n.owner == f.node) {
             return None;
         }
         let (r, b) = (self.extent(i), border_box(f));
@@ -872,8 +911,12 @@ impl<'a> Builder<'a> {
             let mut j = 1;
             while j < self.frags[0].end as usize {
                 let g = self.frags[j];
-                if g.kind == FragmentKind::Box && self.tree.kind(g.node) == Kind::OutOfFlow && self.tree.position(g.node) == Keyword::Fixed && self.stack(&g, self.tree.style(g.node)).is_none() {
-                    self.list.fixed_root.push(j as u32);
+                if g.kind == FragmentKind::Box && self.tree.kind(g.node) == Kind::OutOfFlow && self.tree.position(g.node) == Keyword::Fixed {
+                    if self.stack(&g, self.tree.style(g.node)).is_none() {
+                        self.list.fixed_root.push(j as u32);
+                    }
+                    let held = nested(self.doc, &self.tree, self.lay, j, |f, s| self.stack(f, s));
+                    self.list.nested.extend(held);
                 }
                 j = g.end as usize;
             }
@@ -1063,6 +1106,7 @@ impl<'a> Builder<'a> {
                             self.list.floats.push(j as u32);
                             j = g.end as usize;
                         }
+                        Layer::Positioned(_) if self.list.nested.iter().any(|n| n.frag == j as u32) => j = g.end as usize,
                         Layer::Positioned(z) if z != 0 => {
                             let clip = self.clips.last().copied().unwrap_or(self.view);
                             let at = self.list.chain.len() as u32;
@@ -1124,6 +1168,15 @@ impl<'a> Builder<'a> {
             self.outline(&g, self.tree.style(g.node));
         }
         self.list.positioned.extend(mine);
+        for k in 0..self.list.nested.len() {
+            let n = self.list.nested[k];
+            if n.owner != f.node || self.list.taken.contains(&n.frag) {
+            } else if n.z == 0 {
+                self.list.positioned.push(n.frag);
+            } else {
+                self.list.hoist.push(Hoisted { z: n.z, frag: n.frag, clip: self.view, chain: (0, 0) });
+            }
+        }
         let end = self.list.positioned.len();
         // The outline of the box itself is under the positioned boxes in it, and no clip of the box cuts it.
         let own = self.page.layers && i > 0 && style.has(groups::BOX);
