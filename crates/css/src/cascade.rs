@@ -131,6 +131,21 @@ struct Entry {
     /// The tree context of the rule against the element that it styles (CSS Scoping): `OWN`, `INNER` (a rule of a shadow tree for its host
     /// or for a node that it slots), `OUTER` (a `::part()` rule of the shadow tree around the host) or `OUTERMOST` (one of the document).
     ctx: u8,
+    /// The place of the rule in the page: the later one wins a tie. It is the place in `RuleSet::entries` until `RuleSet::edit`.
+    order: u32,
+}
+
+/// A sheet of a rule set, by its place in `RuleSet::sources`.
+#[derive(Default)]
+struct Sheet {
+    /// Its rules: a range of `RuleSet::entries`.
+    entries: std::ops::Range<u32>,
+    /// It is in a layer or has one: the order of the layers depends on the sheets before it.
+    placed: bool,
+    /// It has a `@property`, or a name for a letter shape: every element can read it.
+    registers: bool,
+    /// It is of a shadow tree.
+    scoped: bool,
 }
 
 /// The block of a rule: its declarations, read when an element first needs them (`RuleSet::ensure`). `a, b { ... }` makes two entries and one body.
@@ -337,6 +352,14 @@ impl Index {
             .as_deref()
     }
 
+    /// Take the rules `gone` out.
+    fn remove(&mut self, gone: &std::ops::Range<u32>) {
+        self.big.take();
+        let lists = [&mut self.other, &mut self.focus, &mut self.root].into_iter();
+        let lists = lists.chain(self.by_id.values_mut()).chain(self.by_class.lists.iter_mut()).chain(self.by_tag.values_mut()).chain(self.by_attr.values_mut());
+        lists.for_each(|l| l.retain(|i| !gone.contains(i)));
+    }
+
     #[inline]
     fn push(&mut self, index: u32, selector: &Selector) {
         self.big.take();
@@ -471,7 +494,7 @@ impl Index {
     }
 }
 
-/// The matched rules in their order, each one once: a rule can be under more than one key of an element (`Index::push_is`).
+/// The matched rules sorted by their numbers, each one once (`cascade_key` has their order in the page): a rule can be under more than one key of an element (`Index::push_is`).
 #[inline(always)]
 fn in_order(rules: &mut Vec<u32>) {
     rules.sort_unstable();
@@ -572,6 +595,12 @@ pub struct RuleSet {
     sources: Vec<Box<str>>,
     /// The sheet that `add_rules` reads: a place in `sources`.
     source: u32,
+    /// For each of `sources`.
+    sheets: Vec<Sheet>,
+    /// The sheets in the order of the page: places in `sources`. A sheet that `edit` took out is not here.
+    page: Vec<u32>,
+    /// The rules of the sheets that are out. They stay in `entries`: the numbers of the other rules stay, and with them the kept styles.
+    dead: usize,
     /// The declarations of all rules that are read, one after the other.
     decls: RefCell<Vec<Declared>>,
     /// What a value in `decls` points to: the `calc()` that mix units, and the declarations with `var()`.
@@ -621,7 +650,8 @@ pub struct RuleSet {
     motion: Cell<bool>,
     /// The `@keyframes` rules by name: the sheet, and each step with its place (0 to 1) and where its block is. The blocks are read when an
     /// animation starts (`frames`).
-    keyframes: HashMap<Box<str>, Keyframes>,
+    /// A name can be in more than one sheet: the last sheet of the page counts.
+    keyframes: HashMap<Box<str>, Vec<Keyframes>>,
     /// The `@container` rules around the rule that is added now, and whether the sheets had one (`asks_containers`).
     within: Vec<Rc<crate::container::Query>>,
     queries: bool,
@@ -920,7 +950,7 @@ impl RuleSet {
     }
 
     pub fn new(viewport: (f32, f32)) -> RuleSet {
-        RuleSet { viewport, prefs: at_rules::prefs().key(), entries: Vec::new(), bodies: Vec::new(), sources: Vec::new(), source: 0, decls: RefCell::default(), side: RefCell::default(), layers: vec![Layer { parent: 0 }], layer_by_name: HashMap::new(), layer_scope: 0, shared: HashMap::default(), customs: RefCell::default(), registered: HashMap::new(), fonts: Vec::new(), shapes: Vec::new(), index: Index::default(), shadows: HashMap::default(), parts: Vec::new(), generated: Vec::new(), user: 0, scopes: Scopes::default(), reach: std::cell::OnceCell::new(), tested: std::cell::Cell::new(0), styled: std::cell::Cell::new(0), logical: Cell::new(false), motion: Cell::new(false), pending: None, keyframes: HashMap::new(), within: Vec::new(), queries: false }
+        RuleSet { viewport, prefs: at_rules::prefs().key(), entries: Vec::new(), bodies: Vec::new(), sources: Vec::new(), source: 0, sheets: Vec::new(), page: Vec::new(), dead: 0, decls: RefCell::default(), side: RefCell::default(), layers: vec![Layer { parent: 0 }], layer_by_name: HashMap::new(), layer_scope: 0, shared: HashMap::default(), customs: RefCell::default(), registered: HashMap::new(), fonts: Vec::new(), shapes: Vec::new(), index: Index::default(), shadows: HashMap::default(), parts: Vec::new(), generated: Vec::new(), user: 0, scopes: Scopes::default(), reach: std::cell::OnceCell::new(), tested: std::cell::Cell::new(0), styled: std::cell::Cell::new(0), logical: Cell::new(false), motion: Cell::new(false), pending: None, keyframes: HashMap::new(), within: Vec::new(), queries: false }
     }
 
     /// Does a rule style `::first-line`? Layout then reads the color of a text too: a text with a color of its own gets no first-line style.
@@ -957,7 +987,8 @@ impl RuleSet {
 
     /// The steps of the `@keyframes` rule `name` in the order of their places: the place, from 0 to 1, and the text of the declarations.
     pub fn frames(&self, name: &str) -> Vec<(f32, &str)> {
-        let Some((source, steps)) = self.keyframes.get(name) else { return Vec::new() };
+        let place = |sheet: u32| self.page.iter().position(|&s| s == sheet);
+        let Some((source, steps)) = self.keyframes.get(name).and_then(|all| all.iter().max_by_key(|k| place(k.0))) else { return Vec::new() };
         let mut out: Vec<(f32, &str)> = steps.iter().map(|(at, text)| (*at, &self.sources[*source as usize][text.start as usize..text.end as usize])).collect();
         out.sort_by(|a, b| a.0.total_cmp(&b.0));
         out
@@ -1132,7 +1163,7 @@ impl RuleSet {
     /// Was this set built for a window of `viewport` pixels, the media features of this thread and these sheets (the text of each, in the order of the page, after the
     /// browser's own)? `rule_cache` compares with it before it shares a set.
     pub fn built_from<'a>(&self, viewport: (f32, f32), sheets: impl ExactSizeIterator<Item = &'a str>) -> bool {
-        self.viewport == viewport && self.prefs == at_rules::prefs().key() && self.sources.len() == sheets.len() + 1 && self.sources[1..].iter().zip(sheets).all(|(a, b)| **a == *b)
+        self.viewport == viewport && self.prefs == at_rules::prefs().key() && self.page.len() == sheets.len() + 1 && self.page[1..].iter().zip(sheets).all(|(&a, b)| *self.sources[a as usize] == *b)
     }
 
     /// The bytes that the set owns on the heap now, counted from the sizes of its tables: what `rule_cache` weighs a set by. It grows
@@ -1186,7 +1217,7 @@ impl RuleSet {
             + slots(&self.shadows)
             + self.parts.capacity() * 4
             + reach
-            + self.keyframes.iter().map(|(k, v)| k.len() + std::mem::size_of_val(v) + std::mem::size_of_val(&v.1[..])).sum::<usize>()
+            + self.keyframes.iter().map(|(k, v)| k.len() + std::mem::size_of_val(v) + v.iter().map(|f| size_of_val(f) + size_of_val(&f.1[..])).sum::<usize>()).sum::<usize>()
     }
 
     /// The number of selectors in the set.
@@ -1275,15 +1306,146 @@ impl RuleSet {
         let layer = layer.map_or(Some(0), |path| self.layer_path(0, path));
         if let Some(layer) = layer {
             let rules = self.parse_sheet(text);
+            self.sheets[self.source as usize].placed = layer != 0;
             self.add_rules(doc, rules, origin, layer, 0, 0, None);
         }
+    }
+
+    /// How many sheets the set has with the browser sheet, and the number of the last one (`sheet_roots`).
+    pub fn sheets(&self) -> (usize, u32) {
+        (self.page.len(), self.source)
     }
 
     /// Keep a copy of the text of a sheet, and parse it without reading the blocks of its rules (`ensure` reads them).
     fn parse_sheet<'t>(&mut self, text: &'t str) -> Vec<Rule<'t>> {
         self.source = self.sources.len() as u32;
         self.sources.push(text.into());
+        let at = self.entries.len() as u32;
+        self.sheets.push(Sheet { entries: at..at, scoped: self.layer_scope != 0, ..Sheet::default() });
+        self.page.push(self.source);
         parse_stylesheet_lazy(text)
+    }
+
+    /// Put the sheets `texts` of the document in the place of `out` (a range of the author sheets of the page), with no work for the other sheets.
+    /// The rules that stay keep their numbers, so styles of `compute_kept` are good for `restyle` with the roots of `sheet_roots` for the sheets that
+    /// go in `changed`. `None`: build the set again. Then a sheet needs what is before it (`@layer`), or half of the rules would be of sheets that are out.
+    pub fn edit(mut self, doc: &mut Document, out: std::ops::Range<usize>, texts: &[&str], changed: &mut Vec<u32>) -> Option<RuleSet> {
+        let fixed = |s: &Sheet| s.placed || s.registers || s.scoped;
+        // The browser sheet is the first one.
+        let mut at = out.start + 1;
+        let out: Vec<u32> = self.page.drain(at..out.end + 1).collect();
+        for &s in &out {
+            let sheet = &self.sheets[s as usize];
+            if fixed(sheet) {
+                return None;
+            }
+            self.dead += sheet.entries.len();
+        }
+        if self.dead * 2 > self.entries.len() {
+            return None;
+        }
+        for &s in &out {
+            let gone = self.sheets[s as usize].entries.clone();
+            self.index.remove(&gone);
+            for (_, index) in &mut self.generated {
+                index.remove(&gone);
+            }
+            for i in gone {
+                // Nobody reads the block now, and its text goes.
+                let body = &mut self.bodies[self.entries[i as usize].body as usize];
+                (body.unread, body.decls, body.motion) = (Cell::new(false), Cell::default(), false);
+            }
+            self.sources[s as usize] = Box::default();
+            self.fonts.retain(|f| f.sheet != s);
+            self.keyframes.retain(|_, all| {
+                all.retain(|k| k.0 != s);
+                !all.is_empty()
+            });
+        }
+        changed.extend(&out);
+        for text in texts {
+            self.add_in_layer(doc, text, Origin::Author, None);
+            changed.push(self.source);
+            if fixed(&self.sheets[self.source as usize]) {
+                return None;
+            }
+            self.page.pop();
+            self.page.insert(at, self.source);
+            at += 1;
+        }
+        let mut order = 0;
+        for &s in &self.page {
+            for e in &mut self.entries[self.sheets[s as usize].entries.start as usize..self.sheets[s as usize].entries.end as usize] {
+                e.order = order;
+                order += 1;
+            }
+        }
+        let mut place = vec![0; self.sources.len()];
+        for (i, &s) in self.page.iter().enumerate() {
+            place[s as usize] = i;
+        }
+        self.fonts.sort_by_key(|f| place[f.sheet as usize]);
+        Some(self)
+    }
+
+    /// The roots for `restyle` after the sheets `changed` came or went (`edit`, or `add` at the end): each element that one of their rules matches.
+    /// `false`: style the whole page, as most of it changes.
+    pub fn sheet_roots(&self, doc: &Document, styles: &mut Styles, changed: &[u32], out: &mut Vec<(NodeId, bool)>) -> bool {
+        let mut index = Index::default();
+        for sheet in changed.iter().map(|&s| &self.sheets[s as usize]) {
+            if sheet.registers || sheet.scoped {
+                return false;
+            }
+            for i in sheet.entries.clone() {
+                let e = &self.entries[i as usize];
+                if e.ctx != OWN {
+                    return false;
+                }
+                index.push(i, &e.selector);
+            }
+        }
+        if index.longest == 0 {
+            return true;
+        }
+        let Some(k) = styles.kept.as_deref_mut() else { return false };
+        // An element that does not match now can match later: keep each answer of a `:has()`, as the cascade does.
+        let open = crate::has_answers::Open::new(std::mem::take(&mut k.has));
+        let (mut elements, had) = (0, out.len());
+        let mut filter = AncestorFilter::new(index.bigs(&self.entries).is_some());
+        let mut candidates = Vec::new();
+        let mut stack = vec![(doc.root(), false)];
+        while let Some((node, leaving)) = stack.pop() {
+            if leaving {
+                filter.remove_element(doc, node);
+                continue;
+            }
+            if matches!(doc.data(node), NodeData::Element { .. }) {
+                // With no style it is new (then the change of the tree has a root for it), or in a hidden part: nothing below it has one.
+                if styles.of_node.get(node.index()).is_none_or(|&s| s == NONE) && doc.style_parent(node).is_some() {
+                    continue;
+                }
+                elements += 1;
+                candidates.clear();
+                let work = index.collect(doc, node, &mut candidates, &self.entries, &filter);
+                self.tested.set(self.tested.get() + candidates.len() as u64 + work);
+                let hit = |&i: &u32| {
+                    let e = &self.entries[i as usize];
+                    e.ancestors.iter().take_while(|&&h| h != 0).all(|&h| filter.may_contain(h)) && matches(doc, node, &e.selector)
+                };
+                if candidates.iter().any(hit) {
+                    out.push((node, false));
+                }
+                filter.add_element(doc, node);
+                stack.push((node, true));
+            }
+            let mut child = doc.last_child(node);
+            while let Some(c) = child {
+                stack.push((c, false));
+                child = doc.prev_sibling(c);
+            }
+        }
+        k.has = open.close();
+        (out.len() - had) * 2 <= elements
     }
 
     /// The layer `path` (`a` or `a.b.c`) inside the layer `parent`. It is made when it is new. `None` when a name is not good.
@@ -1349,6 +1511,7 @@ impl RuleSet {
             let rule = match rule {
                 Rule::Style(rule) => rule,
                 Rule::At(at) if &*at.name == "layer" => {
+                    self.sheets[self.source as usize].placed = true;
                     match at.body {
                         // `@layer a, b;` only says the order of the layers.
                         AtBody::None => {
@@ -1368,6 +1531,7 @@ impl RuleSet {
                 // `@property --x { syntax; inherits; initial-value }` goes in `registered`. It adds no rule: `var::Sets` reads it when a value
                 // is looked up. A later `@property` of the same name wins. Types are not checked.
                 Rule::At(at) if &*at.name == "property" => {
+                    self.sheets[self.source as usize].registers = true;
                     let AtBody::Declarations(ds) = &at.body else { continue };
                     let name = at.prelude.trim();
                     let get = |n: &str| ds.iter().rev().find(|d| d.name.eq_ignore_ascii_case(n)).map(|d| d.value.trim());
@@ -1389,6 +1553,7 @@ impl RuleSet {
                     continue;
                 }
                 Rule::At(at) if &*at.name == "font-feature-values" => {
+                    self.sheets[self.source as usize].registers = true;
                     if let AtBody::Rules(kinds) = &at.body {
                         self.shapes.extend(crate::font_set::shapes(at.prelude, kinds));
                     }
@@ -1409,7 +1574,9 @@ impl RuleSet {
                                 list.extend(place.map(|p| (p, text.start as u32..text.end as u32)));
                             }
                         }
-                        self.keyframes.insert(at.prelude.trim().trim_matches(['"', '\'']).into(), (self.source, list));
+                        let all = self.keyframes.entry(at.prelude.trim().trim_matches(['"', '\'']).into()).or_default();
+                        all.retain(|k| k.0 != self.source);
+                        all.push((self.source, list));
                         continue;
                     }
                     let AtBody::Rules(inner) = at.body else { continue };
@@ -1516,7 +1683,7 @@ impl RuleSet {
                 }
             }
             let ancestors = ancestor_hashes(&selector);
-            self.entries.push(Entry { selector, body, layer, origin, ancestors, ctx });
+            self.add_entry(Entry { selector, body, layer, origin, ancestors, ctx, order: index });
             return;
         }
         // A rule for the host, for a slotted node or for a part is not offered to the elements of its tree: the cascade looks for it where it applies.
@@ -1544,7 +1711,13 @@ impl RuleSet {
             }
         }
         let ancestors = ancestor_hashes(&selector);
-        self.entries.push(Entry { selector, body, layer, origin, ancestors, ctx });
+        self.add_entry(Entry { selector, body, layer, origin, ancestors, ctx, order: index });
+    }
+
+    #[inline]
+    fn add_entry(&mut self, entry: Entry) {
+        self.entries.push(entry);
+        self.sheets[self.source as usize].entries.end = self.entries.len() as u32;
     }
 
     /// `CSS.registerProperty`: false when `name` is registered already. A new style is needed after it (the caller restyles). Types are not checked.
@@ -2502,11 +2675,11 @@ impl RuleSet {
             pictures |= body.pics.get();
             let (decls, customs) = (body.decls.get(), body.customs.get());
             for d in &all_decls[decls.0 as usize..decls.1 as usize] {
-                apply(d, e.origin, e.ctx, Some(e.layer), e.selector.specificity, i);
+                apply(d, e.origin, e.ctx, Some(e.layer), e.selector.specificity, e.order);
             }
             if merged.is_none() {
                 for d in &all_customs[customs.0 as usize..customs.1 as usize] {
-                    apply_custom(&mut own, &mut own_at, d, key(d.important, e.origin, e.ctx, Some(e.layer), e.selector.specificity, i));
+                    apply_custom(&mut own, &mut own_at, d, key(d.important, e.origin, e.ctx, Some(e.layer), e.selector.specificity, e.order));
                 }
             }
         }
@@ -2591,7 +2764,7 @@ impl RuleSet {
                 for &i in matched {
                     let (e, decls) = (&self.entries[i as usize], body_of(i).decls.get());
                     let own = all_decls[decls.0 as usize..decls.1 as usize].iter().filter(|d| lands(d, e.origin));
-                    list.extend(own.map(|d| (key(d.important, e.origin, e.ctx, Some(e.layer), e.selector.specificity, i), *d)));
+                    list.extend(own.map(|d| (key(d.important, e.origin, e.ctx, Some(e.layer), e.selector.specificity, e.order), *d)));
                 }
                 list.extend(inline_decls[..inline_core].iter().filter(|d| lands(d, Origin::Author)).map(|d| (key(d.important, Origin::Author, OWN, None, 1 << 30, u32::MAX >> 1), *d)));
                 winners[p] = self.roll_back(list, custom, cx, &|| self.scheme_of(matched, &inline_decls[inline_core..], parent, cx)).map(|(k, v)| {
@@ -2667,7 +2840,7 @@ impl RuleSet {
             let body = &self.bodies[e.body as usize];
             let (start, end) = body.decls.get();
             for d in &all_decls[start as usize..end as usize + usize::from(body.pics.get())] {
-                apply(d, e.origin, e.ctx, Some(e.layer), e.selector.specificity, i);
+                apply(d, e.origin, e.ctx, Some(e.layer), e.selector.specificity, e.order);
             }
         }
         drop(all_decls);
@@ -2731,7 +2904,7 @@ impl RuleSet {
                     let body = &self.bodies[e.body as usize];
                     let end = body.decls.get().1 as usize;
                     let own = all_decls[end..end + usize::from(body.pics.get())].iter().filter(|d| d.property.is_picture() && land(d, e.origin) == Property::CORE + k);
-                    list.extend(own.map(|d| (cascade_key(cx, d.important, e.origin, e.ctx, Some(e.layer), e.selector.specificity, i), *d)));
+                    list.extend(own.map(|d| (cascade_key(cx, d.important, e.origin, e.ctx, Some(e.layer), e.selector.specificity, e.order), *d)));
                 }
                 list.extend(decls.iter().filter(|d| d.property.is_picture() && land(d, Origin::Author) == Property::CORE + k).map(|d| (cascade_key(cx, d.important, Origin::Author, OWN, None, 1 << 30, u32::MAX >> 1), *d)));
                 let Some((_, back)) = self.roll_back(list, custom, cx, &|| false) else { continue };
@@ -2820,7 +2993,7 @@ impl RuleSet {
             let body = &self.bodies[e.body as usize];
             let (start, end) = body.decls.get();
             for d in &all_decls[start as usize..end as usize + usize::from(body.pics.get())] {
-                apply(d, cascade_key(cx, d.important, e.origin, e.ctx, Some(e.layer), e.selector.specificity, i));
+                apply(d, cascade_key(cx, d.important, e.origin, e.ctx, Some(e.layer), e.selector.specificity, e.order));
             }
         }
         for d in inline {

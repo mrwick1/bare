@@ -771,6 +771,8 @@ mod browser_computed_shared_tests;
 #[cfg(test)]
 mod browser_computed_frame_tests;
 #[cfg(test)]
+mod browser_computed_sheet_tests;
+#[cfg(test)]
 mod browser_shared_shadow_tests;
 #[cfg(test)]
 mod browser_computed_radius_tests;
