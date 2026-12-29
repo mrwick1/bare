@@ -33,6 +33,10 @@ element:
 
 The load of notion.com took 37.6 and 39.8 G instructions before, and 29.9 and 32.8 G after.
 
+Pictures of 10 sites with both builds: 7 are equal in every pixel (notion.com, cnn.com, theverge.com, github.com, bbc.com, Wikipedia in English and in
+Arabic). nytimes.com shows one of three pictures, and both builds gave all three in 7 shots. stripe.com and booking.com differ as two runs of the old
+build do.
+
 ## Tests
 
 `parent_key_tests.rs`: only the children of a grid test its rules, and they get the right style; `:lang()` above an element gives the same elements as
