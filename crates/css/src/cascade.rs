@@ -345,7 +345,7 @@ impl Index {
             &mut self.focus
         } else if let Some(Simple::Id(id)) = last.iter().find(|s| matches!(s, Simple::Id(_))) {
             self.by_id.entry(id.clone()).or_default()
-        } else if let Some(&Simple::Class(class)) = last.iter().find(|s| matches!(s, Simple::Class(_))) {
+        } else if let Some(class) = self.by_class.rarest(last) {
             self.by_class.list(class)
         } else if let Some(&Simple::Attr { name, .. }) = last.iter().find(|s| matches!(s, Simple::Attr { .. })) {
             // Every attribute test needs the attribute: an element without it never matches.
@@ -463,6 +463,13 @@ impl ClassBuckets {
             Some(&n) if n != 0 => Some(&self.lists[n as usize - 1]),
             _ => None,
         }
+    }
+
+    /// The class of the compound with the shortest list so far. Atomic CSS puts one class in front of each rule (`.dir.a1`, `.dir.a2`): under
+    /// that class, each element that has it reads all the rules.
+    #[inline]
+    fn rarest(&self, compound: &[Simple]) -> Option<ClassId> {
+        compound.iter().filter_map(|s| if let &Simple::Class(c) = s { Some(c) } else { None }).min_by_key(|&c| self.get(c).map_or(0, Vec::len))
     }
 
     /// The list of the class, made when it is new.

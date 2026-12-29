@@ -66,6 +66,8 @@ mod has_names;
 mod has_names_tests;
 #[cfg(test)]
 mod has_nested_tests;
+#[cfg(test)]
+mod rare_class_tests;
 pub mod selector;
 #[cfg(test)]
 mod calc_infinity_tests;
