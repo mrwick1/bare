@@ -22,7 +22,7 @@ const MAX_ANSWERS: usize = 1 << 18;
 type OfOne = HashMap<NodeId, bool, BuildHasherDefault<Fnv>>;
 
 /// The answers of each `:has()` of a rule set, by its address (the rule set holds it).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Answers {
     of: HashMap<usize, OfOne, BuildHasherDefault<Fnv>>,
     count: usize,

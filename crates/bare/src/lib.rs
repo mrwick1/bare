@@ -767,6 +767,8 @@ mod browser_container_tests;
 #[cfg(test)]
 mod browser_computed_chain_tests;
 #[cfg(test)]
+mod browser_computed_shared_tests;
+#[cfg(test)]
 mod browser_shared_shadow_tests;
 #[cfg(test)]
 mod browser_computed_radius_tests;

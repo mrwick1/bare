@@ -1020,9 +1020,11 @@ impl<E: Eng> Dom<E> {
         let marks = old.as_ref().filter(|_| read).and_then(|_| doc.take_damage(DAMAGE_STYLE));
         drop(doc);
         let doc = self.doc.borrow();
-        if let (Some(old), Some(marks), Some((k, true, styles))) = (old, marks, built.last[0].as_mut())
-            && let Some(st) = Rc::get_mut(styles)
-        {
+        if let (Some(old), Some(marks), Some((k, true, styles))) = (old, marks, built.last[0].as_mut()) {
+            // A window frame can hold the same styles and update them for itself (`restyle_frame`). Then this read takes a copy: a copy of the
+            // tables costs far less than a cascade of the page.
+            let alone = Rc::get_mut(styles).is_some();
+            let st = Rc::make_mut(styles);
             let new = chains(&doc);
             if let Some(changed) = restyle_marks(it, &built.rules, &doc, st, &marks, &old, &new)? {
                 crate::force::style("restyle", t0, changed.len() as u64);
@@ -1032,7 +1034,8 @@ impl<E: Eng> Dom<E> {
                 let least = if lines { Change::Paint } else { Change::Layout };
                 let moved = changed.iter().filter(|&&(n, was)| st.change_of(was, n) >= least).map(|c| c.0).collect();
                 let mut shared = self.geometry.shared.borrow_mut();
-                if shared.as_mut().is_some_and(|s| !s.update(marks, moved)) {
+                // The layout is keyed by the address of its styles, and a copy has another one.
+                if !alone || shared.as_mut().is_some_and(|s| !s.update(marks, moved)) {
                     *shared = None;
                 }
                 drop(shared);
