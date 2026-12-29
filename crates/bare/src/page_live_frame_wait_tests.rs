@@ -111,3 +111,46 @@ fn a_frame_that_goes_while_it_waits_ends() {
     let (log, _) = page(body, "<script src=/slow.js></script>", "log.includes('end') && log.includes('load')");
     assert!(log.starts_with("go") && !log.contains("slow"), "{log}");
 }
+
+/// How many turns a page takes in 300 ms while the file `/slow.js` of its frame is on its way.
+fn turns_of_a_wait(frame: &'static str) -> usize {
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(move || {
+            let server = serve(move |path| match path {
+                "/slow.js" => {
+                    std::thread::sleep(Duration::from_millis(1500));
+                    Reply::js("")
+                }
+                "/" => Reply::new(200, Some("text/html"), "<!DOCTYPE html><iframe src=/frame></iframe>"),
+                _ => Reply::new(200, Some("text/html"), frame),
+            });
+            let mut p = Page::open_cfg(SessionConfig::new(&server.url("/")), (800, 600)).unwrap();
+            let mut run = |until: &dyn Fn() -> bool| {
+                let mut turns = 0;
+                while !until() {
+                    let (now, next) = p.tick();
+                    turns += usize::from(now);
+                    p.nap(next, Duration::ZERO, Duration::from_millis(20));
+                }
+                turns
+            };
+            let end = Instant::now() + Duration::from_secs(10);
+            run(&|| server.hits("/slow.js") > 0 || Instant::now() > end);
+            let end = Instant::now() + Duration::from_millis(300);
+            let turns = run(&|| Instant::now() > end);
+            assert_eq!(server.hits("/slow.js"), 1);
+            turns
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+#[test]
+fn a_page_does_not_spin_while_its_frame_waits() {
+    for frame in ["<script async src=/slow.js></script>", "<script src=/slow.js></script>", "<script defer src=/slow.js></script>", "<link rel=stylesheet href=/slow.js><script>1</script>", "<script>var s = document.createElement('script'); s.src = '/slow.js'; document.head.append(s)</script>"] {
+        let turns = turns_of_a_wait(frame);
+        assert!(turns < 20, "{frame}: {turns} turns");
+    }
+}
