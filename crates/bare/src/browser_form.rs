@@ -145,18 +145,7 @@ impl<E: Eng> Dom<E> {
             return Ok(nearest);
         }
         // Explicit owner: the first element with this ID in tree order, when it is a form. Otherwise none.
-        if want.is_empty() {
-            return Ok(None);
-        }
-        let (mut cur, mut depth) = (top, 0);
-        while let Some((c, d)) = nd::next_in(&doc, top, cur, depth) {
-            it.charge_o(1)?;
-            (cur, depth) = (c, d);
-            if doc.attr(c, Atom::ID) == Some(want) {
-                return Ok(is_form(c).then_some(c));
-            }
-        }
-        Ok(None)
+        Ok(nd::first_with_id::<E>(it, &doc, top, want)?.filter(|&c| is_form(c)))
     }
 
     /// `form.elements`: the listed elements (not `input type=image`) whose form owner is `form`, in tree order of the tree of `form`.
