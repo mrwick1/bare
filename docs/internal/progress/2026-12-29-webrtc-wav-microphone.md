@@ -31,6 +31,16 @@ Pipecat 1.19.0 and its SmallWebRTC prebuilt UI 2.5.0 installed and loaded withou
 
 Unauthenticated comparisons covered YouTube, Reddit, GitHub, Figma, Notion, Amazon, Airbnb, AWS Documentation, Hacker News and Wikipedia. YouTube had an empty text body on both builds. Amazon had a blank result and a synchronous XHR error on one run. A retry on the new build loaded text with clean consoles with the default and with the opt-out. The other eight pages showed text and no new console errors. CPU during the first two seconds after open varied on pages that were still doing work. That sample could not establish idle CPU on those sites.
 
+## Legacy calls and the canvas font
+
+`RTCPeerConnection` now has the legacy `addStream` method and `addstream` event. A 2D canvas context now starts with the font `10px sans-serif`. A second run with the WAV microphone on archMachine gave these results, with no console errors:
+
+- The WebRTC audio sample connected. The receiver got 400 packets with audio energy, and the graph code no longer throws.
+- The Mozilla loopback page connected in audio-only mode. Each peer got about 400 packets with audio energy.
+- The data-channel sample still received its text. The microphone sample still got a live track with the WAV and `NotAllowedError` without it.
+
+The two tests are in `browser_webrtc_stream_tests.rs`. The cost rows below are from before this change.
+
 ## Cost
 
 On archMachine, optimized bare-drive opened a plain data URL and checked text in three clean processes per variant. Median open was 0.5 ms on main 7587957ac and 0.3 ms on the feature branch. The full ranges were 0.4–152.1 ms and 0.3–0.3 ms. Peak RSS was 20,492–20,584 KiB before, 20,932–21,204 KiB after, and 21,240–21,440 KiB with the new build's opt-out. A plain page in bare-mcp ran without a call thread.

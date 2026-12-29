@@ -1126,6 +1126,16 @@
         need(s);
         return st(x).sender;
       }
+      // Legacy, as in Chrome: one sender for each track of the stream that has none.
+      addStream(m) {
+        var self = this,
+          have = this.getSenders().map(function (x) {
+            return x.track;
+          });
+        m.getTracks().forEach(function (t) {
+          if (have.indexOf(t) < 0) self.addTrack(t, m);
+        });
+      }
       removeTrack(sender) {
         var x = st(this).xs.find(function (x) {
           return st(x).sender === sender;
@@ -1257,6 +1267,7 @@
       "icegatheringstatechange",
       "connectionstatechange",
       "track",
+      "addstream",
       "datachannel",
     ]);
 
@@ -1300,9 +1311,10 @@
         st(x).fired = true;
         var t = st(x).receiver.track;
         var ids = c ? c.split(" ") : [];
+        var fresh = [];
         var streams = ids.map(function (id) {
-          var m =
-            (s.streams = s.streams || {})[id] || (s.streams[id] = stream(id));
+          var m = (s.streams = s.streams || {})[id];
+          if (!m) fresh.push((m = s.streams[id] = stream(id)));
           m.addTrack(t);
           return m;
         });
@@ -1314,6 +1326,9 @@
             transceiver: x,
           }),
         );
+        fresh.forEach(function (m) {
+          o.dispatchEvent(ev("addstream", { stream: m }));
+        });
       } else if (kind === 4) {
         var dc =
           a >= 0 ? s.mine[a] : channel(s, c, { ordered: e, protocol: d });

@@ -503,6 +503,8 @@ mod browser_mutation_nodelist_tests;
 #[cfg(test)]
 mod browser_webrtc_tests;
 #[cfg(test)]
+mod browser_webrtc_stream_tests;
+#[cfg(test)]
 mod browser_webaudio_tests;
 #[cfg(test)]
 mod browser_permissions_mic_tests;
