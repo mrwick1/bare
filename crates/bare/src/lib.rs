@@ -202,6 +202,8 @@ mod browser_textarea;
 #[cfg(test)]
 mod browser_controls_tests;
 #[cfg(test)]
+mod browser_form_reads_tests;
+#[cfg(test)]
 mod browser_observer_caps_tests;
 #[cfg(test)]
 mod browser_click_layout_tests;
@@ -785,6 +787,8 @@ mod browser_computed_shared_tests;
 mod browser_computed_frame_tests;
 #[cfg(test)]
 mod browser_computed_sheet_tests;
+#[cfg(test)]
+mod browser_sheet_list_tests;
 #[cfg(test)]
 mod browser_sheet_growth_tests;
 #[cfg(test)]

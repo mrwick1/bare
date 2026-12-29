@@ -71,6 +71,8 @@ mod keep_items;
 #[cfg(test)]
 mod keep_items_tests;
 #[cfg(test)]
+mod keep_static_tests;
+#[cfg(test)]
 mod list_number_tests;
 mod memo;
 pub mod scroll;
@@ -257,11 +259,10 @@ fn layout_with<'a>(doc: &'a Document, styles: &'a Styles, viewport: (f32, f32), 
         }
         cx.out[done.fragment].end = cx.out.len() as u32;
     }
-    // A kept result has no static place inside: with none made now, there is none.
+    let kept = cx.keep.take().map(|k| k.finish(&cx.out, &cx.rel, &cx.bars, &cx.lines, height, doc.pseudo_texts()));
     if cx.statics > 0 {
         fragment::drop_statics(&mut cx.out);
     }
-    let kept = cx.keep.take().map(|k| k.finish(&cx.out, &cx.rel, &cx.bars, &cx.lines, height, doc.pseudo_texts()));
     placed(cx, viewport, height, kept)
 }
 

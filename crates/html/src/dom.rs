@@ -1383,7 +1383,7 @@ impl Document {
     }
 
     /// A number that moves at every change of what a style sheet scan reads that `sheet_nodes` does not tell: an attribute of a `link`, `style` or
-    /// `base` is set or removed, a node joins or leaves one as a child (its text), or `reclaim` freed nodes (a node number can be used again).
+    /// `base` is set or removed, a node joins or leaves one as a child, the text of a child changes, or `reclaim` freed nodes (a node number can be used again).
     /// With the list of `sheet_nodes` it tells if the style sources of the tree are the same. A change that moves `revision` only (any other
     /// element, the text of a node that is not in a `style`) leaves it alone. It only grows.
     pub fn sheet_revision(&self) -> u64 {
@@ -3010,10 +3010,16 @@ impl Document {
         }
     }
 
+    /// The text of `node` changes.
+    fn text_moved(&mut self, node: NodeId) {
+        self.text_revision += 1;
+        self.sheet_revision += u64::from(self.sheet_read.get() && self.parent(node).is_some_and(|p| self.is_sheet_el(p)));
+    }
+
     /// Change the text of a text node, a comment or a doctype. Does nothing for other nodes.
     /// The old bytes stay in the text buffer (see `text_bytes`).
     pub fn set_text(&mut self, node: NodeId, text: &str) {
-        self.text_revision += 1;
+        self.text_moved(node);
         if self.watcher.is_some()
             && let NodeData::Text(old) | NodeData::Comment(old) | NodeData::Doctype(old) = self.nodes[node.index()].data
         {
@@ -3112,7 +3118,7 @@ impl Document {
                 start
             };
             self.text.push_str(text);
-            self.text_revision += 1;
+            self.text_moved(previous);
             self.mark(Mark::Text { node: previous });
             let joined = Span { start: to_u32(start), len: to_u32(self.text.len() - start) };
             self.nodes[previous.index()].data = NodeData::Text(joined);
@@ -4119,6 +4125,14 @@ mod tests {
         assert!(r3 > r2);
         doc.detach(t);
         assert!(doc.sheet_revision() > r3);
+        // The text of a child of a `style`, each way to change it.
+        let text = doc.children(style).next().unwrap();
+        let edits: [fn(&mut Document, NodeId, NodeId); 3] = [|doc, _, t| doc.set_text(t, "c{}"), |doc, _, t| doc.append_text_data(t, "d{}", 3), |doc, style, _| doc.append_text(style, "e{}")];
+        for (i, edit) in edits.into_iter().enumerate() {
+            let r = doc.sheet_revision();
+            edit(&mut doc, style, text);
+            assert!(doc.sheet_revision() > r, "{i}");
+        }
         for name in ["link", "base"] {
             let el = doc.create_element(name);
             let r = doc.sheet_revision();

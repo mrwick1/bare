@@ -56,7 +56,7 @@ impl Document {
     pub fn append_text_data(&mut self, node: NodeId, data: &str, data_units: u32) {
         let Some(sp) = self.grow_span(node) else { return };
         let units = self.text_units(node);
-        self.text_revision += 1;
+        self.text_moved(node);
         if self.watcher.is_some() {
             self.notify(Change::Text { node, old: sp });
         }

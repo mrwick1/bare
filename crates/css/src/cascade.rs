@@ -1038,7 +1038,7 @@ impl RuleSet {
             up = doc.style_parent(a);
         }
         let (mut candidates, mut matched) = (Vec::new(), Vec::new());
-        self.match_shadowed(doc, el, if doc.has_shadow_roots() { scope_of(doc, el) } else { 0 }, &filter, &mut (&mut candidates, &mut matched));
+        self.match_shadowed(doc, el, if doc.has_shadow_roots() { scope_of(doc, el) } else { 0 }, &filter, &mut (&mut candidates, &mut matched), None);
         in_order(&mut matched);
         let own = doc.find_atom("style").and_then(|a| doc.attr(el, a)).unwrap_or("");
         let hint = crate::hints::Hints::new(doc).and_then(|h| h.of(doc, el));
@@ -1097,7 +1097,7 @@ impl RuleSet {
                         _ => return !Self::connected(doc, el),
                     }
                 }
-                if named(&["style"]) {
+                if named(&["style", "part"]) {
                     scope = scope.max(Scope::Own);
                 } else if named(&HINT_ATTRS) {
                     scope = scope.max(Scope::Subtree);
@@ -1913,6 +1913,7 @@ impl RuleSet {
         let mut filter = AncestorFilter::new(TRACK);
         let mut memo = Memo::default();
         let (mut candidates, mut matched): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
+        let mut parts = Parts::default();
         let open = self.open_has(Default::default());
         let mut stack = vec![(doc.root(), false, 0u32)];
         // The walk is a loop with a stack, and not a function that calls itself: a deep tree cannot overflow the call stack.
@@ -1932,7 +1933,7 @@ impl RuleSet {
                     let parent = if parent == NONE { 0 } else { parent };
                     if shadowed {
                         // Outside the hot loop: a page without a shadow root pays one test of a local for this.
-                        self.match_shadowed(doc, node, scope, &filter, &mut (&mut candidates, &mut matched));
+                        self.match_shadowed(doc, node, scope, &filter, &mut (&mut candidates, &mut matched), keep.then_some(&mut parts));
                     } else {
                         self.candidates_with::<TRACK>(doc, node, &mut candidates, &filter);
                         matched.clear();
@@ -1995,7 +1996,7 @@ impl RuleSet {
         styles.customs = customs;
         let has = open.map(crate::has_answers::Open::close).unwrap_or_default();
         if keep {
-            styles.kept = Some(Box::new(StyleKeep { memo, calcs: computed.index, grids, merges, rem: cx.root_font_size, base: styles.styles.len(), has }));
+            styles.kept = Some(Box::new(StyleKeep { memo, calcs: computed.index, grids, merges, rem: cx.root_font_size, base: styles.styles.len(), has, parts }));
         }
         styles
     }
@@ -2014,10 +2015,6 @@ impl RuleSet {
 
     fn restyle_with<const PENDING: bool>(&self, doc: &Document, styles: &mut Styles, roots: &[(NodeId, bool)], changed: &mut Vec<(NodeId, u32)>) -> bool {
         let shadowed = doc.has_shadow_roots();
-        // A change reaches a part through its host and each `exportparts` on the way: not followed here.
-        if shadowed && (!self.parts.is_empty() || self.shadows.values().any(|t| !t.parts.is_empty())) {
-            return false;
-        }
         let html = doc.children(doc.root()).find(|&n| matches!(doc.data(n), NodeData::Element { .. }));
         let Some(mut k) = styles.kept.take() else { return false };
         // A style that a restyle makes stays in the list: a page that makes new ones all the time starts again from time to time.
@@ -2056,7 +2053,9 @@ impl RuleSet {
                 Self::unstyle(doc, styles, vec![n]);
             }
         }
-        let mut order: Vec<(usize, NodeId, bool)> = roots.iter().map(|&(n, sub)| (std::iter::successors(Some(n), |&p| doc.style_parent(p)).count(), n, sub)).collect();
+        let open = self.open_has(std::mem::take(&mut k.has));
+        let parts = self.part_roots(doc, styles, &mut k.parts);
+        let mut order: Vec<(usize, NodeId, bool)> = roots.iter().chain(&parts).map(|&(n, sub)| (std::iter::successors(Some(n), |&p| doc.style_parent(p)).count(), n, sub)).collect();
         order.sort_unstable_by_key(|r| (r.0, r.1.index(), !r.2));
         order.dedup_by(|a, b| a.1 == b.1);
         let mut whole: std::collections::HashSet<usize, BuildHasherDefault<Fnv>> = Default::default();
@@ -2070,7 +2069,6 @@ impl RuleSet {
             true
         });
         let (mut candidates, mut matched): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
-        let open = self.open_has(std::mem::take(&mut k.has));
         // As in `walk`: the tree of the cascade (the flat tree with the slots in it), and in a shadow tree the browser's rules and the rules
         // of the tree. The third value is the tree of the node (`scope_of`).
         let mut stack: Vec<(NodeId, bool, u32)> = Vec::new();
@@ -2111,7 +2109,7 @@ impl RuleSet {
                 let parent = doc.style_parent(node).map_or(0, |p| styles.of_node[p.index()]);
                 let parent = if parent == NONE { 0 } else { parent };
                 if shadowed {
-                    self.match_shadowed(doc, node, scope, &filter, &mut (&mut candidates, &mut matched));
+                    self.match_shadowed(doc, node, scope, &filter, &mut (&mut candidates, &mut matched), Some(&mut k.parts));
                 } else {
                     self.candidates(doc, node, &mut candidates, &filter);
                     matched.clear();
@@ -2405,7 +2403,7 @@ impl RuleSet {
     /// tree. A host also gets the `:host` rules of its tree, a node that a slot takes the `::slotted()` rules of the tree of the slot, and an
     /// element with a `part` the `::part()` rules of the trees around it.
     #[inline(never)]
-    fn match_shadowed(&self, doc: &Document, node: NodeId, scope: u32, filter: &AncestorFilter, (candidates, matched): &mut (&mut Vec<u32>, &mut Vec<u32>)) {
+    fn match_shadowed(&self, doc: &Document, node: NodeId, scope: u32, filter: &AncestorFilter, (candidates, matched): &mut (&mut Vec<u32>, &mut Vec<u32>), parts: Option<&mut Parts>) {
         self.candidates(doc, node, candidates, filter);
         if scope != 0 {
             candidates.retain(|&i| self.entries[i as usize].origin == Origin::UserAgent);
@@ -2443,16 +2441,44 @@ impl RuleSet {
             }
         }
         if scope != 0 {
-            self.match_parts(doc, node, matched);
+            let at = matched.len();
+            if self.match_parts(doc, node, matched)
+                && let Some(parts) = parts
+            {
+                parts.insert(node, matched[at..].into());
+            }
         }
     }
 
+    /// The elements whose `::part()` rules are not the ones of their last style. A change reaches a part through its host, the tree around the host
+    /// and each `exportparts` on the way, so this matches the rules of each part again. There are few: only an element with a `part` is in the list.
+    fn part_roots(&self, doc: &Document, styles: &Styles, parts: &mut Parts) -> Vec<(NodeId, bool)> {
+        let (mut roots, mut now) = (Vec::new(), Vec::new());
+        if self.parts.is_empty() && self.shadows.values().all(|t| t.parts.is_empty()) {
+            return roots;
+        }
+        parts.retain(|&node, had| {
+            // It has no style: it is gone or hidden, and it comes back to the list with its next style.
+            if styles.of_node[node.index()] == NONE {
+                return false;
+            }
+            now.clear();
+            let is_part = self.match_parts(doc, node, &mut now);
+            if **had != *now {
+                roots.push((node, false));
+                *had = now.as_slice().into();
+            }
+            is_part
+        });
+        roots
+    }
+
     /// The `::part()` rules for `node`, an element of a shadow tree. A rule of the tree around the host matches when the host matches the selector
-    /// and `node` has all the names. Each host on the way out passes on the parts that its `exportparts` names.
-    fn match_parts(&self, doc: &Document, node: NodeId, matched: &mut Vec<u32>) {
-        let Some(part) = doc.find_atom("part") else { return };
+    /// and `node` has all the names. Each host on the way out passes on the parts that its `exportparts` names. `false`: `node` has no `part`.
+    fn match_parts(&self, doc: &Document, node: NodeId, matched: &mut Vec<u32>) -> bool {
+        let Some(part) = doc.find_atom("part") else { return false };
         let export = doc.find_atom("exportparts");
-        let Some(names) = doc.attr(node, part) else { return };
+        let Some(names) = doc.attr(node, part) else { return false };
         let mut names: Vec<String> = names.split_ascii_whitespace().map(str::to_string).collect();
         let mut root = doc.tree_root(node);
         while !names.is_empty()
@@ -2481,6 +2507,7 @@ impl RuleSet {
             names = next;
             root = outer;
         }
+        true
     }
 
     /// Does a list of the index of the document or of a shadow tree have a split? Then the ancestor filter keeps the hashes of its path.
@@ -3719,7 +3746,11 @@ struct StyleKeep {
     base: usize,
     /// What the `:has()` of the rules answered for the styles.
     has: crate::has_answers::Answers,
+    parts: Parts,
 }
+
+/// Each element of a shadow tree with a `part`, and the `::part()` rules that its style has.
+type Parts = HashMap<NodeId, Box<[u32]>, BuildHasherDefault<Fnv>>;
 
 /// The styles that `getComputedStyle` asked for, and the styles of their ancestors, in one document at one revision (`RuleSet::style_chain`). The
 /// ancestor filter stays open on the path of the last read, so that a read of the next element in the document pays for the steps that differ.
@@ -3739,7 +3770,7 @@ pub struct StyleChain {
 impl StyleChain {
     /// No element has a style yet. It is the size of `doc`: the document must not change while the chain is used.
     pub fn new(rules: &RuleSet, doc: &Document) -> StyleChain {
-        let kept = StyleKeep { memo: Memo::default(), calcs: HashMap::default(), grids: grid::Kept::default(), merges: Merges::default(), rem: 16.0, base: 1, has: crate::has_answers::Answers::lost() };
+        let kept = StyleKeep { memo: Memo::default(), calcs: HashMap::default(), grids: grid::Kept::default(), merges: Merges::default(), parts: Parts::default(), rem: 16.0, base: 1, has: crate::has_answers::Answers::lost() };
         let styles = Styles { styles: vec![ComputedStyle::initial()], of_node: vec![NONE; doc.len()], calcs: Vec::new(), grids: Vec::new(), customs: rules.sets(), spaced: false, wrapping: false, contents: false, used: 0, kept: Some(Box::new(kept)), partial: true, generated: HashMap::default(), pseudo_nodes: RefCell::default(), letters: RefCell::default() };
         StyleChain {
             styles: Rc::new(styles),
