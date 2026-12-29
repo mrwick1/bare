@@ -27,7 +27,7 @@
 //! the decodes that run at once.
 //!
 //! An `<img loading="lazy">` waits until its box is within `LAZY_NEAR` of the window, as in Chrome (`lazy_step`). The page looks at the boxes of a
-//! new frame, after a scroll, and when it is idle with a lazy picture that it did not look at yet. A picture with no box waits. A capture that is taller than
+//! new frame, after a scroll, and when it is idle with a lazy picture that it did not look at yet, or after a change of the page (`lazy_due`). A picture with no box waits. A capture that is taller than
 //! the window asks for the pictures that it shows (`Page::load_lazy`).
 //!
 //! Elements with one URL share one download and one bitmap, also when they ask at different times (the "list of available images" of the HTML
@@ -54,6 +54,9 @@ const DECODING: usize = 64 << 20;
 pub const MAX_PICTURES: usize = 512;
 /// Downloads at once for one page. The workers are shared with the scripts and the `fetch` calls of the page.
 const INFLIGHT: usize = 4;
+
+/// The shortest time between two looks at the lazy pictures of a page that a script changes: each look can cost a layout.
+const LAZY_LOOK: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// How far outside the window a lazy picture starts to load (Chrome, on a fast connection).
 const LAZY_NEAR: f32 = 1250.0;
@@ -82,6 +85,9 @@ pub(crate) struct Images {
     lazy_new: bool,
     /// The frame (`Page::epoch`) and the scroll offsets of that look.
     lazy_seen: (u64, bare_paint::Scroll),
+    /// The render key of that look, and when an idle page made a frame for one (`LAZY_LOOK`).
+    lazy_key: [u64; 8],
+    lazy_looked: Option<std::time::Instant>,
     /// When a lazy picture was queued last: a capture waits for it (`CAPTURE_WAIT`).
     lazy_at: Option<std::time::Instant>,
     /// The CSS pictures: the numbers that were asked for, the ones that wait for a worker, and the ones on their way.
@@ -407,7 +413,7 @@ impl Page {
                 self.touched();
             }
             // The picture that arrived can move a lazy one near the window.
-            if !self.images.pending() && (arrived && !self.images.lazy.is_empty() || self.lazy_due()) {
+            if !self.images.pending() && (arrived && !self.images.lazy.is_empty() || self.lazy_due(false).is_some()) {
                 self.load_near();
             }
             if !self.images.pending() || bare_net::vclock::instant() >= end {
@@ -614,12 +620,20 @@ impl Page {
         (arrived || css_arrived || font_moved, finished || font_ended)
     }
 
-    /// Must an idle page make a frame for its lazy pictures: one is new, or the page scrolled since the last look? Only after `load`: before it,
-    /// the layout still changes with each script.
-    pub(crate) fn lazy_due(&mut self) -> bool {
-        !self.images.lazy.is_empty()
-            && self.images_level() == 2
-            && (self.images.lazy_new || self.source.browser().is_some_and(|b| *b.scroll() != self.images.lazy_seen.1))
+    /// When must an idle page make a frame for its lazy pictures? At once after `load`, when one is new or the page scrolled since the last look.
+    /// When the page changed (a script can move a picture into the window), and before `load` or on a page with a task that is due now (`busy`),
+    /// `LAZY_LOOK` after the last look. `None`: nothing changed.
+    pub(crate) fn lazy_due(&mut self, busy: bool) -> Option<std::time::Instant> {
+        if self.images.lazy.is_empty() {
+            return None;
+        }
+        let (loaded, b) = (self.images_level() == 2, self.source.browser()?);
+        let moved = self.images.lazy_new || *b.scroll() != self.images.lazy_seen.1;
+        if !moved && b.render_key() == self.images.lazy_key {
+            return None;
+        }
+        let last = self.images.lazy_looked.or(self.images.scanned).filter(|_| busy || !(moved && loaded));
+        Some(last.map_or_else(bare_net::vclock::instant, |t| t + LAZY_LOOK))
     }
 
     /// Queue the lazy pictures with a box near the window, or with `span` the ones in that part of the page (window coordinates, down). It reads
@@ -629,7 +643,7 @@ impl Page {
             return;
         }
         let size = self.viewport();
-        let Page { source, frame, images, epoch, .. } = self;
+        let Page { source, frame, images, epoch, key, .. } = self;
         let (Some(b), Some(f)) = (source.browser(), frame.as_ref()) else { return };
         let s = b.scroll().clone();
         if span.is_none() && !images.lazy_new && images.lazy_seen.0 == *epoch && images.lazy_seen.1 == s {
@@ -660,6 +674,7 @@ impl Page {
             }
         }
         images.lazy_seen = (*epoch, s);
+        images.lazy_key = key.1;
     }
 
     /// Make a frame, and queue the lazy pictures near the window. Gives whether there was one.
@@ -667,8 +682,12 @@ impl Page {
         let waited = self.images.lazy.len();
         self.images.lazy_new = false;
         self.images.lazy_seen = (u64::MAX, self.source.browser().map(|b| b.scroll().clone()).unwrap_or_default());
+        self.images.lazy_looked = Some(bare_net::vclock::instant());
+        self.touched();
         self.frame_now();
         self.lazy_step(None);
+        // Also when there is no frame: the next look comes after the next change.
+        self.images.lazy_key = self.source.browser().map(|b| b.render_key()).unwrap_or_default();
         self.images.lazy.len() < waited
     }
 
