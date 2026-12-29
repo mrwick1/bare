@@ -38,7 +38,8 @@
 //! mode: `Kids::poll`, the round returns after one pass and never waits). Children run in slot order, a child's own children inside
 //! its turn. So the order is fixed: the iframe elements in the order that the driver met them (document order for the frames of the
 //! parsed page, then the order of insertion), depth first.
-//! A turn of a child that waits for a network reply blocks the parent in this turn (the same as the parent does when it is not live).
+//! A frame of a live page is live too: its turn waits for no script, sheet or reply, and a later turn goes on. The turn of a worker, and of
+//! any child of a page that is not live, waits for its replies and blocks the parent.
 //!
 //! Messages. `postMessage` on a `RemoteWindow` clones the message in the sender and puts it in the outbox of the sender's `Dom`
 //! (`Kids::outbox`: target side, target origin, sender origin, a heap-free `State`, the transfer list as data). The driver moves it, so
@@ -879,6 +880,11 @@ impl<E: Eng> Browser<E> {
         b.set_emulation(emu.as_deref()).map_err(|_| "the emulation could not be set".to_string())?;
         if self.uses_virtual_clock() {
             b.use_virtual_clock();
+        }
+        // A frame of a live page waits for no download in its turn either: the page and the other frames go on.
+        if self.live() && matches!(of, Of::Frame(_)) {
+            b.dom.fetch.live.set(true);
+            b.dom.scripts.split.set(true);
         }
         let delta = self.now() - b.now();
         b.attach_storage(self.dom.nav.s.borrow().store.clone());
