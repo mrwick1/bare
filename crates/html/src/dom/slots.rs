@@ -31,15 +31,33 @@ impl Document {
     }
 
     /// `node` joins or leaves `parent`: the assignment changes when `parent` is a host, or when `node` has a `<slot>` in it.
+    #[inline(always)]
     pub(super) fn slots_linked(&mut self, node: NodeId, parent: NodeId) {
-        if self.slots.get_mut().is_some() && (self.shadow_of.contains_key(&(parent.index() as u32)) || self.may_hold_slot(node)) {
+        if self.slots.get_mut().is_some() {
+            self.slots_linked_cold(node, parent);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn slots_linked_cold(&mut self, node: NodeId, parent: NodeId) {
+        if self.shadow_of.contains_key(&(parent.index() as u32)) || self.may_hold_slot(node) {
             self.slots_moved();
         }
     }
 
     /// The attribute `name` of an element with the tag `tag` changes.
+    #[inline(always)]
     pub(super) fn slots_attr(&mut self, tag: Atom, name: Atom) {
-        if self.slots.get_mut().is_some() && (self.atom_str(name) == "slot" || self.atom_str(name) == "name" && self.atom_str(tag) == "slot") {
+        if self.slots.get_mut().is_some() {
+            self.slots_attr_cold(tag, name);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn slots_attr_cold(&mut self, tag: Atom, name: Atom) {
+        if self.atom_str(name) == "slot" || self.atom_str(name) == "name" && self.atom_str(tag) == "slot" {
             self.slots_moved();
         }
     }
