@@ -26,7 +26,7 @@ impl Host {
             return lock(&self.net).fork();
         }
         // The folder of the CRL store is set by the first client that has a disk cache, so it waits for the first session that uses one.
-        lock(self.disk.get_or_init(|| Mutex::new(lock(&self.net).fork().with_disk_cache(bare_os::agent_cache_dir().map(|d| d.join("http")))))).fork()
+        lock(self.disk.get_or_init(|| Mutex::new(bare_drive::run::with_disk(lock(&self.net).fork())))).fork()
     }
 }
 

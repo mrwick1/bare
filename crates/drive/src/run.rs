@@ -428,7 +428,12 @@ pub struct Session {
 /// A network client with the shared HTTP disk cache (`BARE_CACHE_DIR` empty: none, as in a dev build with no `BARE_CACHE_DIR`).
 /// For a session that has a disk profile. A session that must repeat exactly uses `Client::new`.
 pub fn disk_client() -> bare_net::http::Client {
-    bare_net::http::Client::new().with_disk_cache(bare_os::agent_cache_dir().map(|d| d.join("http")))
+    with_disk(bare_net::http::Client::new())
+}
+
+/// `client` with that cache. The replies of a server on this machine stay in memory, except in a folder that the caller chose.
+pub fn with_disk(client: bare_net::http::Client) -> bare_net::http::Client {
+    client.with_disk_cache_for(bare_os::agent_cache_dir().map(|d| d.join("http")), std::env::var_os("BARE_CACHE_DIR").is_some())
 }
 
 impl Session {

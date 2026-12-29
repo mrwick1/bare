@@ -20,6 +20,8 @@ type Id = [u8; 32];
 
 pub(super) struct Disk {
     dir: PathBuf,
+    /// Does it keep the replies of a server on this machine?
+    pub(super) local: bool,
     cap: u64,
     pending: Arc<Mutex<Pending>>,
     worker: OnceLock<Option<(mpsc::Sender<Job>, JoinHandle<()>)>>,
@@ -38,9 +40,10 @@ struct Job {
 }
 
 impl Disk {
-    pub(super) fn new(dir: PathBuf) -> Self {
+    pub(super) fn new(dir: PathBuf, local: bool) -> Self {
         Self {
             dir,
+            local,
             cap: CAP,
             pending: Arc::default(),
             worker: OnceLock::new(),

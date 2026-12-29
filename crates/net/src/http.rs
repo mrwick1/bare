@@ -70,6 +70,10 @@ mod quick_ack_tests;
 mod cache_clear_tests;
 
 #[cfg(test)]
+#[path = "http_private_cache_tests.rs"]
+mod private_cache_tests;
+
+#[cfg(test)]
 #[path = "http_fetch_cache_tests.rs"]
 mod fetch_cache_tests;
 
@@ -376,6 +380,11 @@ impl Plan<'_> {
         };
         self.cookies.on && self.method == Method::Get && !self.headers.iter().any(|(n, _)| own(n))
     }
+
+    /// Did the author set a header that can say who asks (`X-Auth-Token`)? The reply then belongs to this profile, also when it says `public`.
+    fn named(&self) -> bool {
+        !self.headers.iter().all(|(n, _)| n.get(..10).is_some_and(|p| p.eq_ignore_ascii_case("sec-fetch-")) || ["accept", "accept-language", "referer"].iter().any(|h| n.eq_ignore_ascii_case(h)))
+    }
 }
 
 /// The `cache` option of `fetch` (Fetch standard, "cache mode").
@@ -528,12 +537,18 @@ impl Client {
 
     /// Enable the shared disk tier in this directory. With no directory the cache stays in memory.
     /// The first directory also places the CRL store in a sibling `crl` directory.
-    pub fn with_disk_cache(mut self, dir: Option<PathBuf>) -> Client {
+    pub fn with_disk_cache(self, dir: Option<PathBuf>) -> Client {
+        self.with_disk_cache_for(dir, true)
+    }
+
+    /// `with_disk_cache`, but with `local` false the replies of a server on this machine stay in memory: a dev server changes its files
+    /// under the same URL, and the disk saves no time there.
+    pub fn with_disk_cache_for(mut self, dir: Option<PathBuf>, local: bool) -> Client {
         if let Some(dir) = &dir {
             // CRLs go next to the HTTP cache: `<cache>/http` gives `<cache>/crl`.
             crate::revocation::use_dir(dir.with_file_name("crl"));
         }
-        self.disk = dir.map(|dir| Arc::new(disk_cache::Disk::new(dir)));
+        self.disk = dir.map(|dir| Arc::new(disk_cache::Disk::new(dir, local)));
         self
     }
 
@@ -543,8 +558,9 @@ impl Client {
         move |worker| worker.disk = disk
     }
 
-    fn disk(&self) -> Option<&disk_cache::Disk> {
-        self.disk.as_deref().filter(|_| self.tape.is_none() && !self.roots.get().is_some_and(|r| matches!(r, Ok((_, false)))))
+    /// The disk tier for a request to `host`.
+    fn disk(&self, host: &str) -> Option<&disk_cache::Disk> {
+        self.disk.as_deref().filter(|d| (d.local || !cookie::loopback(host)) && self.tape.is_none() && !self.roots.get().is_some_and(|r| matches!(r, Ok((_, false)))))
     }
 
     /// Record or replay with this tape, for this client and its forks (a test; the environment does it for `new`).
@@ -802,7 +818,7 @@ impl Client {
         if cached {
             match freshness(&response) {
                 Some(fresh_for) if response.status == 200 && vary_ok(&response) && (!fresh_for.is_zero() || has_validator(&response)) => {
-                    self.store(key.unwrap_or_else(|| cache_key(req.url)), response.clone(), fresh_for, anonymous);
+                    self.store(key.unwrap_or_else(|| cache_key(req.url)), response.clone(), fresh_for, anonymous, plan.named());
                 }
                 // A reply that is not stored replaces the stored one. With nothing stored, there is nothing to remove (and no disk call).
                 _ if known => self.forget(&key.unwrap_or_else(|| cache_key(req.url))),
@@ -875,7 +891,7 @@ impl Client {
         if body.len() + 512 <= MAX_CACHE {
             let mut stored = Response::clone(response);
             stored.body = body.to_vec();
-            self.store(key.clone(), Arc::new(stored), fresh_for, *anonymous);
+            self.store(key.clone(), Arc::new(stored), fresh_for, *anonymous, false);
         }
     }
 
@@ -973,7 +989,7 @@ impl Client {
         let response = Arc::new(response);
         match freshness(&response) {
             Some(fresh_for) if response.status == 200 && vary_ok(&response) && (!fresh_for.is_zero() || has_validator(&response)) => {
-                self.store(key, response.clone(), fresh_for, anonymous);
+                self.store(key, response.clone(), fresh_for, anonymous, false);
             }
             _ => self.forget(&key),
         }
@@ -981,7 +997,7 @@ impl Client {
     }
 
     fn lookup(&self, url: &Url, plan: &Plan) -> (Option<CacheKey>, Lookup) {
-        let disk = self.disk();
+        let disk = self.disk(&url.host);
         let cache = self.cache.lock().unwrap();
         if disk.is_none() && cache.map.is_empty() {
             return (None, Lookup::Miss);
@@ -1014,9 +1030,9 @@ impl Client {
         }
     }
 
-    fn store(&self, key: CacheKey, response: Arc<Response>, fresh_for: Duration, anonymous: bool) {
-        let owner = self.owner_of(&response);
-        let disk = self.disk().filter(|_| anonymous).map(|disk| (disk, disk_key(&key, self.site.as_deref())));
+    fn store(&self, key: CacheKey, response: Arc<Response>, fresh_for: Duration, anonymous: bool, named: bool) {
+        let owner = if named { self.jar.lock().unwrap_or_else(|e| e.into_inner()).id() } else { self.owner_of(&response) };
+        let disk = self.disk(&key.1).filter(|_| anonymous).map(|disk| (disk, disk_key(&key, self.site.as_deref())));
         let mut cache = self.cache.lock().unwrap();
         cache.put(key, response.clone(), fresh_for, owner);
         if let Some((disk, key)) = disk {
@@ -1034,7 +1050,7 @@ impl Client {
         let cached = cache.map.get_mut(key).unwrap();
         cached.owner = self.owner_of(&stored);
         let keep = freshness(&stored).is_some() && vary_ok(&stored);
-        if let Some(disk) = self.disk() {
+        if let Some(disk) = self.disk(&key.1) {
             if anonymous && keep && cached.owner == 0 && disk_allowed(&stored) {
                 disk.put(disk_key(key, self.site.as_deref()), stored.clone(), cached.fresh_for);
             } else {
@@ -1050,7 +1066,7 @@ impl Client {
     fn forget(&self, key: &CacheKey) {
         let mut cache = self.cache.lock().unwrap();
         cache.forget(key);
-        if let Some(disk) = self.disk() {
+        if let Some(disk) = self.disk(&key.1) {
             disk.forget(&disk_key(key, self.site.as_deref()));
         }
     }
