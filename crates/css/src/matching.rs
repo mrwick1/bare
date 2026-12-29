@@ -308,6 +308,11 @@ fn simple_matches(doc: &Document, el: NodeId, simple: &Simple) -> bool {
 #[cold]
 #[inline(never)]
 fn has_matches(doc: &Document, el: NodeId, h: &crate::selector::Has) -> bool {
+    crate::has_answers::answer(h, el, || has_now(doc, el, h))
+}
+
+/// `has_matches` of the tree as it is, also when the cascade has an answer.
+pub(crate) fn has_now(doc: &Document, el: NodeId, h: &crate::selector::Has) -> bool {
     let over = HAS_WORK.with(|w| {
         let v = w.get();
         w.set(HasWork { depth: v.depth + 1, ..v });

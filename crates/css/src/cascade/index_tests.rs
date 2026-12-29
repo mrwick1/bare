@@ -314,14 +314,17 @@ fn a_restyle_gives_the_styles_of_a_new_compute_with_every_split() {
         let mut sets: Vec<RuleSet> = FROM.iter().map(|&from| rules_of(&mut doc, &[&css], from)).collect();
         let mut kept: Vec<Styles> = sets.iter().map(|s| s.compute_kept(&doc)).collect();
         let elements = all(&doc);
+        doc.track_damage(bare_html::dom::DAMAGE_STYLE);
         for _ in 0..1 + r.next(4) {
             let el = elements[r.next(elements.len())];
             doc.set_attr(el, "class", &format!("{} {}", r.pick(&CLASSES), r.pick(&CLASSES)));
         }
+        let marks = doc.take_damage(bare_html::dom::DAMAGE_STYLE).unwrap();
         let html_el = doc.children(doc.root()).find(|&n| matches!(doc.data(n), NodeData::Element { .. })).unwrap();
         let fresh = sets[0].compute(&doc);
         let want: Vec<Option<ComputedStyle>> = elements.iter().map(|&n| fresh.style(n).cloned()).collect();
         for (k, (set, styles)) in sets.iter_mut().zip(&mut kept).enumerate() {
+            assert!(set.has_roots(&doc, styles, &marks, &[], &mut Vec::new()));
             if set.restyle(&doc, styles, &[(html_el, true)], &mut Vec::new()) {
                 let got: Vec<Option<ComputedStyle>> = elements.iter().map(|&n| styles.style(n).cloned()).collect();
                 assert!(got == want, "case {i}: restyle with split from {} gives other styles\n{html}\n{css}", FROM[k]);
@@ -475,7 +478,7 @@ fn a_restyle_from_the_marks_of_a_page_with_shadow_trees_gives_the_styles_of_a_ne
         }
         let Some(marks) = doc.take_damage(bare_html::dom::DAMAGE_STYLE) else { continue };
         let mut roots = Vec::new();
-        if !marks.iter().all(|&m| rules.roots(&doc, m, &mut roots)) {
+        if !marks.iter().all(|&m| rules.roots(&doc, m, &mut roots)) || !rules.has_roots(&doc, &mut styles, &marks, &[], &mut roots) {
             continue;
         }
         cases += 1;

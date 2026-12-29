@@ -1520,7 +1520,7 @@ fn restyle_marks<E: Eng>(it: &mut E::Vm, rules: &RuleSet, doc: &bare_html::dom::
         }
     }
     use bare_css::selector::{USES_ACTIVE, USES_FOCUS, USES_HOVER};
-    if ![USES_HOVER, USES_ACTIVE, USES_FOCUS].iter().zip(old.iter().zip(new)).all(|(&uses, (old, new))| rules.has_user_roots(uses, old, new, &mut roots)) {
+    if !rules.has_roots(doc, styles, marks, &[(USES_HOVER, &old[0], &new[0]), (USES_ACTIVE, &old[1], &new[1]), (USES_FOCUS, &old[2], &new[2])], &mut roots) {
         return Ok(None);
     }
     Scopes::user_roots(scopes.hover, &old[0], &new[0], doc, &mut roots);

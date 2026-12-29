@@ -212,7 +212,7 @@ pub enum Simple {
     /// Not a selector: the condition of the `@container` around the rule (`container.rs`).
     Container(std::rc::Rc<crate::container::Query>),
     /// `:has(> .a, .b)`: an element after it or below it matches one relative selector.
-    Has(Box<Has>),
+    Has(std::rc::Rc<Has>),
 }
 
 /// The arguments of `Simple::Has`. Each one is a complex selector from the right to the left, and its last compound is `Simple::Scope` of
@@ -833,7 +833,7 @@ impl Parser<'_, '_> {
                     *total += add;
                 }
                 self.in_has = false;
-                Some(Simple::Has(Box::new(Has { args, anchor, sibling })))
+                Some(Simple::Has(std::rc::Rc::new(Has { args, anchor, sibling })))
             }
             Token::Function(name) if name.eq_ignore_ascii_case("host") || name.eq_ignore_ascii_case("host-context") => {
                 // The argument is one compound. It counts like the argument of `:is()`, and the pseudo-class like a class.
