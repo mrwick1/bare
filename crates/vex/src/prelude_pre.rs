@@ -69,6 +69,7 @@ pub(crate) const PRE: &[(&str, Pd)] = &[
     ("arrayPut", Native(crate::bi_array::prelude_array_put, 3, "arrayPut")),
     ("needGroups", Func("needGroups")),
     ("groupOf", Native(crate::bi_collections::prelude_group_of, 2, "groupOf")),
+    ("hasIterator", Native(crate::bi_array::prelude_has_iterator, 1, "hasIterator")),
     ("arraySortDefault", Native(crate::bi_array::prelude_sort_default, 3, "arraySortDefault")),
 ];
 

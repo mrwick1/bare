@@ -123,11 +123,11 @@ impl Decoder {
     }
 
     /// Decode one packet into `out` and return the sample count. `None` is a lost packet: the decoder conceals 20 ms.
-    /// A packet that holds more than 20 ms is an error.
+    /// For incoming packets, the output may hold up to 120 ms.
     pub fn decode(
         &mut self,
         packet: Option<&[u8]>,
-        out: &mut [i16; FRAME],
+        out: &mut [i16],
     ) -> Result<usize, String> {
         let (data, len) = match packet {
             Some(p) => (
@@ -136,14 +136,19 @@ impl Decoder {
             ),
             None => (null(), 0),
         };
-        // SAFETY: a live decoder; `data` is null or valid for `len` bytes, and `out` holds `FRAME` mono samples.
+        let size = match packet {
+            Some(_) => c_int::try_from(out.len()).map_err(|_| "Opus buffer too long")?,
+            None if out.len() >= FRAME => FRAME as c_int,
+            None => return Err("Opus concealment needs a 20 ms buffer".into()),
+        };
+        // SAFETY: a live decoder; `data` is null or valid for `len` bytes and `out` holds `size` mono samples.
         let n = unsafe {
             (self.o.decode)(
                 self.s.as_ptr(),
                 data,
                 len,
                 out.as_mut_ptr(),
-                FRAME as c_int,
+                size,
                 0,
             )
         };

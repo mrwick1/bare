@@ -76,8 +76,7 @@ fn a_write_in_a_nested_rule_reaches_the_read() {
     assert_eq!(run("r[2].cssRules[0].style.height = '9px'; r[2].cssText"), "@media (min-width: 1px) { .m { color: red; height: 9px; } }");
     assert_eq!(run("r[3].cssRules[0].style.color = 'blue'; c('n', 'color')"), "rgb(0, 0, 0)");
     assert_eq!(run("r[4].cssRules[0].style.color = 'blue'; c('q', 'color')"), "rgb(0, 0, 255)");
-    // `@layer` has no `cssRules` here: its rules keep the sheet text.
-    assert_eq!(run("r[5].cssRules + '|' + c('l', 'color')"), "undefined|rgb(255, 0, 0)");
+    assert_eq!(run("r[5].cssRules[0].style.color = 'blue'; c('l', 'color')"), "rgb(0, 0, 255)");
     // A nested write, then a top-level write in the same sheet, then a read of both.
     assert_eq!(run("r[2].cssRules[0].style.color = 'blue'; r[1].style.color = 'green'; c('m', 'color') + c('b', 'color')"), "rgb(0, 0, 255)rgb(0, 128, 0)");
 }

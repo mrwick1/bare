@@ -53,10 +53,15 @@ pub struct Filter {
     pub permitted: bool,
     /// Tests only: every address passes, so two peers can talk on loopback.
     pub allow_all: bool,
+    /// An explicitly configured local WAV session uses only IPv4 loopback peers.
+    pub loopback: bool,
 }
 
 impl Filter {
     pub fn allows(&self, ip: IpAddr) -> bool {
+        if self.loopback {
+            return self.permitted && ip.is_ipv4() && ip.is_loopback();
+        }
         self.allow_all
             || match class(ip) {
                 Class::Public => true,

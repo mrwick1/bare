@@ -53,6 +53,9 @@ mod supported_values_tests;
 #[path = "bi_intl_compact_tests.rs"]
 mod compact_tests;
 #[cfg(test)]
+#[path = "bi_intl_list_format_tests.rs"]
+mod list_format_tests;
+#[cfg(test)]
 #[path = "bi_intl_live_sites_tests.rs"]
 mod live_sites_tests;
 #[cfg(test)]
@@ -209,7 +212,7 @@ fn constructor<const K: usize>(rt: &mut Realm) -> Value {
         }
         SEGMENTER => late_table![m("resolvedOptions", 0, segmenter_resolved), m("segment", 1, segmenter_segment)],
         RELATIVE => late_table![m("format", 2, relative_format), m("resolvedOptions", 0, relative_resolved)],
-        LIST => late_table![m("resolvedOptions", 0, list_resolved)],
+        LIST => late_table![m("format", 1, list_format), m("formatToParts", 1, list_parts), m("resolvedOptions", 0, list_resolved)],
         PLURAL => late_table![m("select", 1, plural_select), m("resolvedOptions", 0, plural_resolved)],
         _ => unreachable!(),
     };
@@ -811,6 +814,57 @@ fn relative_format(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
     let parts = rtf_parts(&mut rt.intl_state().icu, r, n, index);
     let text: String = parts.into_iter().map(|(_, s)| s).collect();
     Ok(rt.string(&text))
+}
+
+/// The text between two items: of a list of two, before the last item of a longer list, and elsewhere (CLDR list patterns).
+fn list_joints(locale: &str, ty: u8, style: u8) -> (&'static str, &'static str, &'static str) {
+    let oxford = matches!(locale, "en" | "en-US");
+    match (ty, style) {
+        (0, 2) => (", ", if locale == "en-IN" { ", and " } else { ", " }, ", "),
+        (0, 1) if oxford => (" & ", ", & ", ", "),
+        (0, _) => (" and ", if oxford { ", and " } else { " and " }, ", "),
+        (1, _) => (" or ", if oxford { ", or " } else { " or " }, ", "),
+        (_, 2) => (" ", " ", " "),
+        _ => (", ", ", ", ", "),
+    }
+}
+
+/// The text of the list and the end of each part of it.
+fn list_text(rt: &mut Realm, this: Value, list: Value) -> R<(String, Vec<(&'static str, usize)>)> {
+    let Some(&Format::List(loc, ty, style)) = format(rt, this) else { return rt.type_error("incompatible Intl.ListFormat receiver") };
+    let mut items = Vec::new();
+    if !list.is_undefined() {
+        let (it, next) = rt.iter_open_generic(list)?;
+        while let Some(v) = rt.iter_step(it, next)? {
+            rt.fuel = rt.fuel.checked_sub(1).ok_or(crate::interp::STOP)?;
+            if Realm::str_of(v).is_none() {
+                rt.iter_close(it, next, true)?;
+                return rt.type_error("Iterable yielded a value which is not a string");
+            }
+            items.push(string(rt, v)?);
+        }
+    }
+    let (pair, last, middle) = list_joints(intl::locale_name(loc), ty, style);
+    let (mut s, mut parts) = (String::new(), Vec::new());
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            s.push_str(if items.len() == 2 { pair } else if i + 1 == items.len() { last } else { middle });
+            parts.push(("literal", s.len()));
+        }
+        s.push_str(item);
+        parts.push(("element", s.len()));
+    }
+    Ok((s, parts))
+}
+
+fn list_format(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
+    let s = list_text(rt, this, arg(args, 0))?.0;
+    Ok(rt.string(&s))
+}
+
+fn list_parts(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
+    let (s, parts) = list_text(rt, this, arg(args, 0))?;
+    Ok(parts_array(rt, &s, parts.into_iter()))
 }
 
 fn list_resolved(rt: &mut Realm, this: Value, _: &[Value]) -> R<Value> {

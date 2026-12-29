@@ -244,6 +244,7 @@ fn context<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'
     // The defaults of the drawing state (HTML, "CanvasFillStrokeStyles", "CanvasCompositing", "CanvasPathDrawingStyles").
     let (black, one, yes) = (d.js_str_s(s, "#000000")?, s.number(1.0), s.boolean(true));
     let (butt, miter, ten) = (d.js_str_s(s, "butt")?, d.js_str_s(s, "miter")?, s.number(10.0));
+    let font = s.string("10px sans-serif")?;
     for (name, v) in [
         ("fillStyle", black),
         ("strokeStyle", black),
@@ -253,6 +254,7 @@ fn context<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'
         ("miterLimit", ten),
         ("globalAlpha", one),
         ("imageSmoothingEnabled", yes),
+        ("font", font),
     ] {
         s.define_str(o, name, v, Attrs { writable: true, enumerable: true, configurable: true })?;
     }

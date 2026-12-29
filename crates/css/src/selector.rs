@@ -158,6 +158,9 @@ pub enum Combinator {
     Later,
 }
 
+/// The state (`Document::states`) of a dialog that `showModal()` opened. No page can give it: a dialog has no `ElementInternals`.
+pub const MODAL: &str = "-bare-modal";
+
 #[derive(Debug, PartialEq)]
 pub enum Simple {
     /// `li`. A tag name that is in lowercase, because the HTML parser makes element names lowercase.
@@ -746,9 +749,14 @@ impl Parser<'_, '_> {
                         let tags = ["details", "dialog"].map(|t| vec![Simple::Tag(self.doc.intern(t)), Simple::Attr { name: open, test: AttrTest::Exists }]);
                         Simple::Is(tags.into())
                     }
+                    // `showModal()` sets the state. A script that removes `open` ends it.
+                    "modal" => {
+                        let open = self.doc.intern("open");
+                        Simple::Is([vec![Simple::State(MODAL.into()), Simple::Attr { name: open, test: AttrTest::Exists }]].into())
+                    }
                     // Standard ones for a state that no element has here. They are valid, so they do not drop the other selectors of a list, and
                     // `matches()` does not throw.
-                    "visited" | "target" | "invalid" | "valid" | "popover-open" | "modal" | "fullscreen" | "-webkit-full-screen" | "autofill"
+                    "visited" | "target" | "invalid" | "valid" | "popover-open" | "fullscreen" | "-webkit-full-screen" | "autofill"
                     | "-webkit-autofill" | "in-range" | "out-of-range" | "user-valid" | "user-invalid" | "picture-in-picture" | "playing" | "paused"
                     | "seeking" | "buffering" | "stalled" | "muted" | "volume-locked" | "active-view-transition" => Simple::Never,
                     _ => return None,
