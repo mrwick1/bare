@@ -240,6 +240,31 @@ pub fn parse_stylesheet_lazy(input: &str) -> Vec<Rule<'_>> {
     parser.rule_list(false, 0)
 }
 
+/// The bytes where the rules at the top of a style sheet start (also of a rule that is broken). The text can be cut there: the rules of the pieces are the rules
+/// of the whole.
+pub fn rule_starts(input: &str) -> Vec<usize> {
+    let mut parser = Parser::new(input);
+    parser.lazy = true;
+    let mut starts = Vec::new();
+    loop {
+        match parser.peek() {
+            None => return starts,
+            Some(Token::Whitespace | Token::Cdo | Token::Cdc) => {
+                parser.bump();
+            }
+            Some(token) => {
+                let at = matches!(token, Token::AtKeyword(_));
+                starts.push(parser.next_start());
+                if at {
+                    parser.at_rule(false, 0, None);
+                } else {
+                    parser.style_rule(false, 0, None);
+                }
+            }
+        }
+    }
+}
+
 /// Parse a list of declarations with no `{ }` around it: the `style="..."` attribute of an element.
 pub fn parse_declarations(input: &str) -> Vec<Declaration<'_>> {
     Parser::new(input).declaration_list(false, usize::MAX).0

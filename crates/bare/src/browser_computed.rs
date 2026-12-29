@@ -183,6 +183,8 @@ type LastKey = (u64, u64, usize, [u64; 3], Option<NodeId>);
 pub(crate) struct Built {
     vp: (f32, f32),
     pub(crate) key: Vec<PlanPart>,
+    /// How many parts of `key` each sheet is (`sheet_pieces`). Empty: `key` is not cut.
+    pieces: Vec<u32>,
     // Boxed on purpose: the field is one pointer wide, and most documents have none.
     #[allow(clippy::box_collection)]
     inputs: Option<Box<HashMap<usize, bare_css::cascade::InputSheet>>>,
@@ -859,12 +861,20 @@ impl<E: Eng> Dom<E> {
         let same = self.computed.cache.borrow().as_ref().is_some_and(|b| b.vp == vp && b.stamp == stamp);
         if !same {
             it.charge_o(doc.len() as u64 / 4 + 1)?;
-            let plan = self.plan(&mut doc, vp, false)?;
+            let mut plan = self.plan(&mut doc, vp, false)?;
             if plan.strict {
                 return Err(Self::gate(MISSING));
             }
             it.charge_o(plan.bytes as u64 / 32)?;
             let mut cache = self.computed.cache.borrow_mut();
+            let mut pieces = Vec::new();
+            if let Some(b) = cache.as_ref().filter(|b| b.vp == vp && b.shared && b.key != plan.parts)
+                && plan.inputs.is_none()
+                && plan.parts.iter().all(|p| p.0 == doc.root())
+            {
+                let whole = vec![1; b.key.len()];
+                (plan.parts, pieces) = crate::sheet_pieces::cut(&b.key, if b.pieces.is_empty() { &whole } else { &b.pieces }, plan.parts);
+            }
             if !cache.as_ref().is_some_and(|b| b.vp == vp && b.key == plan.parts && b.inputs == plan.inputs) {
                 let root = doc.root();
                 // The rules of a list that has no shadow tree sheet and no retained CSSOM input depend on the list and the window only.
@@ -968,7 +978,7 @@ impl<E: Eng> Dom<E> {
                     return Err(self.lim("computed-rules"));
                 }
                 let (read, last, (fonts, refont)) = kept_last.map_or((None, None, ((0, 0), false)), |(read, last, fonts)| (Some(read), Some(last), fonts));
-                *cache = Some(Built { vp, key: plan.parts, inputs: plan.inputs, rules, shared: share, last: [last, None], chain: None, motion: Cell::new(None), read, odd: OnceCell::new(), stamp, fonts, edits: new_edits, refont });
+                *cache = Some(Built { vp, key: plan.parts, pieces, inputs: plan.inputs, rules, shared: share, last: [last, None], chain: None, motion: Cell::new(None), read, odd: OnceCell::new(), stamp, fonts, edits: new_edits, refont });
                 if share {
                     rule_cache::settle();
                 }
