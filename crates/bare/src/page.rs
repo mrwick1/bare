@@ -133,7 +133,7 @@ pub struct Page {
     inside: bool,
     moved: bool,
     /// The document and the render key that `frame` was made for, and whether the page may have changed since.
-    key: (usize, [u64; 8]),
+    pub(crate) key: (usize, [u64; 8]),
     pub(crate) stale: bool,
     /// The key at which the last render stopped for a style sheet that is not supplied yet: no frame, and no new try until the key moves
     /// (a supplied sheet, a changed document or window). A try with the same inputs gives the same answer.
@@ -1010,8 +1010,10 @@ impl Page {
         }
         let (now, next) = self.work();
         // An idle page with lazy pictures looks where they are. The ones near the window go on their way.
-        let finished = finished || !now && self.lazy_due() && self.load_near();
-        let next = if now || finished { Some(bare_net::vclock::instant()) } else { next };
+        let look = self.lazy_due(now);
+        let due = look.is_some_and(|t| t <= bare_net::vclock::instant());
+        let finished = finished || due && self.load_near();
+        let next = if now || finished { Some(bare_net::vclock::instant()) } else { next.into_iter().chain(look.filter(|_| !due)).min() };
         // Evacuation: a page that has been idle long enough collects once. It collects at the end of a tick that ran a task too: no
         // frame is on the stack then, and a page with timers is never without a task. Work that is due does not stop it either: a page
         // with an open fetch (a long poll) always has network work. The collection is not work of the page: a wait for a quiet page
