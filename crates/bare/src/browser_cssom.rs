@@ -78,6 +78,8 @@ enum Kind {
     FontFace,
     Keyframes,
     Keyframe,
+    Layer,
+    LayerNames,
 }
 #[derive(Clone)]
 struct Rule<E: Eng> {
@@ -291,12 +293,13 @@ fn ensure<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, ()> {
     let cp = d.obj(it, gp)?;
     let (mp, supp) = (d.obj(it, cp)?, d.obj(it, cp)?);
     let (ip, fp, kfsp, kfp) = (d.obj(it, base)?, d.obj(it, base)?, d.obj(it, base)?, d.obj(it, base)?);
+    let (lbp, lsp) = (d.obj(it, gp)?, d.obj(it, base)?);
     d.cssom
         .state
         .set(RefCell::new(State {
-            roots: vec![sp, base, rp, gp, cp, mp, supp, ip, fp, kfsp, kfp, mlp, lp, rlp],
+            roots: vec![sp, base, rp, gp, cp, mp, supp, ip, fp, kfsp, kfp, lbp, lsp, mlp, lp, rlp],
             sheet_p: sp,
-            protos: vec![base, rp, mp, supp, ip, fp, kfsp, kfp],
+            protos: vec![base, rp, mp, supp, ip, fp, kfsp, kfp, lbp, lsp],
             list_p: lp,
             rule_list_p: rlp,
             media_p: mlp,
@@ -323,6 +326,8 @@ fn ensure<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, ()> {
         ("CSSFontFaceRule", fp, Some(base)),
         ("CSSKeyframesRule", kfsp, Some(base)),
         ("CSSKeyframeRule", kfp, Some(base)),
+        ("CSSLayerBlockRule", lbp, Some(gp)),
+        ("CSSLayerStatementRule", lsp, Some(base)),
         ("MediaList", mlp, None),
         ("StyleSheetList", lp, None),
         ("CSSRuleList", rlp, None),
@@ -365,6 +370,8 @@ fn ensure<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, ()> {
     d.def_get_s(it, kfsp, "cssRules", group_rules_get_s, None)?;
     d.def_get_s(it, kfp, "keyText", condition_get_s, Some(key_text_set))?;
     d.def_get_s(it, kfp, "style", style_get_s, None)?;
+    d.def_get_s(it, lbp, "name", condition_get_s, None)?;
+    d.def_get_s(it, lsp, "nameList", layer_names_get_s, None)?;
     d.def_get_s(it, mlp, "mediaText", media_text_get_s, None)?;
     d.def_get_s(it, base, "cssText", rule_text_s, None)?;
     d.def_get_s(it, base, "type", type_get_s, None)?;
@@ -407,7 +414,8 @@ fn ensure<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, ()> {
 pub(crate) fn define<E: Eng>(d: &Dom<E>, it: &mut E::Vm, name: &str) -> R<E, bool> {
     match name {
         "CSSStyleSheet" | "CSSRule" | "CSSStyleRule" | "CSSRuleList" | "StyleSheetList" | "CSSGroupingRule" | "CSSConditionRule" | "CSSMediaRule"
-        | "CSSSupportsRule" | "CSSImportRule" | "CSSFontFaceRule" | "CSSKeyframesRule" | "CSSKeyframeRule" | "MediaList" => {
+        | "CSSSupportsRule" | "CSSImportRule" | "CSSFontFaceRule" | "CSSKeyframesRule" | "CSSKeyframeRule" | "CSSLayerBlockRule"
+        | "CSSLayerStatementRule" | "MediaList" => {
             ensure(d, it)?;
             Ok(true)
         }
@@ -777,10 +785,12 @@ fn rule_from_chunk<E: Eng>(d: &Dom<E>, it: &mut E::Vm, sheet: E::Obj, parent: Op
                 "supports" => Kind::Supports,
                 "import" => Kind::Import,
                 "font-face" => Kind::FontFace,
+                "layer" if block_body(chunk).is_none() => Kind::LayerNames,
+                "layer" => Kind::Layer,
                 n if n.ends_with("keyframes") => Kind::Keyframes,
                 _ => Kind::Other,
             };
-            let nested = matches!(kind, Kind::Media | Kind::Supports | Kind::Keyframes);
+            let nested = matches!(kind, Kind::Media | Kind::Supports | Kind::Keyframes | Kind::Layer);
             let body = block_body(chunk).filter(|_| nested && depth < MAX_DEPTH);
             let kind = if nested && body.is_none() { Kind::Other } else { kind };
             let decl = match (&a.body, kind) {
@@ -1069,7 +1079,8 @@ fn rule_string<E: Eng>(d: &Dom<E>, it: &mut E::Vm, o: E::Obj) -> R<E, String> {
                 });
             }
             let at = r.raw.split(|c: char| c.is_whitespace() || c == '{').next().unwrap_or("@media").to_ascii_lowercase();
-            Ok(format!("{at} {} {{ {} }}", r.prelude, parts.join(" ")))
+            let gap = if r.prelude.is_empty() { "" } else { " " };
+            Ok(format!("{at}{gap}{} {{ {} }}", r.prelude, parts.join(" ")))
         }
         _ => Ok(r.raw),
     }
@@ -1649,6 +1660,7 @@ fn type_get_s<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, t: Local<'s>, _: Args<'
             Kind::Keyframes => 7,
             Kind::Keyframe => 8,
             Kind::Supports => 12,
+            Kind::Layer | Kind::LayerNames => 0,
             Kind::Other => match r.raw.split_whitespace().next().unwrap_or("").to_ascii_lowercase().as_str() {
                 "@page" => 6,
                 "@namespace" => 10,
@@ -1687,6 +1699,13 @@ fn condition_get_s<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, t: Local<'s>, _: A
     let o = rule_s(d, s, t)?;
     let text = state(d).borrow().rules[&o].prelude.clone();
     d.js_str_s(s, &text)
+}
+// Deviation: a new array at each read, and it is not frozen.
+fn layer_names_get_s<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, t: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let o = rule_s(d, s, t)?;
+    let text = state(d).borrow().rules[&o].prelude.clone();
+    let names = text.split(',').map(|n| d.js_str_s(s, n.trim())).collect::<Result<Vec<_>, _>>()?;
+    s.new_array(&names)
 }
 fn media_get_s<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, t: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let o = rule_s(d, s, t)?;

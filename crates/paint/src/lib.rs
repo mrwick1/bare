@@ -33,6 +33,8 @@ pub mod hit;
 #[cfg(test)]
 mod hit_generated_tests;
 #[cfg(test)]
+mod hit_nested_fixed_tests;
+#[cfg(test)]
 mod image_cache_tests;
 #[cfg(test)]
 mod image_frames_tests;

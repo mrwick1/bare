@@ -8,7 +8,8 @@
 //! verified network load) and consumes [`Stop::Navigate`]. `run_page` alone never loads a second document.
 //!
 //! The document is pre-parsed (the whole DOM exists before the first script runs). So this is NOT the parser-blocking
-//! model of HTML: a script cannot `document.write`, cannot see a half-built DOM, and a script that removes a later
+//! model of HTML: a script cannot see a half-built DOM, a script that a blocking script writes with `document.write` runs after it (not
+//! inside the call; one that another script writes never runs), and a script that removes a later
 //! `<script>` does not stop it. The scheduling that is kept:
 //! 0. Active style sheets are loaded first (`sheets.rs`).
 //! 1. Blocking classic scripts (inline, and external with no `async`/`defer`) run one by one in document order. An external
@@ -307,6 +308,9 @@ pub(crate) struct Scripts<E: Eng> {
     current: Cell<Option<NodeId>>,
     write_open: Cell<bool>,
     write_anchor: Cell<Option<(NodeId, Option<NodeId>, Option<NodeId>)>>,
+    /// The script whose `document.write` runs, and the scripts that such writes made: (the writer, the new script). See `Run::take_written`.
+    writing: Cell<Option<NodeId>>,
+    written: RefCell<Vec<(NodeId, NodeId)>>,
     pub(crate) base: RefCell<Option<String>>,
     started: RefCell<HashSet<NodeId>>,
     inline: RefCell<VecDeque<(NodeId, String)>>,
@@ -362,6 +366,10 @@ impl<E: Eng> Dom<E> {
 
     pub(crate) fn mark_started(&self, el: NodeId) {
         self.scripts.started.borrow_mut().insert(el);
+        if let Some(writer) = self.scripts.writing.get() {
+            self.pin(el);
+            self.scripts.written.borrow_mut().push((writer, el));
+        }
     }
 
     /// A node went into the tree. Every classic `<script>` of it (it may be a subtree) is prepared.
@@ -1798,10 +1806,9 @@ impl<E: Eng> Run<'_, E> {
     /// The scripts of the document up to `DOMContentLoaded`, from `step` on, then the rounds. A split document stops (`Settled`) at the end
     /// of a slice or before a script that is not downloaded, and a later turn goes on from the same step.
     fn go_inner(&mut self) -> Flow {
-        let items = self.items.clone();
-        let blocking: Vec<Parsed> = items.iter().filter(|p| p.timing == Timing::Blocking).copied().collect();
-        let defer: Vec<Parsed> = items.iter().filter(|p| p.timing == Timing::Defer).copied().collect();
-        let (nb, nd) = (blocking.len(), defer.len());
+        let of = |items: &[Parsed], t| -> Vec<Parsed> { items.iter().filter(|p| p.timing == t).copied().collect() };
+        let (mut blocking, mut defer) = (of(&self.items, Timing::Blocking), of(&self.items, Timing::Defer));
+        let (mut nb, mut nd) = (blocking.len(), defer.len());
         if self.step == 0 {
             self.budget()?;
             self.prefetch();
@@ -1832,7 +1839,12 @@ impl<E: Eng> Run<'_, E> {
             self.release_elements(Some(p.node))?;
             self.dom.ce.parsing.set(Some(p.node));
             self.step += 1;
-            self.run_parsed(p)?;
+            let ran = self.run_parsed(p);
+            if self.take_written(p.node) {
+                (blocking, defer) = (of(&self.items, Timing::Blocking), of(&self.items, Timing::Defer));
+                (nb, nd) = (blocking.len(), defer.len());
+            }
+            ran?;
         }
         if self.step == nb + 1 {
             self.dom.ce.parsing.set(None);
@@ -1872,6 +1884,46 @@ impl<E: Eng> Run<'_, E> {
             }
         }
         self.rounds()
+    }
+
+    /// The scripts that `writer`, a blocking script of the document, wrote with `document.write` join the scripts of the document, at their
+    /// place in it. Gives false when there are none.
+    fn take_written(&mut self, writer: NodeId) -> bool {
+        let written = std::mem::take(&mut *self.dom.scripts.written.borrow_mut());
+        if !written.iter().any(|w| w.0 == writer) {
+            return false;
+        }
+        let Some(base) = self.doc_base() else { return false };
+        let Ok(new) = resources::discover(&self.dom.doc.borrow(), &base, &self.lim.resources) else { return false };
+        let place: HashMap<NodeId, usize> = new.items.iter().enumerate().map(|(i, item)| (item.node, i)).collect();
+        let mut from = self.items.iter().position(|p| p.node == writer).map_or(self.items.len(), |i| i + 1);
+        for (n, item) in new.items.iter().enumerate() {
+            let Kind::Script { module, timing, mut source } = item.kind else { continue };
+            if !written.contains(&(writer, item.node)) {
+                continue;
+            }
+            if let Source::External(t) = &mut source {
+                let target = &new.targets[*t];
+                *t = self.disc.targets.iter().position(|x| x == target).unwrap_or_else(|| {
+                    let Url { scheme, host, port, path } = &target.url;
+                    let url = Url { scheme: *scheme, host: host.clone(), port: *port, path: path.clone() };
+                    self.disc.targets.push(resources::Target { expect: target.expect, url });
+                    self.cache.push(None);
+                    self.refs.push(0);
+                    self.refs.len() - 1
+                });
+                self.refs[*t] += 1;
+            }
+            let p = Parsed { n, node: item.node, module, timing, source };
+            from = (from..self.items.len()).find(|&i| place.get(&self.items[i].node).is_some_and(|&k| k > n)).unwrap_or(self.items.len());
+            self.items.insert(from, p);
+            from += 1;
+            if self.split && timing == Timing::Async {
+                self.async_queue.push_back(p);
+            }
+        }
+        self.prefetch();
+        true
     }
 
     fn queue_async(&mut self) {
@@ -2174,7 +2226,10 @@ fn write<'s, const NEWLINE: bool, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: L
                     d.scripts.write_anchor.set(Some((script, before, Some(body))));
                 }
             }
-            return old_v::<E>(s, |it| crate::browser_fragment::write_at(d, it, &text, parent, before));
+            d.scripts.writing.set(Some(script));
+            let r = old_v::<E>(s, |it| crate::browser_fragment::write_at(d, it, &text, parent, before));
+            d.scripts.writing.set(None);
+            return r;
         }
         return Ok(s.undefined());
     }

@@ -1064,7 +1064,8 @@ impl Session {
                 let skipped = memo.js_next.take();
                 let next = match wait {
                     (true, _) => now,
-                    (false, Some(at)) => at,
+                    // The page can have changed after the last check: a skipped check comes before a later task of the page.
+                    (false, Some(at)) => skipped.map_or(at, |s| s.min(at)),
                     (false, None) if skipped.is_some() => skipped.unwrap_or(now),
                     // A miss says what is near in its message: that is what the agent can act on, not the idle page.
                     (false, None) if f.kind == "not_found" => break Err(f),
