@@ -27,7 +27,7 @@ fn rules(doc: &mut Document, css: &str) -> RuleSet {
 }
 
 /// Does the change `edit` of the page keep the restyle to a part of it?
-fn partial(css: &str, edit: impl FnOnce(&mut Document, NodeId)) -> bool {
+pub(crate) fn partial(css: &str, edit: impl FnOnce(&mut Document, NodeId)) -> bool {
     let mut doc = parse("<!doctype html><body><main><p id=t class='a x'>text</p><i class=x></i></main></body>");
     let rules = rules(&mut doc, css);
     let t = elements(&doc).into_iter().find(|&n| doc.element_name(n) == "p").unwrap();

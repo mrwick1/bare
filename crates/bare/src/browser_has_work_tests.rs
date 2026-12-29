@@ -91,12 +91,12 @@ fn one_call_is_bounded_by_the_steps_that_are_left() {
 }
 
 #[test]
-fn nested_has_in_a_deep_chain_ends_by_the_budget() {
-    // `:has(:has(.none))` on 400 nested divs: each level walks the levels below it, and each of those walks them again.
+fn has_in_a_deep_chain_ends_by_the_budget() {
+    // `:has(.none)` on 400 nested divs: each level walks the levels below it.
     let html = format!("<!doctype html><html><body>{}{}</body></html>", "<div>".repeat(400), "</div>".repeat(400));
     let t = std::time::Instant::now();
     let mut b = browser_with(&html, 2_000_000);
-    let out = js(&mut b, "var n = 0; for (var k = 0; k < 100; k++) n += document.querySelectorAll('div:has(div:has(div:has(.none)))').length; n");
+    let out = js(&mut b, "var n = 0; for (var k = 0; k < 1000; k++) n += document.querySelectorAll('div:has(.none)').length; n");
     assert!(out.starts_with("limit:"), "{out}");
     assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
 }
@@ -126,9 +126,7 @@ var oracle = [
   ['*:has(> b, + i)', function(e) { return kids(e).some(is('b')) || (!!e.nextElementSibling && e.nextElementSibling.matches('i')); }],
   ['div:not(:has(> b))', function(e) { return e.matches('div') && !kids(e).some(is('b')); }],
   [':is(div, p):has(> b.x)', function(e) { return e.matches('div, p') && kids(e).some(is('b.x')); }],
-  ['div:has(> div:has(> b))', function(e) { return e.matches('div') && kids(e).some(function(c) { return c.matches('div') && kids(c).some(is('b')); }); }],
   ['div:has(:not(b))', function(e) { return e.matches('div') && desc(e).some(function(c) { return !c.matches('b'); }); }],
-  ['div:has(div:has(i))', function(e) { return e.matches('div') && desc(e).some(function(c) { return c.matches('div') && desc(c).some(is('i')); }); }],
   ['div:has(> b + i)', function(e) { return e.matches('div') && kids(e).some(function(c) { return c.matches('i') && !!c.previousElementSibling && c.previousElementSibling.matches('b'); }); }],
   ['div:has(b i)', function(e) { return e.matches('div') && desc(e).some(function(c) { return c.matches('i') && between(c, e).some(is('b')); }); }],
   ['div:has(> b > i)', function(e) { return e.matches('div') && kids(e).some(function(c) { return c.matches('b') && kids(c).some(is('i')); }); }],
@@ -157,7 +155,7 @@ bad.length ? bad.join(' | ') : 'ok ' + total
 fn has_results_equal_the_plain_oracle_on_generated_trees() {
     let mut total = 0;
     for seed in [1, 7, 42, 1234, 99991] {
-        // No budget: the old charge was a bound of the worst case, and nested `:has()` is over it on 80 elements.
+        // No budget: the old charge was a bound of the worst case.
         let mut b = browser_with("<!doctype html><html><body></body></html>", u64::MAX);
         let out = js(&mut b, &TREE.replace("SEED", &seed.to_string()));
         assert!(out.starts_with("ok "), "seed {seed}: {out}");
@@ -167,7 +165,7 @@ fn has_results_equal_the_plain_oracle_on_generated_trees() {
     assert!(total > 200, "{total}");
 }
 
-/// `:has()` inside `:not()`, `:is()` with a combinator in the argument, and a `:has()` inside the argument of another.
+/// `:has()` inside `:not()`, and `:is()` with a combinator in the argument.
 #[test]
 fn has_inside_complex_arguments_matches_like_before() {
     let html = "<!doctype html><html><body><section id=s><div id=a><b class=x></b></div><div id=b><i></i></div><div id=c></div><p id=d></p></section></body></html>";
@@ -178,7 +176,6 @@ fn has_inside_complex_arguments_matches_like_before() {
         (":is(section div, p):has(> i)", "b"),
         ("div:not(section:has(> p) > div)", ""),
         ("div:has(> b):not(:has(> i))", "a"),
-        ("section:has(div:has(> i)) > p", "d"),
         ("div:has(:is(b, i)) + div", "b,c"),
         ("div:has(> :not(b)) ~ p", "d"),
     ] {

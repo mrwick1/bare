@@ -346,7 +346,7 @@ pub fn parse_selector_list_in(text: &str, doc: &mut Document, mode: Mode) -> Opt
 
 /// Parse a script selector with its reference element.
 pub fn parse_scoped(text: &str, doc: &mut Document, mode: Mode, scope: Option<std::rc::Rc<std::cell::Cell<Option<bare_html::dom::NodeId>>>>) -> Option<Vec<Selector>> {
-    let mut parser = Parser { tokens: Peek { tokens: tokenize(text), peeked: None, open: (mode == Mode::Script).then(Vec::new) }, doc, mode, scope, pseudo: None, host: false, simples: Vec::new() };
+    let mut parser = Parser { tokens: Peek { tokens: tokenize(text), peeked: None, open: (mode == Mode::Script).then(Vec::new) }, doc, mode, scope, pseudo: None, host: false, in_has: false, simples: Vec::new() };
     let mut list = Vec::new();
     loop {
         list.push(parser.selector(0)?);
@@ -380,6 +380,8 @@ struct Parser<'a, 'd> {
     pseudo: Option<ShadowPseudo>,
     /// Did the selector have `:host` or `:host-context()`? Only a sheet of a shadow tree can.
     host: bool,
+    /// Inside the arguments of a `:has()`, where another `:has()` is an error (Selectors 4, 4.5).
+    in_has: bool,
     /// The simple selectors of the compounds that are being read, as one stack: a compound keeps its own part, from where it began. A finished
     /// compound is copied into a `Vec` of its exact length, so a compound of one simple selector does not keep room for four.
     simples: Vec<Simple>,
@@ -796,7 +798,8 @@ impl Parser<'_, '_> {
                 Some(if not { Simple::Not(args) } else { Simple::Is(args) })
             }
             Token::Function(name) if name.eq_ignore_ascii_case("has") => {
-                if depth >= MAX_DEPTH {
+                // An error ends the whole parse, so only the good way out clears the flag.
+                if depth >= MAX_DEPTH || std::mem::replace(&mut self.in_has, true) {
                     return None;
                 }
                 let anchor = std::rc::Rc::new(std::cell::Cell::new(None));
@@ -829,6 +832,7 @@ impl Parser<'_, '_> {
                 for (total, add) in counts.iter_mut().zip(best) {
                     *total += add;
                 }
+                self.in_has = false;
                 Some(Simple::Has(Box::new(Has { args, anchor, sibling })))
             }
             Token::Function(name) if name.eq_ignore_ascii_case("host") || name.eq_ignore_ascii_case("host-context") => {
