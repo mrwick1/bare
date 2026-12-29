@@ -377,7 +377,11 @@ fn image_members<E: Eng>(d: &Dom<E>, it: &mut E::Vm, o: E::Obj) -> R<E, ()> {
     img_attr!(d, it, o, "alt");
     img_attr!(d, it, o, "srcset");
     img_attr!(d, it, o, "sizes");
-    img_attr!(d, it, o, "loading");
+    d.def_get_s(it, o, "loading", |d, s, t, _| img_str(d, s, t, "loading"), Some(|d, s, t, a| {
+        let r = img_set(d, s, t, a, "loading");
+        crate::browser_img::loading_changed(d, image(d, s, t)?);
+        r
+    }))?;
     img_attr!(d, it, o, "decoding");
     reflect!(d, it, o, &["img"], {
         "crossOrigin" => "crossorigin": Cors, "useMap" => "usemap": Str, "isMap" => "ismap": Bool, "referrerPolicy" => "referrerpolicy": Str,

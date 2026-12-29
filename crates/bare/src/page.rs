@@ -1009,6 +1009,8 @@ impl Page {
             }
         }
         let (now, next) = self.work();
+        // An idle page with lazy pictures looks where they are. The ones near the window go on their way.
+        let finished = finished || !now && self.lazy_due() && self.load_near();
         let next = if now || finished { Some(bare_net::vclock::instant()) } else { next };
         // Evacuation: a page that has been idle long enough collects once. It collects at the end of a tick that ran a task too: no
         // frame is on the stack then, and a page with timers is never without a task. Work that is due does not stop it either: a page

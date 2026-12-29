@@ -652,6 +652,8 @@ mod images_blob_url_tests;
 #[cfg(test)]
 mod images_lazy_tests;
 #[cfg(test)]
+mod images_loading_tests;
+#[cfg(test)]
 mod browser_media_tests;
 #[cfg(test)]
 mod browser_chardata_ifaces_tests;

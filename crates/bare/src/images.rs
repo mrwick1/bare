@@ -25,9 +25,14 @@
 //! does it: a baseline JPEG is proved from its tables, without a decode of its scan (a quarter of the time). `DECODING` bounds the buffers of
 //! the decodes that run at once.
 //!
+//! An `<img loading="lazy">` waits until its box is within `LAZY_NEAR` of the window, as in Chrome (`lazy_step`). The page looks at the boxes of a
+//! new frame, after a scroll, and when it is idle with a lazy picture that it did not look at yet. A picture with no box waits. A capture that is taller than
+//! the window asks for the pictures that it shows (`Page::load_lazy`).
+//!
 //! Elements with one URL share one download and one bitmap, also when they ask at different times (the "list of available images" of the HTML
 //! Standard): a script that builds the page again does not load its pictures again.
 
+use crate::browser_scroll::Geo;
 use crate::page::{Page, Source};
 use bare_html::dom::{Bitmap, Document, NodeData, NodeId, Pixels, WeakPixels};
 use bare_net::http::{Client, Request};
@@ -48,6 +53,9 @@ pub const MAX_PICTURES: usize = 512;
 /// Downloads at once for one page. The workers are shared with the scripts and the `fetch` calls of the page.
 const INFLIGHT: usize = 4;
 
+/// How far outside the window a lazy picture starts to load (Chrome, on a fast connection).
+const LAZY_NEAR: f32 = 1250.0;
+
 #[derive(Default)]
 pub(crate) struct Images {
     /// The document that the pictures are for (`Page::doc_id` + 1; 0 is none yet), and whether its tree was searched for `<img>`.
@@ -67,6 +75,13 @@ pub(crate) struct Images {
     ready: HashMap<String, (u32, u32, WeakPixels)>,
     /// Elements that asked for a picture of `ready`.
     now: Vec<(NodeId, Bitmap)>,
+    /// The lazy elements that did not come near the window yet, and whether one is new since the last look at the boxes.
+    lazy: Vec<NodeId>,
+    lazy_new: bool,
+    /// The frame (`Page::epoch`) and the scroll offsets of that look.
+    lazy_seen: (u64, bare_paint::Scroll),
+    /// When a lazy picture was queued last: a capture waits for it (`CAPTURE_WAIT`).
+    lazy_at: Option<std::time::Instant>,
     /// The CSS pictures: the numbers that were asked for, the ones that wait for a worker, and the ones on their way.
     css_seen: std::collections::HashSet<u32>,
     /// Of those, the ones that a `list-style-image` names: layout reads their size.
@@ -87,6 +102,12 @@ impl Images {
         for (url, t) in self.jobs.iter().map(|j| (&j.1, j.2)).chain(self.css_jobs.iter().map(|j| (&j.2, j.3))) {
             out.push(crate::page::Waiting { kind: "image", method: "GET", url: url.clone(), age: t.elapsed(), holds: false, state: "" });
         }
+    }
+
+    /// Act as if the first look at the document was `ago` earlier.
+    #[cfg(test)]
+    pub(crate) fn scanned_before(&mut self, ago: std::time::Duration) {
+        self.scanned = self.scanned.and_then(|t| t.checked_sub(ago));
     }
 
     /// Does the page still wait for a picture?
@@ -112,6 +133,22 @@ fn pictured(doc: &Document, n: NodeId) -> bool {
             "video" => doc.find_atom("poster").and_then(|a| doc.attr(n, a)).is_some_and(|p| !p.trim().is_empty()),
             _ => false,
         }
+}
+
+/// Is `n` in the document, and no element on the way to it `display: none`?
+fn shown(doc: &Document, styles: &bare_css::cascade::Styles, n: NodeId) -> bool {
+    let mut cur = n;
+    loop {
+        if matches!(doc.data(cur), NodeData::Element { .. })
+            && styles.style(cur).is_none_or(|s| s.get(bare_css::values::Property::Display) == bare_css::values::Value::Keyword(bare_css::values::Keyword::None))
+        {
+            return false;
+        }
+        match doc.parent(cur) {
+            Some(p) => cur = p,
+            None => return cur == doc.root(),
+        }
+    }
 }
 
 /// The text that an `<img>` loads from, see the module comment. A `<video>` loads its `poster`.
@@ -302,13 +339,20 @@ pub(crate) fn load(client: &mut Client, url: &str, blob: Option<&[u8]>, used: &A
 /// A driver that takes a capture waits this long for the pictures that are still on their way.
 const CAPTURE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Queue the picture of the `<img>` `n`. Gives false if it cannot be queued.
-fn want(images: &mut Images, b: &crate::browser_any::AnyBrowser, doc: &Document, n: NodeId) -> bool {
+/// Queue the picture of the `<img>` `n`, or keep it for later when it is lazy (`near`: it is near the window now). Gives false if it cannot be queued.
+fn want(images: &mut Images, b: &crate::browser_any::AnyBrowser, doc: &Document, n: NodeId, near: bool) -> bool {
     let Some(src) = source_of(doc, n) else { return false };
     // A `blob:` URL is read now: the page can revoke it once the load has started.
     let blob = crate::browser_web::is_blob_url(&src).then(|| b.img_blob(n, &src));
     let url = if blob.is_some() || src.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) { Ok(src) } else { b.resolve_url(&src) };
     let (Ok(url), None | Some(Some(_))) = (url, &blob) else { return false };
+    let lazy = || doc.element_name(n) == "img" && doc.find_atom("loading").and_then(|a| doc.attr(n, a)).is_some_and(|v| v.eq_ignore_ascii_case("lazy"));
+    if !near && blob.is_none() && !url.starts_with("data:") && lazy() {
+        images.lazy.push(n);
+        images.lazy_new = true;
+        b.img_started(n);
+        return true;
+    }
     if let Some((w, h, px)) = images.ready.get(&url).and_then(|(w, h, px)| Some((*w, *h, px.get()?))) {
         images.now.push((n, (w, h, px)));
     } else if let Some(nodes) = images.by_url.get_mut(&url) {
@@ -353,8 +397,13 @@ impl Page {
             if self.images_level() > 0 && (self.frame.is_none() || !self.images.pending()) {
                 self.frame_now();
             }
-            if self.images_step().0 {
+            let arrived = self.images_step().0;
+            if arrived {
                 self.touched();
+            }
+            // The picture that arrived can move a lazy one near the window.
+            if !self.images.pending() && (arrived && !self.images.lazy.is_empty() || self.lazy_due()) {
+                self.load_near();
             }
             if !self.images.pending() || bare_net::vclock::instant() >= end {
                 return;
@@ -378,7 +427,10 @@ impl Page {
         if self.images_step().0 {
             self.touched();
         }
-        let since = self.images.scanned.unwrap_or(self.started);
+        if !self.images.pending() && self.images.lazy_new {
+            self.load_near();
+        }
+        let since = self.images.lazy_at.or(self.images.scanned).unwrap_or(self.started);
         if bare_net::vclock::since(since) >= CAPTURE_WAIT {
             return false;
         }
@@ -425,7 +477,7 @@ impl Page {
             while let Some(n) = stack.pop() {
                 if pictured(&doc, n) && self.images.known.insert(n) {
                     b.pin(n);
-                    want(&mut self.images, b, &doc, n);
+                    want(&mut self.images, b, &doc, n, false);
                 }
                 let at = stack.len();
                 stack.extend(doc.children(n));
@@ -441,14 +493,18 @@ impl Page {
                 if !self.images.known.insert(n) {
                     // Its old picture may still be on its way: the element does not wait for it any more.
                     self.images.by_url.values_mut().for_each(|nodes| nodes.retain(|&m| m != n));
+                    self.images.lazy.retain(|&m| m != n);
                 }
                 b.pin(n);
                 // A request that cannot start has ended already.
-                if !want(&mut self.images, b, &doc, n) {
+                if !want(&mut self.images, b, &doc, n, false) {
                     b.img_settled(n, false);
                 }
             }
         }
+        // A new lazy element is not in the frame: it waits for the next one.
+        self.stale |= self.images.lazy_new;
+        self.lazy_step(None);
         self.css_scan();
         // The document URL, for the `Referer` of each picture.
         let doc = self.source.browser().and_then(|b| b.document_url());
@@ -550,6 +606,73 @@ impl Page {
         }
         let (font_moved, font_ended) = self.fonts_step();
         (arrived || css_arrived || font_moved, finished || font_ended)
+    }
+
+    /// Must an idle page make a frame for its lazy pictures: one is new, or the page scrolled since the last look? Only after `load`: before it,
+    /// the layout still changes with each script.
+    pub(crate) fn lazy_due(&mut self) -> bool {
+        !self.images.lazy.is_empty()
+            && self.images_level() == 2
+            && (self.images.lazy_new || self.source.browser().is_some_and(|b| *b.scroll() != self.images.lazy_seen.1))
+    }
+
+    /// Queue the lazy pictures with a box near the window, or with `span` the ones in that part of the page (window coordinates, down). It reads
+    /// the frame that is there: it makes none.
+    fn lazy_step(&mut self, span: Option<(f32, f32)>) {
+        if self.images.lazy.is_empty() || self.stale {
+            return;
+        }
+        let size = self.viewport();
+        let Page { source, frame, images, epoch, .. } = self;
+        let (Some(b), Some(f)) = (source.browser(), frame.as_ref()) else { return };
+        let s = b.scroll().clone();
+        if span.is_none() && !images.lazy_new && images.lazy_seen.0 == *epoch && images.lazy_seen.1 == s {
+            return;
+        }
+        let (w, h) = (size.0 as f32, size.1 as f32);
+        let (top, bottom) = span.unwrap_or((-LAZY_NEAR, h + LAZY_NEAR));
+        let doc = b.document();
+        let doc = doc.borrow();
+        let g = Geo { doc: &doc, styles: &f.styles, layout: &f.layout, areas: &f.areas, window: (w, h), bars: f.bars };
+        let near = |n| match g.client_rect(&s, n) {
+            Some(r) => r.y <= bottom && r.y + r.h >= top && r.x <= w + LAZY_NEAR && r.x + r.w >= -LAZY_NEAR,
+            // Shown with no box of its own: load it, the page may need it. Not in the document or `display: none`: it waits.
+            None => shown(&doc, &f.styles, n),
+        };
+        let (go, stay): (Vec<_>, Vec<_>) = std::mem::take(&mut images.lazy).into_iter().partition(|&n| near(n));
+        images.lazy = stay;
+        images.lazy_new = false;
+        for n in go {
+            // With too many downloads on their way it waits for the next look.
+            if images.by_url.len() >= MAX_PICTURES {
+                images.lazy.push(n);
+                images.lazy_new = true;
+            } else if want(images, b, &doc, n, true) {
+                images.lazy_at = Some(bare_net::vclock::instant());
+            } else {
+                b.img_settled(n, false);
+            }
+        }
+        images.lazy_seen = (*epoch, s);
+    }
+
+    /// Make a frame, and queue the lazy pictures near the window. Gives whether there was one.
+    pub(crate) fn load_near(&mut self) -> bool {
+        let waited = self.images.lazy.len();
+        self.images.lazy_new = false;
+        self.images.lazy_seen = (u64::MAX, self.source.browser().map(|b| b.scroll().clone()).unwrap_or_default());
+        self.frame_now();
+        self.lazy_step(None);
+        self.images.lazy.len() < waited
+    }
+
+    /// Ask for the lazy pictures between `top` and `bottom` (window coordinates): a capture will show that part of the page. Gives whether pictures
+    /// are on their way.
+    pub fn load_lazy(&mut self, top: f32, bottom: f32) -> bool {
+        self.frame_now();
+        self.lazy_step(Some((top, bottom)));
+        self.images_step();
+        self.images.pending()
     }
 
     /// Ask for the CSS pictures that the styles of the frame use and that were not asked for yet. The unique styles are read when the

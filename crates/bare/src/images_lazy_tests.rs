@@ -78,7 +78,7 @@ fn files_over_the_budget_fail_as_before_and_give_nothing_back() {
 }
 
 /// A PNG of `w` by `h`, one color, as small as zlib makes it.
-fn png_of(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
+pub(crate) fn png_of(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
     let row: Vec<u8> = std::iter::once(0).chain(rgb.iter().copied().cycle().take(w as usize * 3)).collect();
     let mut raw = Vec::with_capacity(row.len() * h as usize);
     for _ in 0..h {
@@ -104,7 +104,7 @@ fn png_of(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
     out
 }
 
-fn open(name: &str, files: &[(String, Vec<u8>)], html: &str) -> Page {
+pub(crate) fn open(name: &str, files: &[(String, Vec<u8>)], html: &str) -> Page {
     let dir = shared_root().join(name);
     std::fs::create_dir_all(&dir).unwrap();
     for (f, body) in files {
@@ -120,7 +120,7 @@ fn open(name: &str, files: &[(String, Vec<u8>)], html: &str) -> Page {
     p
 }
 
-fn eval(p: &mut Page, src: &str) -> String {
+pub(crate) fn eval(p: &mut Page, src: &str) -> String {
     let b = p.browser().unwrap();
     let v = b.run_script(src).unwrap();
     b.it.display(v)
@@ -177,7 +177,7 @@ fn the_load_and_error_events_are_the_ones_of_the_decode() {
     });
 }
 
-fn settle(p: &mut Page) {
+pub(crate) fn settle(p: &mut Page) {
     for _ in 0..8 {
         p.settle_images();
         p.tick();
