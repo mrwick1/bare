@@ -784,6 +784,8 @@ mod browser_computed_frame_tests;
 #[cfg(test)]
 mod browser_computed_sheet_tests;
 #[cfg(test)]
+mod browser_sheet_list_tests;
+#[cfg(test)]
 mod browser_sheet_growth_tests;
 #[cfg(test)]
 mod browser_finds_tests;
