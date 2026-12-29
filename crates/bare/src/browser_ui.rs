@@ -1502,8 +1502,11 @@ impl<E: Eng> Browser<E> {
                     c => out = out.max(c),
                 }
             }
-            let dirty = dirty_boxes(&doc, &f.styles, &marks, &moved);
             drop(doc);
+            if let Some(k) = &f.layout.kept {
+                dom.moved_texts(&f.styles, k, &mut moved);
+            }
+            let dirty = dirty_boxes(&dom.doc.borrow(), &f.styles, &marks, &moved);
             if dirty.is_empty() && out != Change::Move {
                 // The `::before` and `::after` styles can have new numbers, and no layout runs to give them to their nodes.
                 bare_css::generated::sync(&mut dom.doc.borrow_mut(), &f.styles);
