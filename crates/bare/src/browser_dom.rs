@@ -9,7 +9,7 @@ use crate::eng::{Eng, Fault};
 use crate::browser::*;
 use bare_css::matching::{HasMeter, matches, subject_matches};
 use bare_css::selector::{Combinator, Compound, Selector, Simple};
-use bare_html::dom::{Atom, Document, NodeData, NodeId};
+use bare_html::dom::{Atom, ClassId, Document, NodeData, NodeId};
 use crate::browser_scoped::*;
 use bare_js_api::{Args, Local, Type};
 pub(crate) use crate::browser_dom_old::*;
@@ -41,6 +41,43 @@ pub(crate) fn first_with_id<E: Eng>(it: &mut E::Vm, doc: &Document, root: NodeId
         }
     }
     Ok(None)
+}
+
+/// A query for a class walks this many nodes before it asks the class index: most scopes are small, and most hits are near.
+pub(crate) const NEAR: usize = 32;
+
+/// Those of `candidates` that are under `root` and that `keep` takes (it gets the depth under `root` and the steps done), in tree order.
+pub(crate) fn pick(doc: &Document, root: NodeId, mut candidates: Vec<NodeId>, work: &mut u64, mut keep: impl FnMut(NodeId, usize, &mut u64) -> bool) -> Vec<NodeId> {
+    let ups = |n: NodeId| std::iter::successors(doc.parent(n), |&p| if p == root { None } else { doc.parent(p) });
+    candidates.retain(|&n| {
+        let (depth, last) = ups(n).fold((0, None), |(d, _), p| (d + 1, Some(p)));
+        *work += 1 + depth as u64;
+        last == Some(root) && keep(n, depth, work)
+    });
+    if candidates.len() < 2 {
+        return candidates;
+    }
+    // Walk only the branches that hold a hit.
+    let branches: std::collections::HashSet<NodeId> = candidates.iter().flat_map(|&n| ups(n)).collect();
+    let mut out = Vec::with_capacity(candidates.len());
+    let mut next = doc.children(root).next();
+    while let Some(n) = next {
+        *work += 1;
+        if candidates.contains(&n) {
+            out.push(n);
+            if out.len() == candidates.len() {
+                break;
+            }
+        }
+        next = if branches.contains(&n) { doc.children(n).next() } else { None };
+        let mut up = n;
+        while next.is_none() && up != root {
+            next = doc.next_sibling(up);
+            let Some(p) = doc.parent(up) else { break };
+            up = p;
+        }
+    }
+    out
 }
 
 /// The node after `cur` in tree order, inside the subtree of `root` (`root` itself is never given).
@@ -95,6 +132,31 @@ pub(crate) fn next_composed(doc: &Document, root: NodeId, cur: NodeId, depth: us
 }
 
 /// Conservative bound for each combinator search, including skipped non-element siblings.
+/// A class that each match of `sel` has.
+fn subject_class(sel: &Selector) -> Option<ClassId> {
+    sel.compounds.first()?.simples.iter().find_map(|s| if let Simple::Class(c) = s { Some(*c) } else { None })
+}
+
+/// The matches of `sels` under `scope` from the class index. `None`: walk the tree.
+fn by_class_index(doc: &Document, scope: NodeId, base: usize, sels: &[Selector], work: &mut u64) -> Option<Vec<NodeId>> {
+    let mut candidates = Vec::new();
+    for sel in sels {
+        candidates.extend(doc.class_id_candidates(subject_class(sel)?, work)?);
+    }
+    if sels.len() > 1 {
+        candidates.sort_unstable_by_key(|n| n.index());
+        candidates.dedup();
+    }
+    Some(pick(doc, scope, candidates, work, |n, depth, work| {
+        sels.iter().any(|sel| {
+            subject_matches(doc, n, sel) && {
+                *work += match_work(doc, base + depth, std::slice::from_ref(sel));
+                sel.compounds.len() == 1 || matches(doc, n, sel)
+            }
+        })
+    }))
+}
+
 fn match_work(doc: &Document, depth: usize, sels: &[Selector]) -> u64 {
     sels.iter().fold(0u64, |total, s| total.saturating_add(chain_work(doc, depth, &s.compounds)))
 }
@@ -263,7 +325,18 @@ impl<E: Eng> Dom<E> {
         let mut out = Vec::new();
         let has = sels.iter().any(uses_has);
         let (mut cur, mut d) = (scope, 0usize);
+        let mut steps = 0;
         while let Some((c, cd)) = next_in(&doc, scope, cur, d) {
+            if steps == NEAR && !has {
+                let mut work = 0;
+                let found = by_class_index(&doc, scope, base, &sels, &mut work);
+                s.charge(work)?;
+                if let Some(mut found) = found {
+                    found.truncate(if all { usize::MAX } else { 1 });
+                    return Ok(found);
+                }
+            }
+            steps += 1;
             (cur, d) = (c, cd);
             s.charge(1)?;
             // The matcher stops at once when the last compound does not fit: only a selector that fits has to search up or back.
@@ -290,6 +363,9 @@ impl<E: Eng> Dom<E> {
                     break;
                 }
             }
+        }
+        if steps > NEAR && sels.iter().any(|s| subject_class(s).is_some()) {
+            doc.class_walked(steps);
         }
         Ok(out)
     }

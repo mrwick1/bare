@@ -52,6 +52,7 @@ mod pseudo_tests;
 mod pixels_file_tests;
 #[cfg(test)]
 mod pixels_mark_tests;
+mod classes;
 mod ids;
 #[cfg(test)]
 mod ids_tests;
@@ -539,6 +540,10 @@ pub struct Document {
     // The index of the `id` attributes, made at the first look-up in a large document. See `find_id`.
     id_asks: Cell<u8>,
     // The look-ups of an id that walked because the index was not made yet. See `find_id`.
+    classes: RefCell<Option<Box<classes::ClassIndex>>>,
+    // The index of the class names, made when the queries for a class walked far. See `class_candidates`.
+    class_walks: Cell<usize>,
+    // The nodes that queries for a class walked while there is no index.
     cuts: u32,
     // The parser cuts that are open (`parse_cut` less `parse_close`): the links are not whole while one is open, so `find_id` does not answer.
     poison: bool,
@@ -1315,6 +1320,8 @@ impl Document {
             list_mark: 0,
             ids: RefCell::new(None),
             id_asks: Cell::new(0),
+            classes: Default::default(),
+            class_walks: Cell::new(0),
             cuts: 0,
             poison: false,
         };
@@ -2865,6 +2872,7 @@ impl Document {
         self.class_sets.get_mut().remove(&el.index());
         if name == Atom::CLASS {
             self.class_cache.get_mut().forget(el.index());
+            self.class_added(el);
         }
         // An empty list can start after the end (see `attrs`): it begins again at the end.
         let (start, len) = if attrs.len == 0 { (self.attrs.len(), 0) } else { (attrs.start as usize, attrs.len as usize) };
