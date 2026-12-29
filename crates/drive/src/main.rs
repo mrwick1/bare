@@ -265,9 +265,13 @@ fn drive() -> i32 {
     if report.ok { 0 } else { 1 }
 }
 
-/// A `/proc/self/status` field in KiB (`VmRSS:`, `VmHWM:`), or 0.
+/// The memory of this process in KiB: `VmRSS:` (now) or `VmHWM:` (the peak), or 0. Linux reads it from `/proc/self/status`, because
+/// `metrics::snapshot` also walks the heap there.
 fn status_kib(field: &str) -> u64 {
-    let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let Ok(s) = std::fs::read_to_string("/proc/self/status") else {
+        let m = bare_os::metrics::snapshot();
+        return if field == "VmHWM:" { m.peak_rss_bytes } else { m.rss_bytes }.unwrap_or(0) >> 10;
+    };
     s.lines().find_map(|l| l.strip_prefix(field)?.trim().strip_suffix("kB")?.trim().parse().ok()).unwrap_or(0)
 }
 
