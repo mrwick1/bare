@@ -791,7 +791,9 @@ impl Pixels {
             return Pixels(self.0, Some(Own { w: 0.0, h: 0.0, ratio: 0.0 }));
         }
         let own = self.0.own.unwrap_or(Own { w: w as f32, h: h as f32, ratio: w as f32 / h.max(1) as f32 });
-        Pixels(self.0, Some(Own { w: own.w / density, h: own.h / density, ratio: own.ratio }))
+        // Times the inverse, not divided: the rounding of Chrome.
+        let k = 1.0 / density;
+        Pixels(self.0, Some(Own { w: own.w * k, h: own.h * k, ratio: own.ratio }))
     }
 
     /// The size in CSS pixels that `dense` gave.
