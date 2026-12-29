@@ -9,7 +9,8 @@
 //!
 //! Graph: the module of a script and its static imports are fetched at the turn of the script, once for each URL in a document (the
 //! result is kept in `Modules::ids`; a failure is not tried again). `gather` downloads the whole graph first: the imports of a file start as
-//! soon as that file is here, so the wait is the longest chain of the graph, not the sum of its branches.
+//! soon as that file is here, so the wait is the longest chain of the graph, not the sum of its branches. The graphs of the module scripts
+//! that follow in the document download at the same time (`plan_scripts`), and no script waits for a file of a later one.
 //! A fetch is `Expect::Script` (2xx, JavaScript MIME type, size caps) and counts in the fetch and byte budgets. A text
 //! that `<link rel=modulepreload>` fetched is used first. Fetching blocks the page thread, as it does for a classic script, so no
 //! module fetch is ever pending outside a task: the page cannot settle while one runs.
@@ -34,7 +35,7 @@
 
 use crate::eng::{Eng, Fault, Ops, PState, Val};
 use super::{EvTarget, Flow, Net, Run, Stop, WS, download, label};
-use crate::resources::{self, Expect, JS_TYPES, Target};
+use crate::resources::{self, Expect, JS_TYPES, Source, Target};
 use bare_html::dom::NodeId;
 use bare_js_api::Persistent;
 use bare_net::parallel::Task;
@@ -48,7 +49,12 @@ const MAX_DEPTH: u32 = 128;
 #[derive(Default)]
 pub(crate) struct Modules {
     /// Resolved URL to a module that `gather` parsed and that no graph has taken yet, or to its syntax error.
+    /// An inline script of the document has its label as the key.
     ready: HashMap<String, Result<u32, Persistent>>,
+    /// The files that `gather` left for the next call: the graphs of the module scripts after the one that waited.
+    later: Vec<(Url, u32)>,
+    /// The external module scripts of the document that did not run yet: URL to the index in `Run::cache`. `None`: not looked for (`plan_scripts`).
+    scripts: Option<HashMap<String, usize>>,
     /// Resolved URL to the module id of the engine, for the modules whose graph loaded.
     ids: HashMap<String, u32>,
     /// Resolved URL to why its fetch failed.
@@ -328,6 +334,11 @@ impl Modules {
 
 // ------------------------------------------------------------------------------------------- the loader
 
+/// The label of the inline module script `n` of the document.
+pub(super) fn inline_label(n: usize) -> String {
+    format!("inline module #{n}")
+}
+
 fn copy(u: &Url) -> Url {
     Url { scheme: u.scheme, host: u.host.clone(), port: u.port, path: u.path.clone() }
 }
@@ -431,14 +442,14 @@ impl<E: Eng> Run<'_, E> {
     }
 
     /// An inline module: parsed with the document URL, not cached by URL.
-    fn load_inline(&mut self, base: &Url, text: &str) -> Result<u32, Load<E>> {
+    fn load_inline(&mut self, base: &Url, text: &str, what: &str) -> Result<u32, Load<E>> {
         let mut made = Vec::new();
-        let id = match self.b.it.module_parse_o(text, &base.to_string()) {
-            Ok(id) => id,
-            Err(Fault::Throw(v)) => return Err(Load::Throw(self.b.it.persist_value(v))),
-            Err(e) => return Err(Load::Fatal(e)),
+        let ready = self.dom.scripts.modules.borrow_mut().ready.remove(what);
+        let id = match ready {
+            Some(r) => r.map_err(Load::Throw)?,
+            None => self.parse_module(text, &base.to_string())?,
         };
-        let r = self.load_deps(id, base, 0, &mut made).map(|()| id);
+        let r = self.load_deps(id, base, 0, false, &mut made).map(|()| id);
         if r.is_err() {
             let mut m = self.dom.scripts.modules.borrow_mut();
             for k in made {
@@ -457,16 +468,18 @@ impl<E: Eng> Run<'_, E> {
             return Err(Load::Net(format!("module graph deeper than {MAX_DEPTH}")));
         }
         let ready = self.dom.scripts.modules.borrow_mut().ready.remove(&key);
-        let id = match (text, ready) {
-            (None, Some(r)) => r.map_err(Load::Throw)?,
-            (text, _) => {
+        // `gather` got the files of a module that it parsed. Only the root of a graph can still wait for some.
+        let whole = ready.is_some() && depth > 0;
+        let id = match ready {
+            Some(r) => r.map_err(Load::Throw)?,
+            None => {
                 let text = text.map_or_else(|| self.module_text(url), Ok).map_err(Load::Net)?;
                 self.parse_module(&text, &key)?
             }
         };
         self.dom.scripts.modules.borrow_mut().ids.insert(key.clone(), id);
         made.push(key);
-        self.load_deps(id, url, depth, made)?;
+        self.load_deps(id, url, depth, whole, made)?;
         Ok(id)
     }
 
@@ -477,26 +490,118 @@ impl<E: Eng> Run<'_, E> {
         })
     }
 
+    /// The first module script of the document runs (`node`): the graphs of the ones after it start now, not each at its turn. They wait in
+    /// `Modules::later` for the next `gather`.
+    pub(super) fn plan_scripts(&mut self, node: NodeId) -> Flow {
+        if self.dom.scripts.modules.borrow().scripts.is_some() {
+            return Ok(());
+        }
+        let (mut scripts, mut later) = (HashMap::new(), Vec::new());
+        // The inline scripts have one base, and often the same imports.
+        let (base, mut specs) = (self.doc_base(), HashSet::new());
+        for p in self.items.clone() {
+            match p.source {
+                Source::External(t) if p.module && p.node != node && self.cache[t].is_none() => {
+                    let url = &self.disc.targets[t].url;
+                    if scripts.insert(url.to_string(), t).is_none() {
+                        later.push((copy(url), 0));
+                    }
+                }
+                Source::Inline if p.module && p.node != node => {
+                    let Some(base) = &base else { continue };
+                    let text = resources::inline_source(&self.dom.doc.borrow(), p.node).into_owned();
+                    let parsed = match self.parse_module(&text, &base.to_string()) {
+                        Ok(id) => {
+                            for s in self.b.it.module_requests_o(id) {
+                                if specs.insert(s.clone()) {
+                                    later.extend(self.resolved(&[s], base).into_iter().map(|u| (u, 1)));
+                                }
+                            }
+                            Ok(id)
+                        }
+                        Err(Load::Throw(v)) => Err(v),
+                        Err(Load::Fatal(e)) => return Err(self.fatal(e, "module script")),
+                        Err(Load::Net(_)) => continue,
+                    };
+                    self.dom.scripts.modules.borrow_mut().ready.insert(inline_label(p.n), parsed);
+                }
+                _ => {}
+            }
+        }
+        let mut m = self.dom.scripts.modules.borrow_mut();
+        (m.scripts, m.later) = (Some(scripts), later);
+        Ok(())
+    }
+
+    /// The files that module `id` (at `url`) imports. One that does not resolve is not here: `load_deps` reports it.
+    fn requests(&mut self, id: u32, url: &Url) -> Vec<Url> {
+        let specs = self.b.it.module_requests_o(id);
+        self.resolved(&specs, url)
+    }
+
+    fn resolved(&mut self, specs: &[String], url: &Url) -> Vec<Url> {
+        self.ensure_map(url);
+        let m = self.dom.scripts.modules.borrow();
+        specs.iter().filter(|s| !is_data(s)).filter_map(|s| m.resolve(s, url).ok()).collect()
+    }
+
+    /// The text of a file of `gather`. A script of the document keeps it for its turn.
+    fn graph_text(&mut self, url: &Url, key: &str) -> Result<String, String> {
+        let t = self.dom.scripts.modules.borrow_mut().scripts.as_mut().and_then(|s| s.remove(key));
+        let Some(t) = t.filter(|&t| self.cache.get(t).is_some_and(Option::is_none) && self.refs[t] > 0) else { return self.module_text(url) };
+        let r = self.script_text(t, true);
+        match &r {
+            Ok(text) => self.retained += text.len(),
+            Err(why) => {
+                self.dom.scripts.modules.borrow_mut().failed.insert(key.to_string(), format!("{}: {why}", label(url)));
+            }
+        }
+        self.cache[t] = Some(r.clone());
+        r
+    }
+
     /// Download and parse the modules at `urls`, and all that they import, for the `load_rec` that follows. The imports of a file start when it is
     /// here: they wait for no other branch. A failure is no result here: `load_rec` meets it again, in the order of the graph.
+    /// The files of `Modules::later` download too, but the call does not wait for them.
     fn gather(&mut self, urls: Vec<Url>, depth: u32) -> Result<(), Load<E>> {
-        let mut todo: Vec<(Url, u32)> = urls.into_iter().map(|u| (u, depth)).collect();
-        let mut seen = HashSet::new();
-        // The files that wait for a start, and the ones on their way with their key in `Net::started`.
-        let (mut queue, mut flying) = (VecDeque::new(), Vec::new());
+        let later = std::mem::take(&mut self.dom.scripts.modules.borrow_mut().later);
+        if urls.is_empty() && later.is_empty() {
+            return Ok(());
+        }
+        let mut todo: VecDeque<(Url, u32, bool)> = urls.into_iter().map(|u| (u, depth, true)).collect();
+        todo.extend(later.into_iter().map(|(u, depth)| (u, depth, false)));
+        // `want`: the files that this call waits for, and how many of them are not here.
+        let (mut want, mut left, mut seen) = (HashSet::new(), 0usize, HashSet::new());
+        // The files that wait for a start, the ones of `later` that do, and the ones on their way with their key in `Net::started`.
+        let (mut queue, mut spare, mut flying) = (VecDeque::new(), VecDeque::new(), Vec::<(Url, u32, String)>::new());
         loop {
-            for (u, depth) in todo.drain(..) {
+            while let Some((u, depth, wanted)) = todo.pop_front() {
                 let key = u.to_string();
-                let m = self.dom.scripts.modules.borrow();
-                let known = m.ids.contains_key(&key) || m.ready.contains_key(&key) || m.failed.contains_key(&key);
-                if !known && depth <= MAX_DEPTH && seen.insert(key) {
-                    queue.push_back((u, depth));
+                let ready = {
+                    let m = self.dom.scripts.modules.borrow();
+                    if depth > MAX_DEPTH || m.ids.contains_key(&key) || m.failed.contains_key(&key) || wanted && !want.insert(key.clone()) {
+                        continue;
+                    }
+                    m.ready.get(&key).map(|r| r.as_ref().ok().copied())
+                };
+                if let Some(id) = ready {
+                    // It came for a later script. Its imports can be on their way.
+                    if let Some(id) = id.filter(|_| wanted) {
+                        todo.extend(self.requests(id, &u).into_iter().map(|u| (u, depth + 1, true)));
+                    }
+                    continue;
+                }
+                left += usize::from(wanted);
+                if seen.insert(key.clone()) {
+                    if wanted { queue.push_back((u, depth)) } else { spare.push_back((u, depth)) }
+                } else if wanted && let Some(i) = spare.iter().position(|(s, _)| s.to_string() == key) {
+                    queue.extend(spare.remove(i));
                 }
             }
             let ends = bare_net::parallel::ends();
             let mut here = None;
             // One download alone gains nothing from a worker thread, while the server is quick.
-            let together = queue.len() + flying.len() >= 2 || self.net.client.parallel_pays();
+            let together = queue.len() + spare.len() + flying.len() >= 2 || self.net.client.parallel_pays();
             while let Some((u, depth)) = queue.pop_front() {
                 let has = self.dom.scripts.preloads.borrow().has_script(&u) || self.https_only && u.scheme == bare_url::Scheme::Http;
                 let net_key = Net::key(Expect::Module, &u);
@@ -515,13 +620,35 @@ impl<E: Eng> Run<'_, E> {
                     break;
                 }
             }
+            // The later scripts leave half of the window to the files that a script waits for.
+            while here.is_none() && queue.is_empty() && together && let Some((u, depth)) = spare.pop_front() {
+                let net_key = Net::key(Expect::Module, &u);
+                if self.dom.scripts.preloads.borrow().has_script(&u) {
+                    here = Some((u, depth));
+                    break;
+                }
+                if self.net.started.len() < super::WINDOW / 2 && !(self.https_only && u.scheme == bare_url::Scheme::Http) {
+                    let kept = self.kept();
+                    self.net.start(Expect::Module, &u, &self.lim.resources, self.deadline, kept);
+                }
+                if !self.net.started.contains_key(&net_key) {
+                    spare.push_front((u, depth));
+                    break;
+                }
+                flying.push((u, depth, net_key));
+            }
+            if left == 0 && here.is_none() {
+                let rest = flying.into_iter().map(|(u, depth, _)| (u, depth)).chain(spare);
+                self.dom.scripts.modules.borrow_mut().later = rest.collect();
+                return Ok(());
+            }
             let (url, depth) = match here {
                 Some(h) => h,
                 None if flying.is_empty() => return Ok(()),
                 None => {
                     let done = flying.iter().position(|(_, _, k)| self.net.started.get(k).is_none_or(Task::done));
-                    // On the virtual clock the first one: only a wait for it moves the clock.
-                    match done.or_else(|| bare_net::vclock::on().then_some(0)) {
+                    // On the virtual clock the first one that the call waits for: only a wait for it moves the clock.
+                    match done.or_else(|| bare_net::vclock::on().then(|| flying.iter().position(|(u, ..)| want.contains(&u.to_string())).unwrap_or(0))) {
                         Some(i) => {
                             let (u, depth, _) = flying.remove(i);
                             (u, depth)
@@ -531,13 +658,13 @@ impl<E: Eng> Run<'_, E> {
                     }
                 }
             };
-            let Ok(text) = self.module_text(&url) else { continue };
             let key = url.to_string();
+            let wanted = want.contains(&key);
+            left -= usize::from(wanted);
+            let Ok(text) = self.graph_text(&url, &key) else { continue };
             let parsed = match self.parse_module(&text, &key) {
                 Ok(id) => {
-                    self.ensure_map(&url);
-                    let m = self.dom.scripts.modules.borrow();
-                    todo.extend(self.b.it.module_requests_o(id).iter().filter(|s| !is_data(s)).filter_map(|s| m.resolve(s, &url).ok()).map(|u| (u, depth + 1)));
+                    todo.extend(self.requests(id, &url).into_iter().map(|u| (u, depth + 1, wanted)));
                     Ok(id)
                 }
                 Err(Load::Throw(v)) => Err(v),
@@ -574,22 +701,24 @@ impl<E: Eng> Run<'_, E> {
         };
         self.dom.scripts.modules.borrow_mut().ids.insert(spec.to_string(), id);
         made.push(spec.to_string());
-        self.load_deps(id, &base, depth, made)?;
+        self.load_deps(id, &base, depth, false, made)?;
         Ok(id)
     }
 
-    /// Resolve the imports of module `id` (at `url`), load them, and give them to the engine.
-    fn load_deps(&mut self, id: u32, url: &Url, depth: u32, made: &mut Vec<String>) -> Result<(), Load<E>> {
+    /// Resolve the imports of module `id` (at `url`), load them, and give them to the engine. `whole`: `gather` was here.
+    fn load_deps(&mut self, id: u32, url: &Url, depth: u32, whole: bool, made: &mut Vec<String>) -> Result<(), Load<E>> {
         let specs = self.b.it.module_requests_o(id);
         let mut urls = Vec::with_capacity(specs.len());
         for s in &specs {
             urls.push(if is_data(s) { Dep::Data(s.clone()) } else { Dep::Url(self.resolve_spec(s, url)?) });
         }
-        let files = urls.iter().filter_map(|d| match d {
-            Dep::Url(u) => Some(copy(u)),
-            Dep::Data(_) => None,
-        });
-        self.gather(files.collect(), depth + 1)?;
+        if !whole {
+            let files = urls.iter().filter_map(|d| match d {
+                Dep::Url(u) => Some(copy(u)),
+                Dep::Data(_) => None,
+            });
+            self.gather(files.collect(), depth + 1)?;
+        }
         let mut deps = Vec::with_capacity(urls.len());
         for u in &urls {
             deps.push(match u {
@@ -604,13 +733,17 @@ impl<E: Eng> Run<'_, E> {
     /// A module script element has its text (or why it failed): load the graph, run it, and send the events.
     pub(super) fn finish_module(&mut self, node: NodeId, what: &str, url: &Url, text: Result<String, String>, external: bool) -> Flow {
         self.budget()?;
+        if external {
+            // The turn of the script is here: `gather` does not get its file again.
+            self.dom.scripts.modules.borrow_mut().later.retain(|(u, _)| u.path != url.path || u.to_string() != url.to_string());
+        }
         let text = match text {
             Ok(t) => t,
             Err(why) => return self.module_failed(node, what, &why),
         };
         self.res.scripts_run += 1;
         self.res.tasks += 1;
-        let graph = if external { self.load_graph(url, Some(text)) } else { self.load_inline(url, &text) };
+        let graph = if external { self.load_graph(url, Some(text)) } else { self.load_inline(url, &text, what) };
         match graph {
             Err(Load::Net(why)) => return self.module_failed(node, what, &why),
             Err(Load::Throw(v)) => {
