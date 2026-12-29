@@ -4,6 +4,7 @@
 //! - Read JS arguments first (`string_arg` may run `toString`), then borrow the document. No JS runs under a borrow.
 //! - Every walk charges `it.charge` for each node it visits, and every result is capped before it grows.
 
+use crate::eng::Ops;
 use crate::eng::{Eng, Fault};
 use crate::browser::*;
 use bare_css::matching::{HasMeter, matches, subject_matches};
@@ -19,6 +20,28 @@ pub(crate) use crate::browser_dom_old::*;
 pub(crate) struct Op(pub &'static str, pub &'static str);
 
 pub(crate) const NO_OP: Op = Op("", "");
+
+/// The first element under `root` with the ID `id` in tree order. No element has the empty ID.
+pub(crate) fn first_with_id<E: Eng>(it: &mut E::Vm, doc: &Document, root: NodeId, id: &str) -> R<E, Option<NodeId>> {
+    if id.is_empty() {
+        return Ok(None);
+    }
+    let mut work = 0;
+    let hit = doc.find_id(root, id, &mut work);
+    it.charge_o(work)?;
+    if let Some(hit) = hit {
+        return Ok(hit);
+    }
+    let (mut cur, mut depth) = (root, 0);
+    while let Some((c, d)) = next_in(doc, root, cur, depth) {
+        it.charge_o(1)?;
+        (cur, depth) = (c, d);
+        if doc.attr(c, Atom::ID) == Some(id) {
+            return Ok(Some(c));
+        }
+    }
+    Ok(None)
+}
 
 /// The node after `cur` in tree order, inside the subtree of `root` (`root` itself is never given).
 /// `depth` is the depth of `cur` below `root`; the result has the depth of the node it gives.

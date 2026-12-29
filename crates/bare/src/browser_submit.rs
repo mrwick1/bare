@@ -224,8 +224,10 @@ impl<E: Eng> Dom<E> {
     /// The invalid controls of `form`, in tree order.
     fn invalid_controls(&self, it: &mut E::Vm, form: NodeId) -> R<E, Vec<NodeId>> {
         let mut out = Vec::new();
-        for n in self.owned_controls(it, form)? {
-            if self.is_invalid(it, n)? {
+        let all = self.owned_controls(it, form)?;
+        let radios = self.radio_groups(&all);
+        for n in all {
+            if self.is_invalid(it, n, Some(&radios))? {
                 out.push(n);
             }
         }
@@ -384,7 +386,7 @@ pub(crate) fn form_report_validity<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, th
 /// `checkValidity()` and `reportValidity()` of the one element `n`.
 pub(crate) fn report_one<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, n: NodeId, focus: bool) -> Res<'s, Local<'s>> {
     let ok = old::<E, _>(s, |it| {
-        let bad = if d.is_invalid(it, n)? { vec![n] } else { vec![] };
+        let bad = if d.is_invalid(it, n, None)? { vec![n] } else { vec![] };
         d.report_invalid(it, &bad, focus)
     })?;
     Ok(s.boolean(ok))
