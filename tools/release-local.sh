@@ -3,22 +3,25 @@
 #
 #   tools/release-local.sh v0.1.18            # build, run the offstage gate, publish
 #   tools/release-local.sh --dry-run v0.1.18  # build and run the gate, do not publish
+#   tools/release-local.sh --skip-macos TAG   # no Mac builds, for a Mac that is asleep; Macs then keep their version
 #   tools/release-local.sh --offstage DIR TAG # use this offstage checkout for the gate (default: origin/main)
 #
 # HEAD must be the tag's commit and the tree must be clean. Assets go to dist/:
-#   bare-mcp and bare-drive for linux-amd64, linux-arm64 and windows-amd64 (.exe), and SHA256SUMS.
+#   bare-mcp and bare-drive for linux-amd64, linux-arm64, darwin-arm64 and windows-amd64 (.exe), and SHA256SUMS.
 # Linux builds run in an Ubuntu 24.04 container (tools/release/Dockerfile), so they need glibc 2.39 or older.
-# Windows builds use cargo-xwin on the host. A tag with `-` is a prerelease.
+# Windows builds use cargo-xwin on the host. Mac builds run on the Mac of tools/mac.sh. A tag with `-` is a prerelease.
 set -euo pipefail
 
 dry=false
+macos=true
 offstage=
 tag=
 while (($#)); do
     case $1 in
         --dry-run) dry=true ;;
+        --skip-macos) macos=false ;;
         --offstage) shift; offstage=${1:?--offstage needs a directory} ;;
-        -*) echo 'Usage: tools/release-local.sh [--dry-run] [--offstage DIR] TAG' >&2; exit 2 ;;
+        -*) echo 'Usage: tools/release-local.sh [--dry-run] [--skip-macos] [--offstage DIR] TAG' >&2; exit 2 ;;
         *) [[ -z $tag ]] || { echo 'release-local: one tag only' >&2; exit 2; }; tag=$1 ;;
     esac
     shift
@@ -39,6 +42,15 @@ dist=$PWD/dist
 rm -rf "$dist"
 mkdir "$dist"
 stage() { printf '== %s (%ds)\n' "$1" "$SECONDS"; }
+
+mac=${BARE_MAC:-arjun@macbook-pro}
+if $macos; then
+    stage "Mac build on $mac (rustc $rust)"
+    tools/mac.sh "RUSTUP_TOOLCHAIN=$rust cargo build --release --locked -p bare-mcp -p bare-drive"
+    for b in bare-mcp bare-drive; do
+        scp -q "$mac:.cache/bare-mac/target/release/$b" "$dist/$b-darwin-arm64"
+    done
+fi
 
 stage "Linux build in container (rustc $rust)"
 image=bare-release-builder:$rust
@@ -90,6 +102,12 @@ cp "$dist/bare-drive-linux-amd64" "$gate/bin/bare-drive"
 out=$(cd "$offstage" && PATH="$gate/bin:$PATH" go test ./internal/mcpserver -run '^TestBareBrowser$' -count=1 -v 2>&1) || { echo "$out"; exit 1; }
 echo "$out"
 grep -q -- '--- PASS: TestBareBrowser' <<<"$out" || { echo 'release-local: TestBareBrowser did not run against Bare' >&2; exit 1; }
+if $macos; then
+    (cd "$offstage" && CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go test -c -o "$gate/gate.test" ./internal/mcpserver)
+    scp -q "$gate/gate.test" "$mac:.cache/bare-mac/gate.test"
+    out=$(ssh "$mac" 'cd ~/.cache/bare-mac && PATH="$PWD/target/release:$PATH" ./gate.test -test.run "^TestBareBrowser$" -test.v 2>&1') || { echo "$out"; exit 1; }
+    grep -q -- '--- PASS: TestBareBrowser' <<<"$out" || { echo 'release-local: TestBareBrowser did not run against Bare on the Mac' >&2; exit 1; }
+fi
 
 if $dry; then
     stage "dry run done, nothing published: $dist"

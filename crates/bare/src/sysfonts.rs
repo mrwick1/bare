@@ -82,6 +82,10 @@ fn open(found: &Found) -> Answer {
         let tt = ttf_parser::Face::parse(bytes, found.index).ok()?;
         // A variable font serves each weight and width of its axes.
         let axis = |tag: &[u8; 4], fixed: f32| tt.variation_axes().into_iter().find(|a| a.tag.to_bytes() == *tag).map_or((fixed, fixed), |a| (a.min_value, a.max_value));
+        // Chrome on macOS moves the lines of these three apart, to the heights of the fonts of Windows that pages are made for.
+        let taller = cfg!(target_os = "macos") && ["Times.ttc", "Helvetica.ttc", "Courier.ttc"].iter().any(|n| found.path.ends_with(n));
+        let (up, down) = (f32::from(tt.ascender()), f32::from(tt.descender()));
+        let ascent = taller.then(|| (up + 0.15 * (up - down)) / f32::from(tt.units_per_em()) * 100.0);
         let face = FontFace {
             family: "".into(),
             style: if found.italic { Style::Italic } else { Style::Normal },
@@ -89,7 +93,7 @@ fn open(found: &Found) -> Answer {
             stretch: axis(b"wdth", 100.0),
             ranges: Box::new([(0, 0x10ffff)]),
             display: Display::Auto,
-            ascent: None,
+            ascent,
             descent: None,
             line_gap: None,
             size_adjust: 100.0,

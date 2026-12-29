@@ -1,6 +1,6 @@
 # Design: Bare and offstage on macOS
 
-Status: proposed on 2026-12-29. The owner must approve it before any code.
+Status: the owner accepted phases 1 and 2 on 2026-12-29. Phases 3 and 4 are proposals.
 Base: bare `b8865c98`, offstage `09e25fc`. Test machine: MacBook Pro, M1 Pro, macOS 27.2.
 This document does not change code.
 

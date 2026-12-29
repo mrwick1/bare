@@ -205,7 +205,7 @@ pub fn for_char(c: char, color: bool) -> Option<Found> {
             let emoji = named(EMOJI)?;
             return if ct.has(emoji.get(), c) { ct.found_font(emoji.get()) } else { None };
         }
-        let base = named("Times")?;
+        let base = named("Helvetica")?;
         let text = ct.cf.string(c.encode_utf8(&mut [0; 4]))?;
         let font = Owned::new((ct.ct.CTFontCreateForString)(base.get(), text.get(), Range { at: 0, len: c.len_utf16() as isize }))?;
         if ct.has(font.get(), c)
