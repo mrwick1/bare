@@ -478,6 +478,7 @@ fn a_restyle_from_the_marks_of_a_page_with_shadow_trees_gives_the_styles_of_a_ne
         }
         let Some(marks) = doc.take_damage(bare_html::dom::DAMAGE_STYLE) else { continue };
         let mut roots = Vec::new();
+        rules.place_roots(&doc, &marks, &mut roots);
         if !marks.iter().all(|&m| rules.roots(&doc, m, &mut roots)) || !rules.has_roots(&doc, &mut styles, &marks, &[], &mut roots) {
             continue;
         }

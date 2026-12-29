@@ -62,6 +62,9 @@ mod source_size_tests;
 mod system;
 mod scan;
 mod has_answers;
+mod places;
+#[cfg(test)]
+mod places_tests;
 #[cfg(test)]
 mod has_answers_tests;
 mod has_names;

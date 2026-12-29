@@ -644,6 +644,8 @@ struct Reach {
     has: crate::has_names::HasNames,
     /// The same for each `:has()`.
     each_has: Vec<crate::has_answers::OneHas>,
+    /// What reads the place of an element among its siblings, and `:empty`.
+    places: crate::places::Places,
 }
 
 impl Reach {
@@ -720,7 +722,7 @@ pub fn slot_host(doc: &Document, mark: Mark) -> Option<NodeId> {
     let is_slot = |n: NodeId| matches!(*doc.data(n), NodeData::Element { name, .. } if Some(name) == slot);
     let host_of_tree = |n: NodeId| doc.shadow_host(doc.tree_root(n));
     match mark {
-        Mark::Link { parent, node } | Mark::Unlink { parent, node } => {
+        Mark::Link { parent, node } | Mark::Unlink { parent, node, .. } => {
             if doc.shadow_root(parent).is_some() {
                 Some(parent)
             } else if let Some(host) = doc.shadow_host(parent) {
@@ -747,7 +749,7 @@ pub fn slot_host(doc: &Document, mark: Mark) -> Option<NodeId> {
 
 /// Give `f` the compound of `::slotted()` or `::part()`, which the styled node reads itself. Gives the scope of the compounds of the selector:
 /// `Subtree` with one of the two (the styled node is below the slot or the host that they read), else `Own`.
-fn pseudo_args(selector: &Selector, mut f: impl FnMut(&[Simple])) -> Scope {
+pub(crate) fn pseudo_args(selector: &Selector, mut f: impl FnMut(&[Simple])) -> Scope {
     match selector.pseudo.as_deref() {
         None => return Scope::Own,
         Some(ShadowPseudo::Slotted(arg)) => f(arg),
@@ -815,10 +817,6 @@ pub struct Scopes {
     pub form: Scope,
     /// Ids, classes and attributes (`:link` reads `href`).
     pub attr: Scope,
-    /// The place among the siblings: `:first-child`, `:nth-child()`, and any `+` or `~`.
-    pub structure: Scope,
-    /// `:empty`: the children of the element.
-    pub empty: Scope,
     /// `:has()`: what reads its answer. `RuleSet::has_roots` finds the answers that a change moves.
     pub has: Scope,
     /// The user states that an argument of `:has()` reads (`selector::USES_*`). See `RuleSet::has_roots`.
@@ -861,8 +859,6 @@ impl Scopes {
                     Simple::User(_) => &mut me.focus,
                     Simple::Form(_) => &mut me.form,
                     Simple::Id(_) | Simple::Class(_) | Simple::Attr { .. } | Simple::Link => &mut me.attr,
-                    Simple::FirstChild | Simple::LastChild | Simple::OnlyChild | Simple::Nth(_) => &mut me.structure,
-                    Simple::Empty => &mut me.empty,
                     // `has_roots` follows what the arguments read (`Reach::has`), so they need no scope of their own.
                     Simple::Has(h) => {
                         me.has = me.has.max(at);
@@ -884,19 +880,15 @@ impl Scopes {
                         continue;
                     }
                     Simple::Complex(cx) => {
-                        // As in `Reach::add`. A `+` or `~` in the argument also makes the place of a sibling count.
+                        // As in `Reach::add`.
                         for a in &cx.args {
                             let mut at = at;
                             for (i, c) in a.iter().enumerate() {
                                 if i > 0 {
-                                    let way = match a[i - 1].combinator {
+                                    at = at.max(match a[i - 1].combinator {
                                         Combinator::Next | Combinator::Later => Scope::Siblings,
                                         _ => Scope::Subtree,
-                                    };
-                                    at = at.max(way);
-                                    if way == Scope::Siblings {
-                                        me.structure = Scope::Siblings;
-                                    }
+                                    });
                                 }
                                 simples(me, &c.simples, at);
                             }
@@ -911,14 +903,10 @@ impl Scopes {
         let mut at = pseudo_args(selector, |list| simples(self, list, Scope::Own));
         for (i, c) in selector.compounds.iter().enumerate() {
             if i > 0 {
-                let way = match selector.compounds[i - 1].combinator {
+                at = at.max(match selector.compounds[i - 1].combinator {
                     Combinator::Next | Combinator::Later => Scope::Siblings,
                     _ => Scope::Subtree,
-                };
-                at = at.max(way);
-                if way == Scope::Siblings {
-                    self.structure = Scope::Siblings;
-                }
+                });
             }
             simples(self, &c.simples, at);
         }
@@ -1019,30 +1007,15 @@ impl RuleSet {
     }
 
     /// The roots of `restyle` (element, whole subtree) for one change of the tree. `false`: restyle the whole page.
-    /// A linked node gets its styles. The place of its siblings changes for `:first-child` and `+`, and the parent may stop being
-    /// `:empty`. An attribute change restyles what the selectors that read it reach (`Reach`): for `class`, the classes that
+    /// A linked node gets its styles. `place_roots` finds the siblings whose place changed. An attribute change restyles what the selectors that read it reach (`Reach`): for `class`, the classes that
     /// were added or removed. A form pseudo-class reads the attributes of other elements (a `fieldset`, the radio group), so with
     /// one, a change of the form state or of an attribute that it reads restyles all.
     pub fn roots(&self, doc: &Document, mark: Mark, out: &mut Vec<(NodeId, bool)>) -> bool {
         let sc = &self.scopes;
-        let children = |parent: NodeId, out: &mut Vec<(NodeId, bool)>| {
-            if sc.structure != Scope::None {
-                out.push((parent, true));
-            }
-            Scopes::at(sc.empty, parent, doc, out);
-        };
         out.extend(slot_host(doc, mark).map(|h| (h, true)));
         match mark {
-            Mark::Link { parent, node } => {
-                out.push((node, true));
-                children(parent, out);
-            }
-            Mark::Unlink { parent, .. } => children(parent, out),
-            Mark::Text { node } => {
-                if let Some(p) = doc.parent(node) {
-                    Scopes::at(sc.empty, p, doc, out);
-                }
-            }
+            Mark::Link { node, .. } => out.push((node, true)),
+            Mark::Unlink { .. } | Mark::Text { .. } => {}
             Mark::Attr { el, name, old } => {
                 let (old, new) = (old.map(|s| doc.text(s)), doc.attr(el, name));
                 if old == new {
@@ -1108,9 +1081,18 @@ impl RuleSet {
             let mut r = Reach::default();
             for e in &self.entries {
                 r.add(&e.selector);
+                r.places.add(&e.selector);
             }
             r
         })
+    }
+
+    /// The roots for the elements whose place among their siblings moved, and for `:empty`. Call it once for all the changes `marks` since the
+    /// styles were made, next to `roots` for each.
+    pub fn place_roots(&self, doc: &Document, marks: &[Mark], out: &mut Vec<(NodeId, bool)>) {
+        if marks.iter().any(|m| matches!(m, Mark::Link { .. } | Mark::Unlink { .. } | Mark::Text { .. })) {
+            self.reach().places.roots(doc, marks, out);
+        }
     }
 
     /// The roots for the `:has()` rules, from `styles` of `compute_kept` (or `restyle`): what reads a `:has()` whose answer moved with the changes
@@ -1174,7 +1156,7 @@ impl RuleSet {
                 + b.other.as_ref().map_or(0, one)
         });
         let side = self.side.borrow();
-        let reach = self.reach.get().map_or(0, |r| slots(&r.class) + slots(&r.id) + slots(&r.attr) + r.id.keys().map(|k| k.len()).sum::<usize>() + r.has.heap_bytes() + r.each_has.capacity() * size_of::<crate::has_answers::OneHas>() + r.each_has.iter().map(|h| h.heap_bytes()).sum::<usize>());
+        let reach = self.reach.get().map_or(0, |r| slots(&r.class) + slots(&r.id) + slots(&r.attr) + r.id.keys().map(|k| k.len()).sum::<usize>() + r.has.heap_bytes() + r.places.heap_bytes() + r.each_has.capacity() * size_of::<crate::has_answers::OneHas>() + r.each_has.iter().map(|h| h.heap_bytes()).sum::<usize>());
         self.entries.capacity() * size_of::<Entry>()
             + self.entries.iter().map(|e| e.selector.heap_bytes()).sum::<usize>()
             + self.bodies.capacity() * size_of::<Body>()
@@ -6068,7 +6050,10 @@ mod tests {
                     }
                 }
                 let mut roots = Vec::new();
-                let mut ok = doc.take_damage(DAMAGE_FRAME).is_some_and(|marks| marks.into_iter().all(|m| rules.roots(&doc, m, &mut roots)));
+                let mut ok = doc.take_damage(DAMAGE_FRAME).is_some_and(|marks| {
+                    rules.place_roots(&doc, &marks, &mut roots);
+                    marks.into_iter().all(|m| rules.roots(&doc, m, &mut roots))
+                });
                 let new_chains = [chain(&doc, doc.user().hover), chain(&doc, doc.user().focus)];
                 Scopes::user_roots(sc.hover, &chains[0], &new_chains[0], &doc, &mut roots);
                 Scopes::user_roots(sc.focus, &chains[1], &new_chains[1], &doc, &mut roots);
@@ -6339,7 +6324,10 @@ mod tests {
                 }
                 let mut roots = Vec::new();
                 let mut changed = Vec::new();
-                let ok = doc.take_damage(DAMAGE_FRAME).is_some_and(|marks| marks.into_iter().all(|m| rules.roots(&doc, m, &mut roots)));
+                let ok = doc.take_damage(DAMAGE_FRAME).is_some_and(|marks| {
+                    rules.place_roots(&doc, &marks, &mut roots);
+                    marks.into_iter().all(|m| rules.roots(&doc, m, &mut roots))
+                });
                 if !(ok && rules.restyle(&doc, &mut st, &roots, &mut changed)) {
                     full_runs += 1;
                     st = rules.compute_kept(&doc);

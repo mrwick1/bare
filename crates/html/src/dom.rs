@@ -587,8 +587,8 @@ pub const ANIMATED: &str = ";/*animated*/";
 pub enum Mark {
     /// `node` was put in the children of `parent`.
     Link { parent: NodeId, node: NodeId },
-    /// `node` left the children of `parent`.
-    Unlink { parent: NodeId, node: NodeId },
+    /// `node` left the children of `parent`. `prev` and `next` were next to it.
+    Unlink { parent: NodeId, node: NodeId, prev: Option<NodeId>, next: Option<NodeId> },
     /// An attribute of `el` was set or removed. `old` is the value before, `None` when there was none. The text buffer only
     /// grows, so `Document::text(old)` stays readable.
     Attr { el: NodeId, name: Atom, old: Option<Span> },
@@ -2922,7 +2922,7 @@ impl Document {
         if let Some(d) = &mut h.damage {
             d.add(match change {
                 Change::Link { parent, node, .. } => Mark::Link { parent, node },
-                Change::Unlink { parent, node, .. } => Mark::Unlink { parent, node },
+                Change::Unlink { parent, node, prev, next } => Mark::Unlink { parent, node, prev, next },
                 Change::Attr { el, name, old, .. } => Mark::Attr { el, name, old },
                 Change::Text { node, .. } => Mark::Text { node },
             });

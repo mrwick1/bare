@@ -195,6 +195,7 @@ fn a_partial_restyle_with_has_rules_equals_a_full_cascade() {
             };
             let new = [chain(&doc, doc.user().hover), Vec::new(), chain(&doc, doc.user().focus)];
             let mut ok = marks.iter().all(|&m| rules.roots(&doc, m, &mut roots));
+            rules.place_roots(&doc, &marks, &mut roots);
             ok = ok && rules.has_roots(&doc, &mut st, &marks, &[(USES_HOVER, &chains[0], &new[0]), (USES_ACTIVE, &chains[1], &new[1]), (USES_FOCUS, &chains[2], &new[2])], &mut roots);
             for k in 0..3 {
                 Scopes::user_roots([sc.hover, sc.active, sc.focus][k], &chains[k], &new[k], &doc, &mut roots);
