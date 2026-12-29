@@ -929,6 +929,18 @@ impl Page {
         self.browser().map_or(0, |b| b.document().borrow().revision())
     }
 
+    /// What a search by text, role or label reads, as a key: which document, its tree and its text, and all that its styles come from
+    /// (`Browser::render_key`). Two searches with the same key find the same. `None`: no document. It makes no frame.
+    pub fn search_key(&mut self) -> Option<(usize, String, [u64; 8])> {
+        let window = self.moving;
+        let b = self.browser()?;
+        // As `frame_now` does: what an animation shows now is a change of the page.
+        let moved = b.motion_step(window);
+        let key = b.render_key();
+        self.stale |= moved;
+        Some((self.doc_id(), self.kid.1.clone(), key))
+    }
+
     /// The count of the edits of the text of the document (its `text_revision`). A key that types in an editing host moves it and not `revision`.
     pub fn text_revision(&mut self) -> u64 {
         self.browser().map_or(0, |b| b.document().borrow().text_revision())
