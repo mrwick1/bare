@@ -39,7 +39,7 @@ const SIZE_MAX: u64 = 16384;
 /// device; a named field overrides it; `null` clears a field. `size` is the size of the page now: a mobile device with no screen of its own
 /// reports it.
 pub(crate) fn from_args(args: &Value, base: Emulation, size: (u32, u32)) -> Result<(Emulation, Option<(u32, u32)>), String> {
-    let mut e = if args.get("reset").and_then(Value::as_bool) == Some(true) { Emulation::default() } else { base };
+    let mut e = if args.get("reset").and_then(Value::as_bool) == Some(true) { Emulation { microphone: base.microphone, ..Emulation::default() } } else { base };
     let mut new_size = None;
     let num = |k: &str| -> Result<Option<u64>, String> {
         match args.get(k) {

@@ -1,4 +1,4 @@
-//! The native side of WebRTC (`shims/webrtc.js`, `docs/internal/design-webrtc.md` step 2). It exists only with `BARE_WEBRTC=1`.
+//! The native side of WebRTC (`shims/webrtc.js`, `docs/internal/design-webrtc.md`). Disable it with `BARE_WEBRTC=0`.
 //! The shim calls one native, `rtc(op, ...)`. The call thread of `bare-rtc` owns the connections; this file only moves commands and
 //! events between it and the page.
 //!
@@ -6,25 +6,25 @@
 //!   `urls<TAB>username<TAB>credential` with the URLs joined by spaces. `cb(kind, ...)` gets the events of the connection.
 //! - `rtc(1, id, req, op, a, b, c)`: a request that the page awaits. `op` 0 createOffer (`a`: ICE restart), 1 createAnswer,
 //!   2 setLocalDescription (`a` type, `b` sdp), 3 setRemoteDescription, 4 addIceCandidate (`a` candidate, `b` sdpMid, `c`
-//!   sdpMLineIndex). The reply comes as event 0.
+//!   sdpMLineIndex), 5 getStats. The reply comes as event 0.
 //! - `rtc(2, id, kind, direction, ssrc, stream id, track id)` adds a transceiver. `rtc(3, id, dc, label, ordered, maxRetransmits, maxPacketLifeTime,
 //!   protocol, negotiatedId)` makes a data channel (`-1`: none). `rtc(4, id, chan, data)` sends a string or bytes on a channel,
 //!   `rtc(5, id, chan)` closes it, `rtc(6, id)` closes the connection.
-//! - `rtc(7)` asks for the microphone: gives 0 granted, 1 denied, 2 not a secure context.
+//! - `rtc(7)` asks for the microphone: gives 0 granted, 1 denied.
 //! - `rtc(8, id, index, direction)` sets the direction of a transceiver. `rtc(9, id, index, on)`: its sender carries the live camera
 //!   track (1) or not (0).
+//! - `rtc(13, id, index)` selects the sender of the live microphone track (-1: none).
 //! - `rtc(11, element, key)`: the `<video>` shows the picture with this key (`bare_rtc::Pictures`), or none for "".
 //! - `rtc(12, key)` gives the size of the newest picture with this key as "width height", or "".
-//! - `rtc(10)` asks for the camera: gives its name, or 1 denied, 2 not a secure context, 3 no camera.
+//! - `rtc(10)` asks for the camera: gives its name, or 1 denied, or 3 for no camera.
 //! - Events, each in its own task with a microtask checkpoint: 0 reply (req, error or null, type, sdp), 1 candidate (candidate,
 //!   sdpMid, sdpMLineIndex; null when gathering ends), 2 state (kind, state), 3 track (track id, mid, stream ids joined by spaces),
 //!   4 channel (page number or -1, channel id, label, protocol, ordered), 5 channel open (id), 6 channel message (id, data), 7
-//!   channel close (id), 8 error (text).
+//!   channel close (id), 8 error (text), 9 SCTP transport change (state, max message size, max channels).
 //!
 //! The call thread starts at the first connection of the page and ends with the page.
 //!
-//! Gates: no capture or playback yet (a track of `getUserMedia` sends nothing); with no decision for the origin, `BARE_WEBRTC=1`
-//! grants the microphone, as there is no prompt.
+//! A real camera or microphone needs a stored grant. The driver can select a WAV for one origin in a session.
 
 use crate::browser::{Dom, R};
 use crate::browser_scoped::*;
@@ -34,10 +34,10 @@ use bare_rtc::filter::Filter;
 use bare_rtc::{Answer, Calls, Cmd, Config, Event, Op, RTCIceCandidateInit};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Is WebRTC on (`BARE_WEBRTC=1`)?
+/// The shims stay lazy. A process can disable them with `BARE_WEBRTC=0`.
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BARE_WEBRTC").is_ok_and(|v| v == "1")) || TEST.load(Ordering::Relaxed)
+    *ON.get_or_init(|| !std::env::var("BARE_WEBRTC").is_ok_and(|v| v == "0")) || TEST.load(Ordering::Relaxed)
 }
 
 /// Tests: WebRTC is on, and connections use loopback candidates that the filter passes.
@@ -53,8 +53,8 @@ pub(crate) struct Page {
     got: Vec<Event>,
     /// The object of `navigator.mediaDevices`, once the shim ran.
     pub(crate) md: Option<Persistent>,
-    /// The microphone is granted: the call thread knows it.
-    permitted: bool,
+    /// The current microphone and camera grants of the call thread.
+    grants: (bool, bool),
     /// Each `<video>` that shows a call video: the key of its picture (`bare_rtc::Pictures`) and the count of the picture it shows.
     pub(crate) shown: Vec<(bare_html::dom::NodeId, String, u64)>,
 }
@@ -104,7 +104,7 @@ pub(crate) fn host<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: A
     };
     let op = num(s, 0) as u8;
     if op == 7 {
-        return Ok(s.number(mic(d)));
+        return Ok(s.number(if granted(d, "microphone") { 0.0 } else { 1.0 }));
     }
     if op == 12 {
         let key = d.arg_str_s(s, a, 1)?;
@@ -132,23 +132,31 @@ pub(crate) fn host<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: A
             Err(n) => Ok(s.number(n)),
         };
     }
-    let permitted = op == 0 && mic(d) == 0.0;
+    let grants = (op == 0).then(|| (granted(d, "microphone"), granted(d, "camera")));
     let mut page = d.fetch.webrtc.borrow_mut();
-    if op == 0 {
+    if let Some((microphone, camera)) = grants {
         let text = d.arg_str_s(s, a, 1)?;
         let raw = raw_arg::<E>(s, a, 2).ok_or_else(|| s.type_error("no callback"))?;
         let cb = old::<E, _>(s, |it| Ok(it.persist_value(raw)))?;
         let mut lines = text.lines();
         let test = TEST.load(Ordering::Relaxed);
-        let mut config = Config { relay_only: lines.next() == Some("relay"), loopback: test, ..Config::default() };
+        let emulation = d.emu.borrow();
+        let fake = emulation.as_ref().and_then(|e| e.microphone.as_ref()).filter(|f| f.origin == crate::browser_basics::doc_origin(d));
+        let loopback = fake.is_some_and(|f| f.loopback);
+        let mut config = Config { relay_only: lines.next() == Some("relay"), loopback: test || loopback && microphone, ..Config::default() };
         for l in lines {
             let mut f = l.split('\t');
             let urls = f.next().unwrap_or("").split(' ').filter(|u| !u.is_empty()).map(str::to_owned).collect();
             config.ice_servers.push((urls, f.next().unwrap_or("").to_owned(), f.next().unwrap_or("").to_owned()));
         }
         if page.calls.is_none() {
-            let filter = Filter { permitted, allow_all: test };
-            page.calls = Some(Calls::new(filter, bare_net::parallel::wake).map_err(|e| s.type_error(&e.to_string()))?);
+            let filter = Filter { permitted: microphone || camera, allow_all: test, loopback };
+            let wav = fake.map(|f| f.wav.clone());
+            page.calls = Some(Calls::with_microphone(filter, wav, bare_net::parallel::wake).map_err(|e| s.type_error(&e.to_string()))?);
+        }
+        if page.grants != (microphone, camera) {
+            page.grants = (microphone, camera);
+            page.calls.as_ref().expect("made above").send(Cmd::Permission { microphone, camera });
         }
         let id = page.next;
         page.next += 1;
@@ -166,6 +174,7 @@ pub(crate) fn host<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: A
                 1 => Op::CreateAnswer,
                 2 => Op::SetLocal { kind: a3, sdp: d.arg_str_s(s, a, 5)? },
                 3 => Op::SetRemote { kind: a3, sdp: d.arg_str_s(s, a, 5)? },
+                5 => Op::Stats,
                 _ => {
                     let mid = d.arg_str_s(s, a, 5)?;
                     Op::AddCandidate(RTCIceCandidateInit { candidate: a3, sdp_mid: (!mid.is_empty()).then_some(mid), sdp_mline_index: opt(s, 6), ..RTCIceCandidateInit::default() })
@@ -185,6 +194,7 @@ pub(crate) fn host<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: A
             Cmd::ChannelSend { id, dc: num(s, 2) as u32, data, text }
         }
         5 => Cmd::ChannelClose { id, dc: num(s, 2) as u32 },
+        13 => Cmd::Microphone { id, index: opt(s, 2).map(usize::from) },
         9 => Cmd::Camera { id, index: num(s, 2) as usize, on: num(s, 3) == 1.0 },
         8 => Cmd::SetDirection { id, index: num(s, 2) as usize, direction: d.arg_str_s(s, a, 3)? },
         _ => {
@@ -198,31 +208,45 @@ pub(crate) fn host<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: A
     Ok(s.undefined())
 }
 
-/// The microphone permission of this document: 0 granted, 1 denied, 2 not a secure context. A grant lets the call thread gather the
-/// address of this machine (`Cmd::Permit`).
-fn mic<E: Eng>(d: &Dom<E>) -> f64 {
+/// Capture and Permissions.query share the same origin decision.
+pub(crate) fn granted<E: Eng>(d: &Dom<E>, name: &str) -> bool {
+    use crate::browser_navigation::Permission;
     if !crate::browser_basics::secure(d) {
-        return 2.0;
+        return false;
     }
     let origin = crate::browser_basics::doc_origin(d);
-    let granted = d.nav.s.borrow().store.permission(&origin, "microphone").is_none_or(|p| p == crate::browser_navigation::Permission::Granted);
-    let mut page = d.fetch.webrtc.borrow_mut();
-    if granted && !std::mem::replace(&mut page.permitted, true)
-        && let Some(c) = &page.calls
-    {
-        c.send(Cmd::Permit(true));
+    let decision = d.nav.s.borrow().store.permission(&origin, name);
+    if decision == Some(Permission::Denied) {
+        return false;
     }
-    if granted { 0.0 } else { 1.0 }
+    if name == "microphone" {
+        let emulation = d.emu.borrow();
+        if let Some(fake) = emulation.as_ref().and_then(|e| e.microphone.as_ref()) {
+            return fake.origin == origin;
+        }
+        if TEST.load(Ordering::Relaxed) {
+            return true;
+        }
+    }
+    decision == Some(Permission::Granted)
 }
 
-/// The camera of this document: its name, or 1 denied, 2 not a secure context, 3 no camera. The call thread opens it only for a
-/// granted microphone (`Cmd::Permit`), as there is no prompt.
-fn camera<E: Eng>(d: &Dom<E>) -> Result<String, f64> {
-    if !crate::browser_basics::secure(d) {
-        return Err(2.0);
+/// Apply a change of the stored grant to an active call.
+pub(crate) fn refresh_permissions<E: Eng>(d: &Dom<E>) {
+    let mut page = d.fetch.webrtc.borrow_mut();
+    if page.calls.is_none() {
+        return;
     }
-    let origin = crate::browser_basics::doc_origin(d);
-    if d.nav.s.borrow().store.permission(&origin, "camera").is_some_and(|p| p != crate::browser_navigation::Permission::Granted) || mic(d) != 0.0 {
+    let grants = (granted(d, "microphone"), granted(d, "camera"));
+    if page.grants != grants {
+        page.grants = grants;
+        page.calls.as_ref().expect("checked above").send(Cmd::Permission { microphone: grants.0, camera: grants.1 });
+    }
+}
+
+/// The granted camera's name, or 1 for a refusal and 3 when there is no camera.
+fn camera<E: Eng>(d: &Dom<E>) -> Result<String, f64> {
+    if !granted(d, "camera") {
         return Err(1.0);
     }
     bare_rtc::camera::find().map(|c| c.1).ok_or(3.0)
@@ -237,7 +261,7 @@ pub(crate) fn run<E: Eng>(dom: &Dom<E>, it: &mut E::Vm) -> R<E, usize> {
         got.into_iter()
             .filter_map(|e| {
                 let id = match &e {
-                    Event::Reply { id, .. } | Event::Candidate { id, .. } | Event::State { id, .. } | Event::Track { id, .. } | Event::Channel { id, .. } | Event::ChannelOpen { id, .. } | Event::ChannelMessage { id, .. } | Event::ChannelClose { id, .. } | Event::Rtp { id, .. } | Event::Error { id, .. } => *id,
+                    Event::Reply { id, .. } | Event::Candidate { id, .. } | Event::State { id, .. } | Event::Track { id, .. } | Event::Channel { id, .. } | Event::ChannelOpen { id, .. } | Event::ChannelMessage { id, .. } | Event::ChannelClose { id, .. } | Event::Sctp { id, .. } | Event::Rtp { id, .. } | Event::Error { id, .. } => *id,
                 };
                 if matches!(e, Event::Rtp { .. }) {
                     return None;
@@ -262,16 +286,34 @@ fn run_one<E: Eng>(it: &mut E::Vm, cb: E::Raw, e: Event) -> R<E, ()> {
         let f = s.engine().raw_local(&cb);
         let args = match e {
             Event::Reply { req, result, .. } => {
-                let (err, kind, sdp) = match result {
-                    Ok(Answer::Done) => (None, String::new(), String::new()),
-                    Ok(Answer::Sdp(k, sdp)) => (None, k, sdp),
-                    Err(e) => (Some(e), String::new(), String::new()),
+                let (err, kind, body) = match result {
+                    Ok(Answer::Done) => (s.null(), s.string("")?, s.string("")?),
+                    Ok(Answer::Sdp(k, sdp)) => (s.null(), s.string(&k)?, s.string(&sdp)?),
+                    Err(e) => (s.string(&e)?, s.string("")?, s.string("")?),
+                    Ok(Answer::Stats(audio)) => {
+                        let mut entries = Vec::with_capacity(audio.len());
+                        for a in audio {
+                            let entry = s.new_object()?;
+                            let id = s.string(&format!("inbound-audio-{}", a.ssrc))?;
+                            let kind = s.string("audio")?;
+                            let rtp = s.string("inbound-rtp")?;
+                            s.set_str(entry, "id", id)?;
+                            s.set_str(entry, "type", rtp)?;
+                            s.set_str(entry, "kind", kind)?;
+                            for (name, value) in [
+                                ("ssrc", f64::from(a.ssrc)), ("packetsReceived", a.packets as f64),
+                                ("bytesReceived", a.bytes as f64), ("audioLevel", a.level),
+                                ("totalAudioEnergy", a.energy), ("totalSamplesDuration", a.samples as f64 / 48000.0),
+                            ] {
+                                let value = s.number(value);
+                                s.set_str(entry, name, value)?;
+                            }
+                            entries.push(entry);
+                        }
+                        (s.null(), s.string("stats")?, s.new_array(&entries)?)
+                    }
                 };
-                let err = match err {
-                    Some(e) => s.string(&e)?,
-                    None => s.null(),
-                };
-                vec![s.number(0.0), s.number(f64::from(req)), err, s.string(&kind)?, s.string(&sdp)?]
+                vec![s.number(0.0), s.number(f64::from(req)), err, kind, body]
             }
             Event::Candidate { candidate: None, .. } => vec![s.number(1.0), s.null()],
             Event::Candidate { candidate: Some(c), .. } => {
@@ -288,6 +330,10 @@ fn run_one<E: Eng>(it: &mut E::Vm, cb: E::Raw, e: Event) -> R<E, ()> {
                 vec![s.number(6.0), s.number(chan as f64), v]
             }
             Event::ChannelClose { chan, .. } => vec![s.number(7.0), s.number(chan as f64)],
+            Event::Sctp { state, size, channels, .. } => vec![
+                s.number(9.0), s.string(&state.to_string())?, match size { Some(n) => s.number(f64::from(n)), None => s.null() },
+                match channels { Some(n) => s.number(f64::from(n)), None => s.null() },
+            ],
             Event::Error { error, .. } => vec![s.number(8.0), s.string(&error)?],
             Event::Rtp { .. } => return Ok(()),
         };

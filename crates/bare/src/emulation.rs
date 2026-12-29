@@ -17,6 +17,7 @@ use crate::browser::{Browser, R};
 use crate::eng::{Eng, Ops};
 use bare_css::at_rules::{self, Prefs};
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// What a session pretends to be. The default is the real browser.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -49,6 +50,31 @@ pub struct Emulation {
     /// Track layout shifts and contentful paints from the start of each document (`browser_perf_observer.rs`), so `buffered: true` gives
     /// those of the load. Not device emulation; it rides here because the session gives it to each document.
     pub vitals: bool,
+    /// The input that the driver selected for the origin of its open URL.
+    pub microphone: Option<Arc<FakeMicrophone>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FakeMicrophone {
+    pub(crate) origin: String,
+    pub(crate) loopback: bool,
+    pub(crate) wav: Arc<bare_rtc::wav::Wav>,
+}
+
+impl FakeMicrophone {
+    pub fn read(url: &str, path: &std::path::Path) -> Result<Arc<Self>, String> {
+        let url = crate::browser_navigation_url::parse(url, None).map_err(|_| "microphone WAV needs a secure http(s) URL")?;
+        if !crate::resources::potentially_trustworthy(&url.u) || url.origin() == "null" {
+            return Err("microphone WAV needs a secure http(s) URL".into());
+        }
+        if !crate::browser_webrtc::on() {
+            return Err("microphone WAV requires WebRTC (BARE_WEBRTC=0 is set)".into());
+        }
+        let host = &url.u.host;
+        let loopback = host == "localhost" || host.ends_with(".localhost")
+            || host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+        Ok(Arc::new(Self { origin: url.origin(), loopback, wav: Arc::new(bare_rtc::wav::Wav::read(path)?) }))
+    }
 }
 
 /// A position, in degrees and metres.

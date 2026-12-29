@@ -1,4 +1,4 @@
-// WebRTC (W3C WebRTC 1.0, Media Capture and Streams). Made at the first read of one of its names, with `BARE_WEBRTC=1` only
+// WebRTC (W3C WebRTC 1.0, Media Capture and Streams). Made at the first read of one of its names, unless `BARE_WEBRTC=0`
 // (`browser_shims.rs`). The source gives a function; the host calls it with `rtc(op, ...)`, the native side (`browser_webrtc.rs`).
 // It gives the object of `navigator.mediaDevices`. The call thread of `bare-rtc` does ICE, DTLS, SCTP and RTP; this file keeps the
 // state that the page sees: descriptions, transceivers, channels and the events.
@@ -125,7 +125,7 @@
       }
       set enabled(v) {
         st(this).enabled = !!v;
-        if (st(this).cam) camAll();
+        if (st(this).cam || st(this).mic) mediaAll();
       }
       get muted() {
         return st(this).muted;
@@ -141,11 +141,11 @@
       }
       stop() {
         st(this).state = "ended";
-        if (st(this).cam) camAll();
+        if (st(this).cam || st(this).mic) mediaAll();
       }
       clone() {
         var s = st(this);
-        return track(s.kind, s.label, s.remote, undefined, s.cam);
+        return track(s.kind, s.label, s.remote, undefined, s.cam, s.mic);
       }
       getSettings() {
         var s = st(this);
@@ -193,10 +193,11 @@
       }
     }
     handlers(MediaStreamTrack, ["mute", "unmute", "ended"]);
-    function track(kind, label, remote, id, cam) {
+    function track(kind, label, remote, id, cam, mic) {
       var t = new MediaStreamTrack(MAKE);
       P.set(t, {
         cam: !!cam,
+        mic: !!mic,
         id: id || uuid(),
         kind: kind,
         label: label,
@@ -320,7 +321,7 @@
       }
       replaceTrack(t) {
         st(this).track = t || null;
-        camSync(st(this).pc);
+        mediaSync(st(this).pc);
         return Promise.resolve();
       }
       getParameters() {
@@ -673,28 +674,35 @@
           rtc(8, s.id, i, q.dir);
         }
       });
-      camSync(s);
+      mediaSync(s);
     }
-    // Tell the call thread which senders carry a live, enabled camera track that they may send.
-    function camSync(s) {
+    // Tell the call thread which senders carry live, enabled device tracks.
+    function mediaSync(s) {
       if (s.closed) return;
+      var microphone = -1;
       s.xs.forEach(function (x, i) {
         var q = st(x),
           t = st(q.sender).track,
-          on =
+          active =
             !!t &&
-            st(t).cam &&
+            !q.stopped &&
             t.readyState === "live" &&
             t.enabled &&
-            (q.dir === "sendrecv" || q.dir === "sendonly");
-        if (on !== !!q.cam) {
-          q.cam = on;
-          rtc(9, s.id, i, on ? 1 : 0);
+            (q.dir === "sendrecv" || q.dir === "sendonly"),
+          camera = active && st(t).cam;
+        if (camera !== !!q.cam) {
+          q.cam = camera;
+          rtc(9, s.id, i, camera ? 1 : 0);
         }
+        if (active && st(t).mic && microphone === -1) microphone = i;
       });
+      if (s.microphone !== microphone) {
+        s.microphone = microphone;
+        rtc(13, s.id, microphone);
+      }
     }
-    function camAll() {
-      for (var k in PCS) camSync(PCS[k]);
+    function mediaAll() {
+      for (var k in PCS) mediaSync(PCS[k]);
     }
     function ask(s, op, a, b, c) {
       return new Promise(function (resolve, reject) {
@@ -752,6 +760,18 @@
         .then(ok, typeof fail === "function" ? fail : undefined)
         .then(function () {});
     }
+
+    class RTCSctpTransport extends EventTarget {
+      constructor(k) {
+        if (k !== MAKE) throw new TypeError("Illegal constructor");
+        super();
+        P.set(this, { state: "connecting", size: 0, channels: null });
+      }
+      get state() { return st(this).state; }
+      get maxMessageSize() { return st(this).size; }
+      get maxChannels() { return st(this).channels; }
+    }
+    handlers(RTCSctpTransport, ["statechange"]);
 
     class RTCPeerConnection extends EventTarget {
       constructor(config) {
@@ -818,6 +838,7 @@
           needQueued: false,
           dcs: 0,
           cname: uuid(),
+          microphone: -1,
         };
         P.set(this, s);
         s.id = rtc(0, lines.join("\n"), function (kind, a, b, c, d, e) {
@@ -868,6 +889,11 @@
         return st(this).remote ? true : null;
       }
       get sctp() {
+        var s = st(this), application = /^m=application [1-9]\d* .*SCTP/m;
+        if (s.sctp) return s.sctp;
+        if (application.test(s.local?.sdp || "") || application.test(s.remote?.sdp || ""))
+          return s.pendingSctp || (s.pendingSctp = new RTCSctpTransport(MAKE));
+        s.pendingSctp = null;
         return null;
       }
       getConfiguration() {
@@ -1100,6 +1126,16 @@
         need(s);
         return st(x).sender;
       }
+      // Legacy, as in Chrome: one sender for each track of the stream that has none.
+      addStream(m) {
+        var self = this,
+          have = this.getSenders().map(function (x) {
+            return x.track;
+          });
+        m.getTracks().forEach(function (t) {
+          if (have.indexOf(t) < 0) self.addTrack(t, m);
+        });
+      }
       removeTrack(sender) {
         var x = st(this).xs.find(function (x) {
           return st(x).sender === sender;
@@ -1113,6 +1149,7 @@
             : q.dir === "sendonly"
               ? "inactive"
               : q.dir;
+        mediaSync(st(this));
         need(st(this));
       }
       addTransceiver(what, init) {
@@ -1174,7 +1211,17 @@
         return c;
       }
       getStats() {
-        return stats();
+        var s = st(this);
+        if (s.closed) return stats();
+        return ask(s, 5).then(function (entries) {
+          var report = new RTCStatsReport(),
+            timestamp = performance.now();
+          entries.forEach(function (entry) {
+            entry.timestamp = timestamp;
+            report.set(entry.id, entry);
+          });
+          return report;
+        });
       }
       close() {
         var s = st(this);
@@ -1183,6 +1230,7 @@
         s.ice = "closed";
         s.conn = "closed";
         s.closed = true;
+        if (this.sctp) st(this.sctp).state = "closed";
         rtc(6, s.id);
         delete PCS[s.id];
         for (var k in s.chans) {
@@ -1219,6 +1267,7 @@
       "icegatheringstatechange",
       "connectionstatechange",
       "track",
+      "addstream",
       "datachannel",
     ]);
 
@@ -1230,6 +1279,7 @@
         delete s.wait[a];
         if (!w) return;
         if (b !== null) w[1](rtcErr(b));
+        else if (c === "stats") w[0](d);
         else {
           if (d) s.lastMade = d;
           w[0]([c, d]);
@@ -1261,9 +1311,10 @@
         st(x).fired = true;
         var t = st(x).receiver.track;
         var ids = c ? c.split(" ") : [];
+        var fresh = [];
         var streams = ids.map(function (id) {
-          var m =
-            (s.streams = s.streams || {})[id] || (s.streams[id] = stream(id));
+          var m = (s.streams = s.streams || {})[id];
+          if (!m) fresh.push((m = s.streams[id] = stream(id)));
           m.addTrack(t);
           return m;
         });
@@ -1275,6 +1326,9 @@
             transceiver: x,
           }),
         );
+        fresh.forEach(function (m) {
+          o.dispatchEvent(ev("addstream", { stream: m }));
+        });
       } else if (kind === 4) {
         var dc =
           a >= 0 ? s.mine[a] : channel(s, c, { ordered: e, protocol: d });
@@ -1309,6 +1363,12 @@
             ports: Object.freeze([]),
           }),
         );
+      } else if (kind === 9) {
+        var t = s.sctp || (s.sctp = s.pendingSctp || new RTCSctpTransport(MAKE)),
+          q = st(t);
+        q.size = b === null ? 0 : b;
+        q.channels = c;
+        setState(t, q, "state", a, "statechange");
       } else if (kind === 8) {
         console.error("RTCPeerConnection: " + a);
       }
@@ -1437,7 +1497,7 @@
       createMediaStreamDestination() {
         var n = node(MediaStreamAudioDestinationNode, this, 1, 0);
         st(n).stream = new MediaStream([
-          track("audio", "MediaStreamAudioDestinationNode", false),
+          track("audio", "MediaStreamAudioDestinationNode", false, undefined, false, true),
         ]);
         return n;
       }
@@ -1729,7 +1789,7 @@
         if (c.audio) {
           if (rtc(7) !== 0)
             return Promise.reject(err("NotAllowedError", "Permission denied"));
-          tracks.push(track("audio", "Default", false));
+          tracks.push(track("audio", "Default", false, undefined, false, true));
         }
         if (c.video) {
           var cam = rtc(10);
@@ -1948,6 +2008,7 @@
       [RTCRtpReceiver, "RTCRtpReceiver"],
       [RTCRtpTransceiver, "RTCRtpTransceiver"],
       [RTCDataChannel, "RTCDataChannel"],
+      [RTCSctpTransport, "RTCSctpTransport"],
       [MediaDevices, "MediaDevices"],
       [RTCStatsReport, "RTCStatsReport"],
       [BaseAudioContext, "BaseAudioContext"],

@@ -503,6 +503,8 @@ mod browser_mutation_nodelist_tests;
 #[cfg(test)]
 mod browser_webrtc_tests;
 #[cfg(test)]
+mod browser_webrtc_stream_tests;
+#[cfg(test)]
 mod browser_webaudio_tests;
 #[cfg(test)]
 mod browser_permissions_mic_tests;
@@ -521,7 +523,7 @@ pub use browser_loader::{CssStats, Fatal, Input, Intercept, NavStop, PageConfig,
 pub mod browser_session;
 pub mod downloads;
 pub use downloads::{Download, DownloadState, Downloads};
-pub use emulation::{Emulation, Geo};
+pub use emulation::{Emulation, FakeMicrophone, Geo};
 #[cfg(test)]
 mod browser_any_stats_tests;
 #[cfg(test)]

@@ -13,14 +13,14 @@ fn back(url: &str, verb: &str) -> Action {
 #[test]
 fn a_data_url_with_spaces_and_markup_is_one_argument() {
     let url = "data:text/html,<style>#a::before{content:'X'}</style><div id=a>y 100%</div>";
-    assert_eq!(back(url, "open"), Action::Open(url.into(), None));
+    assert_eq!(back(url, "open"), Action::Open(url.into(), None, None));
     assert_eq!(back(url, "goto"), Action::Goto(url.into()));
 }
 
 #[test]
 fn quotes_backslashes_and_line_breaks_survive() {
     let url = "data:text/html,<p class=\"a\\b\">x\ny</p>";
-    assert_eq!(back(url, "open"), Action::Open(url.into(), None));
+    assert_eq!(back(url, "open"), Action::Open(url.into(), None, None));
 }
 
 #[test]

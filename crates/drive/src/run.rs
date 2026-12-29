@@ -981,11 +981,18 @@ impl Session {
                     Err(e) => break Err(fail("page", e)),
                 }
             }
-            Action::Open(url, file) => {
+            Action::Open(url, file, microphone) => {
                 memo.seen.clear();
-                let from = file.as_deref().map(crate::state::read).transpose().map(|st| st.or_else(|| preload.take()));
-                // With a profile and no state, the new page joins the live store of the profile (`Profile::storage`): it copies nothing from disk.
-                let opened = from.and_then(|st| host.open(url, opt.size, opt.window, net, st, downloads.clone(), wake.clone(), profile.clone(), emulation.clone())).and_then(|_| {
+                let opened = (|| {
+                    let mut emulation = emulation.clone();
+                    if let Some(path) = microphone {
+                        let microphone = bare::FakeMicrophone::read(url, std::path::Path::new(path))?;
+                        emulation.get_or_insert_with(Default::default).microphone = Some(microphone);
+                    }
+                    let state = file.as_deref().map(crate::state::read).transpose()?.or_else(|| preload.take());
+                    // A profile with no state shares its live store. It copies nothing from disk.
+                    host.open(url, opt.size, opt.window, net, state, downloads.clone(), wake.clone(), profile.clone(), emulation)
+                })().and_then(|_| {
                     let opener = popup_opener.take();
                     host.run(move |p| {
                         if let Some(opener) = opener {

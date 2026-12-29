@@ -1,6 +1,6 @@
 # Design: WebRTC for Teams calls
 
-Status: draft 6, approved for step 1. Council rounds 1 to 5 and one outside review reviewed drafts 1 to 5. The owner's questions are decided (see "Decisions"). No browser code is built yet. Two prototypes are built and measured (`tools/webrtc-proto/`).
+Status: draft 6, approved for step 1. Council rounds 1 to 5 and one outside review reviewed drafts 1 to 5. The owner's questions are decided (see "Decisions"). For current availability and test input, see “WAV microphone and default availability”. Prototype measurements are from `tools/webrtc-proto/`.
 
 Date: 2026-12-23.
 
@@ -191,7 +191,7 @@ Later, a separate note: in-process AEC through `libspa-aec-webrtc.so` (both mach
 - `HTMLMediaElement.srcObject` takes a `MediaStream`. Today `browser_media.rs` throws a `TypeError` for any value that is not `null`. The element adds its volume to the mixer (0 when muted). `setSinkId` is on `HTMLMediaElement.prototype`.
 - Not exposed in the first version: `createEncodedStreams`, `RTCRtpScriptTransform`, `AudioWorklet`, `setHeaderExtensionsToNegotiate`.
 - The startup probe of Teams reads `navigator.mediaDevices.getUserMedia` once, when the bundle starts. So with the flag on, `getUserMedia` exists from step 2 on. Until step 5 it rejects with `NotAllowedError`.
-- A flag keeps all of this off until the last test passes: `BARE_WEBRTC=1`. Without the flag, Teams keeps its current behavior (the dialog), and no half-working call can start.
+- Bare loads the API on first use. Set `BARE_WEBRTC=0` to disable it. A real device requires an explicit grant for its origin.
 
 ## Build steps
 
@@ -242,7 +242,7 @@ The owner asked the author to decide, after an outside review (Gemini Neon High)
 5. No mDNS. No host candidate before permission.
 6. No DTLS certificate cache (measured above).
 7. With `BARE_PROXY` set: no UDP, no own name lookup, relay over TCP or TLS through the proxy only. Bare cannot check the address that the proxy resolves; the proxy enforces its own destination policy.
-8. The flag `BARE_WEBRTC=1` until the offline test and the second live call pass.
+8. The default and the opt-out are in “WAV microphone and default availability”. Live Teams checks remain open.
 9. Step 0 stays optional. The owner may save a Chromium `webrtc-internals` dump. Step 2 does not wait for it.
 
 ## Change log
@@ -254,3 +254,15 @@ The owner asked the author to decide, after an outside review (Gemini Neon High)
 - Draft 5: council round 4 (Opus 8/10, GPT 8/10, Gemini 8.5/10; all three: approve step 1). Changed: no vendored `rtc` (Bare checks SDP edits and gives `rtc` its own string); an added CN in an answer is accepted; the certificate cache is keyed by top-level site and frame origin and kept only if it pays; related addresses rewritten where the page sees them (`rtc-ice` conceals them only with mDNS); one address filter for SDP candidates, trickle candidates and resolved server addresses, with `100.64.0.0/10` and held private candidates; playback as the only clock, drift correction, partial PulseAudio reads, mono capture; the PulseAudio context kept for `devicechange` polls; the echo pair checked against the current default source; `rustls` `tls12`; `getSupportedConstraints`, `getSettings`, a map-like `RTCStatsReport`; an optional step 0 with a Chromium trace; binary growth measured in step 2.
 - Draft 6: outside review (Gemini Neon High) and council round 5 (Opus 8.5/10, GPT 8/10, Gemini 8.5/10; all three: approve step 1). Changed: the owner's questions decided; no certificate cache (measured); private candidates dropped before permission, not held; the address filter also at the `rtc` packet boundary (peer-reflexive and TURN-relayed addresses); refused candidate lines removed from the remote SDP; the `(rtc_sdp, page_sdp)` pair with rollback and candidate splicing per media section; capture wakes the call thread itself; the PulseAudio lock rule; a hard drift limit, no crossfade; `libopus` failure shown in the capabilities, not in `getUserMedia`; step 10 only if the step 2 trace needs it; the arjun-e16 echo source fact updated.
 - 2026-12-23 (live Teams test call): Teams always builds a Web Audio graph for the microphone (`createMediaStreamSource` → `createMediaStreamDestination`, 16 kHz and 48 kHz contexts) and sends the track of the destination. Without `AudioContext` the call ends with code 410/3111. The shim now has a Web Audio subset that records the graph and plays no sound. The call thread still sends the microphone. `AudioWorklet.addModule` rejects; Teams then skips its `wasmvqe` effect. The worklet, real analyser data and `getStats` follow.
+
+## WAV microphone and default availability (OFS-122)
+
+On main 7587957ac, the three API probes are undefined without the flag. With the flag, the local probe gets a live track and accepts the aiortc answer. ICE stays connecting with a loopback-only peer. The call thread uses PulseAudio for capture, the address filter rejects loopback, and the JavaScript stats report is empty. An unset permission currently grants capture.
+
+One option is a process flag with a device path or a virtual PulseAudio source. This would require changing the host environment or preparing an audio server. Another option is to read the file in the driver and carry its samples through the existing document emulation state. Use the second option. It isolates sessions and origins and starts no device for a WAV call. The call thread paces the file with its existing poll deadline. Bare accepts mono and stereo 16-bit PCM at 8–192 kHz, up to 32 MiB. It mixes stereo to mono and interpolates at 48 kHz. The file wraps from its last frame to its first. The page gets a track and never gets a path.
+
+Require an explicit stored grant for a real device. A WAV grants only the emulated input for the selected secure origin and respects a stored denial. A loopback origin with that grant gets one loopback candidate and can use only loopback peers. Ordinary origins keep the address filter. A non-loopback origin with a stored or WAV media grant can see the route interface address. Without media permission, Bare gathers no host candidate and opens no ICE socket. Keep the interface shim lazy and keep `BARE_WEBRTC=0` as the off switch.
+
+Check no-decision, saved grant, denial, origin and session isolation, invalid files, resampling and file wrap. Check decoded inbound audio through `getStats()`. Run three aiortc calls with two tones and a round trip on the data channel. Check Pipecat and public samples. Compare normal pages and the applicable cost rows with main.
+
+Pass `microphone` as a WAV path in the MCP `open` arguments. In a steps file, use `open http://127.0.0.1:7860/client microphone="/path/to/input.wav"`. A new open without the option starts without the WAV. Navigation keeps the WAV grant for the original origin. The grant does not enter the profile.
