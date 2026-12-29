@@ -58,7 +58,7 @@ fn pages(method: &str, path: &str) -> Option<(&'static str, Vec<u8>)> {
         let html = format!(
             "<head><link rel=stylesheet href=/root.css><link rel=stylesheet href=/c0.css><link rel=stylesheet href=/c1.css><link rel=stylesheet href=/c2.css>\
              <script>var log = []</script></head><body>{probes}{parsed}\
-             <script>for (var i = 0; i < {DYNAMIC}; i++) {{ var s = document.createElement('script'); s.src = '/d' + i + '.js'; document.head.appendChild(s) }}</script>"
+             <script>for (var i = 0; i < {DYNAMIC}; i++) {{ var s = document.createElement('script'); s.src = '/d' + i + '.js'; s.async = false; document.head.appendChild(s) }}</script>"
         );
         return Some(("text/html", html.into_bytes()));
     }
