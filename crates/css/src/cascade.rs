@@ -2580,16 +2580,19 @@ impl RuleSet {
     // Hot path: each argument is a separate register, a bundle struct would add indirection.
     #[allow(clippy::too_many_arguments)]
     fn style_of<const PENDING: bool>(&self, styles: &mut Styles, memo: &mut Memo, parent: u32, matched: &[u32], (inline, hint): (Option<&str>, Option<&str>), cx: &Cx<'_>, input: Option<&[InputDeclaration]>) -> u32 {
-        let shared = inline.is_none();
-        let (mut heir, mut key) = (0, 0);
+        // A long `style=""` (a picture as text) is rarely there twice.
+        let shared = inline.is_none_or(|t| t.len() <= 256) && input.is_none();
+        let texts = (inline, hint);
+        let (mut heir, mut key, mut marked) = (0, 0, false);
         if shared {
             // Parents that give a child the same values share the entry. When the rules read more of the parent (`inherit`), it says `NONE`
             // and the entry of the parent itself counts.
             heir = memo.heir(&styles.styles, parent);
-            key = cache_key(heir, matched, hint);
-            let mut found = memo.find(key, heir, matched, hint);
-            if found == Some(NONE) {
-                found = memo.find(cache_key(!parent, matched, hint), !parent, matched, hint);
+            key = cache_key(heir, matched, texts);
+            let mut found = memo.find(key, heir, matched, texts);
+            marked = found == Some(NONE);
+            if marked {
+                found = memo.find(cache_key(!parent, matched, texts), !parent, matched, texts);
             }
             if let Some(found) = found {
                 return found;
@@ -2640,14 +2643,15 @@ impl RuleSet {
             memo.own.insert(id);
         }
         if shared && !cx.boxed.get() {
-            let mut keep = |key, parent, style| memo.cache.entry(key).or_default().push(CacheEntry { parent, rules: matched.into(), hint: hint.map(Into::into), style });
+            let mut keep = |key, parent, style| memo.cache.entry(key).or_default().push(CacheEntry { parent, rules: matched.into(), inline: inline.map(Into::into), hint: hint.map(Into::into), style });
             if !cx.own.get() {
                 keep(key, heir, id);
             } else {
-                keep(cache_key(!parent, matched, hint), !parent, id);
-                if memo.find(key, heir, matched, hint).is_none() {
-                    memo.cache.entry(key).or_default().push(CacheEntry { parent: heir, rules: matched.into(), hint: hint.map(Into::into), style: NONE });
+                keep(cache_key(!parent, matched, texts), !parent, id);
+                if marked {
+                    return id;
                 }
+                keep(key, heir, NONE);
             }
         }
         id
@@ -3222,12 +3226,13 @@ fn dark_list(value: &Grid) -> bool {
     has("dark") && (!has("light") || crate::at_rules::color_scheme() == "dark")
 }
 
-/// What one element in the cache is. Two elements with the same parent style and the same rules have the same style.
+/// What one element in the cache is. Two elements with the same parent style, the same rules and the same `style=""` have the same style.
 #[derive(Clone)]
 struct CacheEntry {
     /// The parent as its children see it (`Memo::heir`), or `!` of its number when the rules read more of it.
     parent: u32,
     rules: Box<[u32]>,
+    inline: Option<Box<str>>,
     hint: Option<Box<str>>,
     style: u32,
 }
@@ -3236,11 +3241,12 @@ struct CacheEntry {
 /// and we compare the real keys before we take an entry.
 type Cache = HashMap<u64, Vec<CacheEntry>, BuildHasherDefault<Fnv>>;
 
-/// The hash of a `CacheEntry`. The hint is part of it: the cells of one table share their hint, and so their style.
+/// The hash of a `CacheEntry`. The `style=""` and the hint are part of it: the cells of one table share their hint, and so their style.
 #[inline]
-fn cache_key(parent: u32, matched: &[u32], hint: Option<&str>) -> u64 {
+fn cache_key(parent: u32, matched: &[u32], (inline, hint): (Option<&str>, Option<&str>)) -> u64 {
     let key = matched.iter().fold(u64::from(parent), |h, &i| (h ^ u64::from(i)).wrapping_mul(0x0100_0000_01b3));
-    hint.map_or(key, |h| h.bytes().fold(key, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)))
+    let text = |key: u64, t: Option<&str>| t.map_or(key, |t| t.bytes().fold(key, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)));
+    text(text(key, inline), hint)
 }
 
 /// What we remember while we compute the styles of one document.
@@ -3299,8 +3305,8 @@ impl Memo {
     }
 
     #[inline]
-    fn find(&self, key: u64, parent: u32, matched: &[u32], hint: Option<&str>) -> Option<u32> {
-        self.cache.get(&key)?.iter().find(|c| c.parent == parent && *c.rules == *matched && c.hint.as_deref() == hint).map(|c| c.style)
+    fn find(&self, key: u64, parent: u32, matched: &[u32], (inline, hint): (Option<&str>, Option<&str>)) -> Option<u32> {
+        self.cache.get(&key)?.iter().find(|c| c.parent == parent && *c.rules == *matched && c.inline.as_deref() == inline && c.hint.as_deref() == hint).map(|c| c.style)
     }
 }
 
