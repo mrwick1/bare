@@ -268,6 +268,11 @@ fn owner(doc: &Document, el: NodeId) -> Option<NodeId> {
     None
 }
 
+/// The form of a `<button>` whose `type` changes: `:default` of its other buttons reads it.
+pub(crate) fn button_form(doc: &Document, el: NodeId, name: &str) -> Option<NodeId> {
+    if name == "type" && doc.is_html(el, "button") { owner(doc, el) } else { None }
+}
+
 fn submit_button(doc: &Document, el: NodeId) -> bool {
     if doc.is_html(el, "input") {
         return matches!(&*kind(doc, el), "submit" | "image");

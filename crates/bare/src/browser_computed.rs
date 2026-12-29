@@ -213,6 +213,8 @@ pub(crate) struct Built {
     fonts: (u32, u32),
     /// The sheets that came or went since `last[0]` (`RuleSet::edit`): the next read restyles what their rules match.
     edits: Vec<u32>,
+    /// `fonts` changed since `last[0]`.
+    refont: bool,
 }
 
 #[derive(Default)]
@@ -890,7 +892,7 @@ impl<E: Eng> Dom<E> {
                         let mut edits = old.as_mut().filter(|b| b.read.is_some()).map(|b| std::mem::take(&mut b.edits));
                         let start = old.as_ref().map_or(0, |b| b.key.iter().zip(&plan.parts).take_while(|(a, b)| a == b).count());
                         if let Some(b) = &mut old {
-                            kept_last = b.read.take().zip(b.last[0].take()).map(|(read, last)| (read, last, b.fonts));
+                            kept_last = b.read.take().zip(b.last[0].take()).map(|(read, last)| (read, last, (b.fonts, b.refont)));
                         }
                         let mut edited = None;
                         // Sheets that came, went or changed in the middle: put them in their place.
@@ -965,8 +967,8 @@ impl<E: Eng> Dom<E> {
                 if rules.len() > l.max_rules {
                     return Err(self.lim("computed-rules"));
                 }
-                let (read, last, fonts) = kept_last.map_or((None, None, (0, 0)), |(read, last, fonts)| (Some(read), Some(last), fonts));
-                *cache = Some(Built { vp, key: plan.parts, inputs: plan.inputs, rules, shared: share, last: [last, None], chain: None, motion: Cell::new(None), read, odd: OnceCell::new(), stamp, fonts, edits: new_edits });
+                let (read, last, (fonts, refont)) = kept_last.map_or((None, None, ((0, 0), false)), |(read, last, fonts)| (Some(read), Some(last), fonts));
+                *cache = Some(Built { vp, key: plan.parts, inputs: plan.inputs, rules, shared: share, last: [last, None], chain: None, motion: Cell::new(None), read, odd: OnceCell::new(), stamp, fonts, edits: new_edits, refont });
                 if share {
                     rule_cache::settle();
                 }
@@ -984,13 +986,20 @@ impl<E: Eng> Dom<E> {
             built.motion.set(None);
             built.read = None;
         }
-        // `ex` and `ch` are sizes of the font: a face that loaded changes them.
+        // `ex` and `ch` are sizes of the font: a face that loaded changes the styles that have them.
         if bare_css::values::FONT_UNITS.get() {
             let fonts = (bare_layout::web::generation(), bare_layout::web::version());
             if std::mem::replace(&mut built.fonts, fonts) != fonts {
-                built.last = [None, None];
+                built.last[1] = None;
                 built.chain = None;
-                built.read = None;
+                if built.read.is_none() {
+                    built.last[0] = None;
+                }
+                if let Some((key, ..)) = &mut built.last[0] {
+                    // No read may take them as they are.
+                    key.0 = u64::MAX;
+                    built.refont = true;
+                }
             }
         }
         // The cascade reads only the tree, the attributes, the text, the `set_ui` and `set_states` state (they move
@@ -1071,7 +1080,7 @@ impl<E: Eng> Dom<E> {
             let st = Rc::make_mut(styles);
             let new = chains(&doc);
             // The plan above read the sheets of the document as they are now, and it gave the same rules.
-            if let Some(changed) = restyle_marks(it, &built.rules, &doc, st, &marks, &old, &new, Some(&built.edits))? {
+            if let Some(changed) = restyle_marks(it, &built.rules, &doc, st, &marks, &old, &new, Some((&built.edits, built.refont)))? {
                 crate::force::style("restyle", t0, changed.len() as u64);
                 // The styles change in place and keep their address: a layout made from them stays only if no size changed. With a `::first-line` rule
                 // a color counts too (`Tree::line_style`).
@@ -1087,6 +1096,7 @@ impl<E: Eng> Dom<E> {
                 *k = key;
                 built.read = Some(new);
                 built.edits.clear();
+                built.refont = false;
                 self.computed.restyles.set(self.computed.restyles.get() + 1);
                 return Ok(styles.clone());
             }
@@ -1106,6 +1116,7 @@ impl<E: Eng> Dom<E> {
         }
         if slot == 0 {
             built.edits.clear();
+            built.refont = false;
         }
         if read {
             built.read = Some(chains(&doc));
@@ -1557,9 +1568,9 @@ impl<E: Eng> Dom<E> {
 
 /// Restyle `styles` (kept by `RuleSet::compute_kept` with `rules`) for the changes `marks` and the user state chains `old` to `new`.
 /// Gives the elements whose style changed, with their old style number. `None` when only a new cascade is right: a change touched
-/// a `<style>`, `<link>` or `<base>` element (`edits`: only a `<base>`, as `rules` are of the sheets of the document now, and `edits` are the ones that came or went), the rules read what changed in a way that `RuleSet::roots` does not bound, or
+/// a `<style>`, `<link>` or `<base>` element (`edits`: only a `<base>`, as `rules` are of the sheets of the document now, and `edits` are the ones that came or went, and whether the faces of the page changed), the rules read what changed in a way that `RuleSet::roots` does not bound, or
 /// `RuleSet::restyle` cannot.
-fn restyle_marks<E: Eng>(it: &mut E::Vm, rules: &RuleSet, doc: &bare_html::dom::Document, styles: &mut Styles, marks: &[Mark], old: &[Vec<NodeId>; 3], new: &[Vec<NodeId>; 3], edits: Option<&[u32]>) -> R<E, Option<Vec<(NodeId, u32)>>> {
+fn restyle_marks<E: Eng>(it: &mut E::Vm, rules: &RuleSet, doc: &bare_html::dom::Document, styles: &mut Styles, marks: &[Mark], old: &[Vec<NodeId>; 3], new: &[Vec<NodeId>; 3], edits: Option<(&[u32], bool)>) -> R<E, Option<Vec<(NodeId, u32)>>> {
     let sheets = ["base", "style", "link"].map(|n| doc.find_atom(n));
     let sheets = if edits.is_some() { &sheets[..1] } else { &sheets[..] };
     let sheet = |n: NodeId| matches!(*doc.data(n), NodeData::Element { name, .. } if sheets.contains(&Some(name)));
@@ -1597,9 +1608,9 @@ fn restyle_marks<E: Eng>(it: &mut E::Vm, rules: &RuleSet, doc: &bare_html::dom::
     Scopes::user_roots(scopes.focus, &old[2], &new[2], doc, &mut roots);
     let mut changed = Vec::new();
     let (tested, styled) = (rules.tested_candidates(), rules.styled_elements());
-    if let Some(edits) = edits.filter(|e| !e.is_empty()) {
+    if let Some((edits, refont)) = edits.filter(|e| !e.0.is_empty() || e.1) {
         it.charge_o(doc.len() as u64 / 4)?;
-        if !rules.sheet_roots(doc, styles, edits, &mut roots) {
+        if refont && !rules.font_roots(doc, styles, &mut roots) || !edits.is_empty() && !rules.sheet_roots(doc, styles, edits, &mut roots) {
             return Ok(None);
         }
     }
