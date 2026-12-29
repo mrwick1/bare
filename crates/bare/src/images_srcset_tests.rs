@@ -29,6 +29,7 @@ fn the_file_and_the_box_of_a_picture() {
             ("<img src=800.png srcset=100.png>".into(), "100.png,100,50,100,50,true"),
             ("<picture><source media='(max-width: 300px)' srcset=100.png><source media='(min-width: 301px)' srcset=200.png><img src=800.png></picture>".into(), "200.png,200,100,200,100,true"),
             ("<picture><source type=image/avif srcset=100.png><source srcset=''><img src=400.png></picture>".into(), "400.png,400,200,400,200,true"),
+            ("<img srcset='200.png 200w' sizes=0>".into(), "200.png,0,0,0,0,true"),
             ("<img src=200.png srcset='  '>".into(), "200.png,200,100,200,100,true"),
         ]
         .into_iter()

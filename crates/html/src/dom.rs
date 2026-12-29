@@ -783,8 +783,12 @@ impl Pixels {
     /// These pixels for an element that shows `density` of them on each CSS pixel (a file of a `srcset`): its own size is so many times smaller.
     /// `(w, h)` is the size of the picture. Other handles of the pixels keep theirs.
     pub fn dense(self, (w, h): (u32, u32), density: f32) -> Pixels {
-        if density == 1.0 || !(density > 0.0 && density.is_finite()) {
+        if density == 1.0 || density.is_nan() {
             return self;
+        }
+        // A picture of no width (`sizes="0"`): no side comes from the ratio.
+        if density.is_infinite() {
+            return Pixels(self.0, Some(Own { w: 0.0, h: 0.0, ratio: 0.0 }));
         }
         let own = self.0.own.unwrap_or(Own { w: w as f32, h: h as f32, ratio: w as f32 / h.max(1) as f32 });
         Pixels(self.0, Some(Own { w: own.w / density, h: own.h / density, ratio: own.ratio }))

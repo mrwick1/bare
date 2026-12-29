@@ -62,8 +62,10 @@ pub fn size(sizes: &str, view: (f32, f32)) -> f32 {
     for entry in split_top(sizes, ',') {
         let Some(&last) = words(entry).last() else { continue };
         let at = last.as_ptr() as usize - entry.as_ptr() as usize;
-        // A percent has no box to be a part of: it is not valid here.
+        // A media type (`screen and ...`) and a percent are not valid here.
+        let plain = |w: &&str| w.starts_with('(') || ["not", "and", "or"].iter().any(|k| w.eq_ignore_ascii_case(k));
         if !last.contains('%')
+            && words(&entry[..at]).iter().all(plain)
             && media_matches(&entry[..at], view)
             && let Some(px) = math(&format!("calc({last})"), view).filter(|px| *px >= 0.0)
         {

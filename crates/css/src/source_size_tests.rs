@@ -36,7 +36,9 @@ fn sizes_gives_the_first_entry_that_matches() {
         ("-5px, 300px", 300.0),
         ("50%, 300px", 300.0),
         ("nonsense, 300px", 300.0),
-        ("not (min-width: 900px) 100px, 0", 1280.0),
+        ("not (min-width: 900px) 100px, 200px", 200.0),
+        ("screen and (min-width: 9px) 100px, 200px", 200.0),
+        ("0", 0.0),
         ("(min-width: 1px) and (max-width: 9999px) 10vw", 128.0),
     ] {
         assert_eq!(size(sizes, VIEW), want, "{sizes}");
