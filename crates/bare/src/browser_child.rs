@@ -264,6 +264,8 @@ pub(crate) struct Kids<E: Eng> {
     pub(crate) poll: Cell<bool>,
     /// A child page, virtual clock: the page time that the next idle round moves the clock to.
     pub(crate) poll_to: Cell<Option<f64>>,
+    /// A child page: the pass of its last turn did something (a frame of it loaded, say), so another turn can do more.
+    pub(crate) did: Cell<bool>,
     /// A worker page called `close()`: the driver ends it after this turn.
     pub(crate) closed: Cell<bool>,
     /// This page is a service worker client (`browser_sw.rs`): the driver gives it a turn.
@@ -1108,7 +1110,7 @@ impl<E: Eng> Browser<E> {
                     // The first turn of a worker runs its script element: no script ran when the script did not load.
                     let unloaded = first && matches!(of, Of::Worker(..)) && !ch.ran && r.scripts_run == 0;
                     let closed = b.dom.kids.closed.get();
-                    if r.tasks > 0 || r.scripts_run > 0 || b.ready_level() != ready {
+                    if r.tasks > 0 || r.scripts_run > 0 || b.ready_level() != ready || b.dom.kids.did.take() {
                         t.work += 1;
                     }
                     for line in &r.diagnostics {
