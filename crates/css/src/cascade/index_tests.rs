@@ -377,7 +377,7 @@ fn a_big_list_finds_its_groups_by_key() {
         let mut keys: Vec<u32> = (0..n).map(|_| r.next(u32::MAX as usize) as u32 | 1).collect();
         keys.sort_unstable();
         keys.dedup();
-        let big = Big { probe: Big::probe_of(&keys).into(), starts: Box::new([]), list: Box::new([]), rest: Box::new([]), keys: keys.clone().into() };
+        let big = Big { probe: Big::probe_of(&keys).into(), starts: Box::new([]), list: Box::new([]), rest: Box::new([]), child: None, keys: keys.clone().into() };
         for (i, &k) in keys.iter().enumerate() {
             assert_eq!(big.find(k), Some(i), "{n} keys");
         }
