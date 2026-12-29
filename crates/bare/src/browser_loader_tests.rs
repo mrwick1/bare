@@ -681,17 +681,18 @@ fn a_limit_or_a_failed_checkpoint_stops_all_js_and_io() {
     big(|| {
         let cases = [
             // a host cap inside a script (a script budget only aborts its task: see browser_survive_tests.rs)
-            "fetch('/x'); log.push('s1'); console.log.apply(null, new Array(100))",
+            "fetch('/x'); log.push('s1'); getComputedStyle(document.documentElement)",
             // a job that hits a limit: the checkpoint after the script fails
-            "fetch('/x'); log.push('s1'); Promise.resolve().then(function () { console.log.apply(null, new Array(100)) })",
+            "fetch('/x'); log.push('s1'); Promise.resolve().then(function () { getComputedStyle(document.documentElement) })",
         ];
         for body in cases {
             let html = format!("{PRE}<script>setTimeout(function () {{ log.push('timer') }}, 0)</script><script>{body}</script><script src='/later.js'></script><script>log.push('s3')</script>");
             let routes = vec![js("/later.js", "log.push('later')"), ("/x", 200, Some("text/plain"), "x".into(), vec![])];
             let srv = server(routes);
             let mut b = make(&html, &srv, 100_000, true);
+            b.set_computed_limits(crate::browser_computed::ComputedLimits { max_objects: 0, ..Default::default() });
             let r = load(&mut b, &srv, quick());
-            assert!(matches!(&r.stop, Stop::Fatal(Fatal::Limit(l)) if l.contains("console-args")), "{r:?}");
+            assert!(matches!(&r.stop, Stop::Fatal(Fatal::Limit(l)) if l.contains("computed-objects")), "{r:?}");
             // The loader starts the download of /later.js at the start, before any script runs, as a preload scanner does. Nothing is
             // taken or run after the failure: /x is never asked for, and no script of the page runs after the one that failed.
             assert_eq!(srv.hits("/x"), 0, "no I/O after the failure: {body}");
@@ -733,7 +734,8 @@ fn page_entry_checks_failed_empty_checkpoint_before_scripts() {
     big(|| {
         let srv = server(vec![]);
         let mut b = make("<script>var unwanted=1;</script>", &srv, 10_000, true);
-        b.run_script("Promise.resolve().then(function(){console.log.apply(null, new Array(100))});").unwrap();
+        b.set_computed_limits(crate::browser_computed::ComputedLimits { max_objects: 0, ..Default::default() });
+        b.run_script("Promise.resolve().then(function(){getComputedStyle(document.documentElement)});").unwrap();
         assert!(b.drain().is_err());
         let r = load(&mut b, &srv, quick());
         assert!(matches!(r.stop, Stop::Fatal(Fatal::Limit(_))));

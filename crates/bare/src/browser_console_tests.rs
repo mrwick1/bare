@@ -270,15 +270,18 @@ fn the_oldest_record_is_dropped_and_counted() {
 }
 
 #[test]
-fn too_many_arguments_is_a_fatal_limit_checked_before_capture() {
+fn a_call_with_too_many_arguments_keeps_the_first_ones_and_the_page_goes_on() {
     big(|| {
         let mut b = mk();
         b.set_console_limits(ConsoleLimits { max_args: 4, ..Default::default() });
         assert_eq!(js(&mut b, "console.log(1, 2, 3, 4); 'ok'"), "ok");
-        assert_eq!(js(&mut b, "var five = [1, 2, 3, 4, 5]; console.log.apply(console, five)"), lim("console-args"));
-        assert_eq!(js(&mut b, "try { console.error.apply(console, five); 'no' } catch (e) { 'caught' }"), lim("console-args"));
+        assert_eq!(js(&mut b, "var five = [1, 2, 3, 4, 5]; console.log.apply(console, five); 'ok'"), "ok");
+        assert_eq!(js(&mut b, "console.assert.apply(console, [false].concat(five)); 'ok'"), "ok");
         let s = b.console_stats();
-        assert_eq!((s.records, s.calls, s.dropped), (1, 1, 0));
+        assert_eq!((s.records, s.values, s.calls, s.dropped), (3, 12, 3, 0));
+        let r = b.take_console_records();
+        assert_eq!(b.format_console_record(&r[1]).unwrap(), "1 2 3 4");
+        assert_eq!(b.format_console_record(&r[2]).unwrap(), "Assertion failed 1 2 3");
     });
 }
 
