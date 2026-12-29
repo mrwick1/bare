@@ -3870,7 +3870,7 @@ impl Styles {
         let mut seen = [(NONE, NONE, Change::Same); 64];
         changed.iter().map(move |&(node, old)| {
             let new = self.of_node.get(node.index()).copied().unwrap_or(NONE);
-            let slot = &mut seen[(old.wrapping_mul(31).wrapping_add(new) % 64) as usize];
+            let slot = &mut seen[new as usize % 64];
             if (slot.0, slot.1) != (old, new) {
                 *slot = (old, new, self.change_of(old, node));
             }
