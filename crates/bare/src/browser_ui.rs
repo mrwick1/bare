@@ -1504,15 +1504,6 @@ impl<E: Eng> Browser<E> {
             }
             let dirty = dirty_boxes(&doc, &f.styles, &marks, &moved);
             drop(doc);
-            if dirty.is_empty() && out == Change::Move && let Some(mut kept) = f.layout.kept.take() {
-                kept.recycle(std::mem::take(&mut f.layout.fragments));
-                (f.layout, f.areas, f.bars) = match dom.layout_moved(it, &f.styles, kept)? {
-                    Ok(done) => done,
-                    Err(kept) => dom.layout_areas(it, &f.styles, Some((Some(kept), None)))?,
-                };
-                dom.clamp_scroll(&f.styles, &f.layout, &f.areas, f.bars);
-                return Ok(Some(Change::Layout));
-            }
             if dirty.is_empty() && out != Change::Move {
                 // The `::before` and `::after` styles can have new numbers, and no layout runs to give them to their nodes.
                 bare_css::generated::sync(&mut dom.doc.borrow_mut(), &f.styles);
@@ -1522,7 +1513,8 @@ impl<E: Eng> Browser<E> {
             if let Some(k) = &mut kept {
                 k.recycle(std::mem::take(&mut f.layout.fragments));
             }
-            (f.layout, f.areas, f.bars) = dom.layout_areas(it, &f.styles, Some((kept, Some(&dirty))))?;
+            // Only transforms changed when no box is dirty.
+            (f.layout, f.areas, f.bars) = if dirty.is_empty() { dom.layout_moved(it, &f.styles, kept)? } else { dom.layout_areas(it, &f.styles, Some((kept, Some(&dirty))))? };
             dom.clamp_scroll(&f.styles, &f.layout, &f.areas, f.bars);
             Ok(Some(Change::Layout))
         })

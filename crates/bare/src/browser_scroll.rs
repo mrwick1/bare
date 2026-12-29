@@ -400,11 +400,15 @@ impl<E: Eng> Dom<E> {
     /// One bounded layout of the page with its bars: the layout runs again at the smaller size when a bar appears or goes away.
     /// The bars are remembered, so a page that keeps them is laid out once. Gives the layout, the scroll containers and the bars.
     /// `keep`: the layout keeps what the next one can use again, and uses what the last one kept (`bare_layout::layout_kept`).
-    pub(crate) fn layout_areas(&self, it: &mut E::Vm, styles: &Styles, mut keep: Option<(Option<Kept>, Option<&[bool]>)>) -> R<E, (Layout, Areas, (bool, bool))> {
+    pub(crate) fn layout_areas(&self, it: &mut E::Vm, styles: &Styles, keep: Option<(Option<Kept>, Option<&[bool]>)>) -> R<E, (Layout, Areas, (bool, bool))> {
+        self.layout_areas_from(it, styles, keep, 0)
+    }
+
+    /// `layout_areas` after `n` layouts that gave another set of bars each.
+    pub(crate) fn layout_areas_from(&self, it: &mut E::Vm, styles: &Styles, mut keep: Option<(Option<Kept>, Option<&[bool]>)>, mut n: u32) -> R<E, (Layout, Areas, (bool, bool))> {
         let vp = self.plat.s.borrow().viewport;
         let mut bars = self.scrolling.s.borrow().bars;
         let bar = scroll::Bar::page(&self.doc.borrow(), styles).width;
-        let mut n = 0;
         loop {
             let at = (vp.0 - if bars.0 { bar } else { 0.0 }, vp.1 - if bars.1 { bar } else { 0.0 });
             let mut layout = self.layout_at(it, styles, at, keep.take())?;
@@ -423,15 +427,17 @@ impl<E: Eng> Dom<E> {
         }
     }
 
-    /// The layout after a change of transforms only, from what the last one kept (`bare_layout::layout_moved`). It gives `kept` back when it cannot:
-    /// the window is not the one of the last layout, or the page gets or loses a bar.
-    pub(crate) fn layout_moved(&self, it: &mut E::Vm, styles: &Styles, kept: Kept) -> R<E, Result<(Layout, Areas, (bool, bool)), Kept>> {
+    /// The layout after a change of transforms only, from what the last one kept (`bare_layout::layout_moved`). When
+    /// the window is not the one of the last layout, or the page gets or loses a bar, the page is laid out again.
+    pub(crate) fn layout_moved(&self, it: &mut E::Vm, styles: &Styles, kept: Option<Kept>) -> R<E, (Layout, Areas, (bool, bool))> {
         let vp = self.plat.s.borrow().viewport;
         let bars = self.scrolling.s.borrow().bars;
         let bar = scroll::Bar::page(&self.doc.borrow(), styles).width;
-        if !kept.fits((vp.0 - if bars.0 { bar } else { 0.0 }, vp.1 - if bars.1 { bar } else { 0.0 })) {
-            return Ok(Err(kept));
-        }
+        let at = (vp.0 - if bars.0 { bar } else { 0.0 }, vp.1 - if bars.1 { bar } else { 0.0 });
+        let kept = match kept {
+            Some(k) if k.fits(at) => k,
+            other => return self.layout_areas(it, styles, Some((other, None))),
+        };
         let t0 = crate::force::start();
         // A `::before` or `::after` can have a style with a new number.
         if let Ok(mut doc) = self.doc.try_borrow_mut() {
@@ -442,7 +448,12 @@ impl<E: Eng> Dom<E> {
         it.charge_o(layout.fragments.len() as u64 + 1)?;
         let areas = scroll::areas(&doc, styles, &layout);
         crate::force::layout("moved", t0, layout.fragments.len() as u64);
-        if need_bars(&areas, vp, bars) == bars { Ok(Ok((layout, areas, bars))) } else { Ok(Err(layout.kept.take().expect("a kept layout"))) }
+        let need = need_bars(&areas, vp, bars);
+        if need == bars {
+            return Ok((layout, areas, bars));
+        }
+        self.scrolling.s.borrow_mut().bars = need;
+        self.layout_areas_from(it, styles, Some((layout.kept.take(), None)), 1)
     }
 
     /// `layout_areas` for a read (`offsetWidth`, `scrollWidth`, `getBoundingClientRect`): the layout of the last read is used again while its
@@ -477,14 +488,7 @@ impl<E: Eng> Dom<E> {
         let (layout, areas, bars) = match old.and_then(|s| Some((s.log?, s.lay))) {
             // Only transforms changed.
             Some((_, lay)) if turned => {
-                let kept = Rc::try_unwrap(lay).ok().and_then(|l| recycled(l.layout));
-                match kept.map(|k| self.layout_moved(it, styles, k)) {
-                    Some(r) => match r? {
-                        Ok(done) => done,
-                        Err(kept) => self.layout_areas(it, styles, Some((Some(kept), None)))?,
-                    },
-                    None => self.layout_areas(it, styles, Some((None, None)))?,
-                }
+                self.layout_moved(it, styles, Rc::try_unwrap(lay).ok().and_then(|l| recycled(l.layout)))?
             }
             // The styles changed in place since the last layout. A page that does that does it again, so this layout keeps its results, and it uses
             // the ones of the last layout, if that kept any and nothing far from a change reads it.
