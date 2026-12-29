@@ -115,14 +115,17 @@ fn replies_that_say_not_to_store_and_requests_with_credentials_go_to_the_network
 }
 
 #[test]
-fn another_origin_goes_to_the_network_and_checks_cors_on_every_reply() {
+fn another_origin_uses_the_cache_and_checks_cors_on_every_reply() {
     big(|| {
         let api = serve(|_| reply(200, &[("Cache-Control", FRESH), ("Access-Control-Allow-Origin", "*")], b"api"));
         let page = serve(|_| ok("{}"));
         let mut b = at(page.port);
         let src = format!("var out = []; var u = 'http://127.0.0.1:{}/c'; fetch(u).then(function () {{ return fetch(u); }}).then(function (r) {{ return r.text(); }}).then(function (t) {{ out.push(t); }});", api.port);
         assert_eq!(go(&mut b, &src), "api");
-        // A cross-origin request carries `Origin`: the reply depends on it, so it is never taken from the cache.
+        assert_eq!(hits(&api, "/c"), 1);
+        // With credentials, `*` is no answer. The copy of the requests without them is not used, and the stored reply is checked too.
+        let src = format!("var out = []; var u = 'http://127.0.0.1:{}/c', o = {{credentials: 'include'}}; fetch(u, o).catch(function () {{ out.push('blocked'); return fetch(u, o); }}).catch(function () {{ out.push('blocked'); }});", api.port);
+        assert_eq!(go(&mut b, &src), "blocked|blocked");
         assert_eq!(hits(&api, "/c"), 2);
         // A no-cors request to the same URL is opaque, and a reply that it stored does not reach a cors request without the check.
         let src = format!("var out = []; var u = 'http://127.0.0.1:{}/c'; fetch(u, {{mode: 'no-cors'}}).then(function (r) {{ out.push(r.type); return fetch(u); }}).then(function (r) {{ out.push(r.type); }});", api.port);
