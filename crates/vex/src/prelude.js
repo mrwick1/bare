@@ -245,6 +245,28 @@ function array_map(cb) {
   }
   return r;
 }
+async function array_fromAsync(items) {
+  var cb = arguments[1], i = 0, v, r;
+  if (cb !== undefined) need(cb);
+  var f = cb && bound(cb, arguments[2]), C = typeof this === 'function' ? this : Array;
+  if (hasIterator(items)) {
+    r = new C();
+    for await (v of items) {
+      if (f) v = await f(v, i);
+      arrayPut(r, i++, v);
+    }
+  } else {
+    var a = obj(items), n = len(a);
+    r = new C(n);
+    for (; i < n; i++) {
+      v = await a[i];
+      if (f) v = await f(v, i);
+      arrayPut(r, i, v);
+    }
+  }
+  r.length = i;
+  return r;
+}
 function array_filter(cb) {
   var a = obj(this), n = len(a);
   need(cb);

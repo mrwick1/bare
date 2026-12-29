@@ -102,13 +102,17 @@ fn hit(doc: &Document, styles: &Styles, layout: &Layout, scrolled: Option<(&Area
         }
     }
     let svg = if doc.has_foreign() { doc.find_atom("svg") } else { None };
-    let mut h = Hit { tree, doc, frags, lay: layout, scrolled, window, stacks, flex, ext, svg, fixed_root: Vec::new(), taken: Default::default() };
+    let mut h = Hit { tree, doc, frags, lay: layout, scrolled, window, stacks, flex, ext, svg, fixed_root: Vec::new(), nested: Vec::new(), taken: Default::default() };
     let mut j = 1;
     while j < frags[0].end as usize {
         let g = frags[j];
         let style = h.tree.style(g.node);
-        if g.kind == FragmentKind::Box && h.tree.kind(g.node) == Kind::OutOfFlow && h.tree.position(g.node) == Keyword::Fixed && h.stack(&g, style, Kind::OutOfFlow, Value::Keyword(Keyword::Fixed)).is_none() {
-            h.fixed_root.push(j as u32);
+        if g.kind == FragmentKind::Box && h.tree.kind(g.node) == Kind::OutOfFlow && h.tree.position(g.node) == Keyword::Fixed {
+            if h.stack(&g, style, Kind::OutOfFlow, Value::Keyword(Keyword::Fixed)).is_none() {
+                h.fixed_root.push(j as u32);
+            }
+            let held = crate::display::nested(doc, &h.tree, layout, j, |f, s| h.stack(f, s, h.tree.kind(f.node), s.get(Property::Position)));
+            h.nested.extend(held);
         }
         j = g.end as usize;
     }
@@ -150,6 +154,8 @@ struct Hit<'a> {
     svg: Option<bare_html::dom::Atom>,
     /// The fixed boxes (with `z-index: auto`) under the root, and the ones that a box that clips has taken. See `display::fixed_under`.
     fixed_root: Vec<u32>,
+    /// The fixed boxes that a fixed box holds in the tree. See `display::Nested`.
+    nested: Vec<crate::display::Nested>,
     taken: std::cell::RefCell<Vec<u32>>,
 }
 
@@ -295,7 +301,7 @@ impl Hit<'_> {
                     return;
                 }
             }
-            if !live && adopted.is_empty() && !self.fixed_inside(i, f.end as usize) {
+            if !live && adopted.is_empty() && !self.fixed_inside(i, f.end as usize) && !self.nested.iter().any(|n| n.owner == f.node) {
                 return;
             }
             // Inside a scroll container the point moves with its offset.
@@ -347,6 +353,7 @@ impl Hit<'_> {
                             }
                             j = g.end as usize;
                         }
+                        Layer::Positioned(_) if self.nested.iter().any(|n| n.frag == j as u32) => j = g.end as usize,
                         Layer::Positioned(z) => {
                             let kind = self.tree.kind(g.node);
                             let fixed = self.scrolled.is_some() && kind != Kind::Inline && self.tree.position(g.node) == Keyword::Fixed;
@@ -407,6 +414,10 @@ impl Hit<'_> {
             }
         }
         pos.extend(adopted);
+        for n in self.nested.iter().filter(|n| n.owner == f.node && !self.taken.borrow().contains(&n.frag)) {
+            let frag = n.frag as usize;
+            if n.z == 0 { pos.push((frag, self.window, true)) } else { hoist.push(Waiting { z: n.z, frag, at: self.window, live: true }) }
+        }
         let end = pos.len();
         // A flex or grid item with no stacking context passes its positioned descendants to the enclosing
         // stacking context, just like a float (CSS Flexbox 4.3, CSS 2 Appendix E). Keep clips in place.

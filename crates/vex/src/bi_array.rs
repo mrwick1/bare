@@ -302,6 +302,17 @@ pub(crate) fn prelude_array_put(rt: &mut Realm, _this: Value, args: &[Value]) ->
     Ok(Value::UNDEFINED)
 }
 
+/// Whether `Array.fromAsync` reads `args[0]` with an iterator (else it is an array-like object).
+pub(crate) fn prelude_has_iterator(rt: &mut Realm, _this: Value, args: &[Value]) -> R<Value> {
+    for k in [crate::bi_symbol::ASYNC_ITERATOR, ITERATOR] {
+        let m = rt.get_prop(arg(args, 0), Key::Name(rt.wk[k]))?;
+        if !m.is_undefined() && !m.is_null() {
+            return Ok(Value::TRUE);
+        }
+    }
+    Ok(Value::FALSE)
+}
+
 /// The default sort of the first `n` elements of the list `vals` (the caller owns it, no hole, no `undefined`), in place and stable.
 /// Each value goes through `ToString` once, in index order; `keys` is an empty list that holds the strings (and so keeps them alive).
 /// Then the units of the strings decide, no script runs, and nothing is allocated.
@@ -348,7 +359,7 @@ impl Realm {
         self.keep(c.value());
         let get = self.new_native(array_species_get, false, 0, "get [Symbol.species]");
         self.define_accessor(c, Key::Name(self.wk[SPECIES]), get.value(), false, false).expect("define");
-        static ARRAY_STATICS: &[Ent] = &[m("of", 0, array_of), m("from", 1, array_from), m("isArray", 1, is_array)];
+        static ARRAY_STATICS: &[Ent] = &[m("of", 0, array_of), m("from", 1, array_from), script("fromAsync", "array_fromAsync"), m("isArray", 1, is_array)];
         self.lazy_table(c, ARRAY_STATICS);
         c.value()
     }
@@ -1050,6 +1061,9 @@ fn with(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
     Ok(rt.new_array(&v))
 }
 
+#[cfg(test)]
+#[path = "bi_array_from_async_tests.rs"]
+mod from_async_tests;
 #[cfg(test)]
 #[path = "bi_array_sort_tests.rs"]
 mod sort_tests;
