@@ -89,7 +89,7 @@ Not cached (read the slow path each time):
 - A dictionary-shape receiver (it keeps its id while it changes).
 - A string, a number or a boolean receiver is cached by the slow path only (`get_prim_field`, keys `K_STR`, `K_NUM`, `K_BOOL` in `to`), because such a value has no shape in the interpreter loop. The slow path costs less than the old walk, but it is not the one-compare hit.
 
-Accessors (2026-12-30). A read that finds an accessor makes an entry too. The slot of an accessor holds its getter. The epoch of such an entry has the top bit (`ACC`), so the inline hit fails and `proto_probe` gives the getter to the loop, which calls it. The invalidation rules are the same. An own accessor of the receiver has the epoch `OWN_ACC`: the receiver shape fixes the place of the slot, so the entry is never stale and its `holder` is never read. Setters are not cached.
+Accessors (2026-12-30). A read that finds an accessor makes an entry too. The slot of an accessor holds its getter. The epoch of such an entry has the top bit (`ACC`), so the inline hit fails and `proto_probe` gives the getter to the loop, which calls it. The invalidation rules are the same. An own accessor of the receiver has the epoch `OWN_ACC`: the receiver shape fixes the place of the slot, so the entry is never stale and its `holder` is never read. A write site keeps an entry for a setter in the same way (`keep_setter`). Its prototype entries hold setters only. A write to a host-filled object is never cached.
 
 Host-filled objects (2026-12-30). A closed named object (`NAMED`) answers for a name before its own properties, so it is never cached. The other kinds answer after the chain, so an entry for a property on the chain is right for them. The two groups have a different hidden key, so they never share a shape.
 
@@ -112,7 +112,7 @@ Why not (a). At depth 1 (a class instance and its prototype) it is one compare m
 - `cell.rs`: `CellHeader::write_shape` (the cached add writes only the shape word, so it does not clear a flag).
 - `interp_rt.rs`: `ProtoHit`, `Feedback::protos`, `fill_proto`, `proto_target`, `proto_probe`, `get_obj_field`, `get_prim_field`; `Realm::collect` bumps the epoch.
 - `interp.rs`: the inline hit in `get_field!`; the `set_field!` hit checks the result of `set_shape_id`.
-- Tests: `proto_ic_tests.rs`, 16 tests. Each runs normally and under constant collection. They cover: depth 1 to 3, a value that changes in the holder, an own shadow, a shadow on a link, a changed holder, a new prototype anywhere in the chain, a cached add on a flagged object, a polymorphic site, a stale site that goes `MEGA`, dead prototypes, a collection, primitives, getters, functions, arrays and wrappers, and classes with `super`. Before the rebase I broke the rules in the code one at a time (for example, no `F_PROTO` on a link) and a test failed each time.
+- Tests: `proto_ic_tests.rs`, 17 tests. Each runs normally and under constant collection. They cover: depth 1 to 3, a value that changes in the holder, an own shadow, a shadow on a link, a changed holder, a new prototype anywhere in the chain, a cached add on a flagged object, a polymorphic site, a stale site that goes `MEGA`, dead prototypes, a collection, primitives, getters, functions, arrays and wrappers, and classes with `super`. Before the rebase I broke the rules in the code one at a time (for example, no `F_PROTO` on a link) and a test failed each time.
 
 ## 7. Results
 
