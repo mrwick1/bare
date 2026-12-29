@@ -44,13 +44,22 @@
 //!
 //! Comments compare Rust with JavaScript, because you know JS.
 
+mod append;
 mod pseudo;
 #[cfg(test)]
 mod pseudo_tests;
+#[cfg(test)]
+mod pixels_file_tests;
+#[cfg(test)]
+mod pixels_mark_tests;
+mod ids;
+#[cfg(test)]
+mod ids_tests;
 mod reclaim;
 pub use reclaim::Free;
 mod slots;
 
+use crate::doctype::Mode;
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -96,6 +105,8 @@ impl Atom {
     pub const CLASS: Atom = Atom(1);
     /// The atom of `name`. The table has it from the start, but a document counts it as used only when an element has it.
     pub const NAME: Atom = Atom(2);
+    /// The atom of `tabindex`. The table has it from the start (see `Document::has_positive_tabindex`).
+    pub const TABINDEX: Atom = Atom(3);
 }
 
 /// A piece of text in the text buffer of a `Document`: where it starts, and how long it is, in bytes.
@@ -439,12 +450,24 @@ pub struct Document {
     revision: u64,
     // Moves when an animation shows other values. See `style_revision`.
     animations: u64,
+    // The attribute changes counted in `revision` that layout reads only through the styles. See `layout_revision`.
+    quiet: u64,
+    // The mode that the doctype asks for. See `mode`.
+    mode: Mode,
+    // How many CSS pictures arrived (`set_css_image`): part of `layout_revision`.
+    pictures: u64,
     // Moves at every change that can alter a tree query: a node joins or leaves the tree, an attribute is set or removed, an
     // element gets a namespace. See `revision`.
     text_revision: u64,
     // Moves at every edit of the text of an existing node. See `text_revision`.
     name_revision: u64,
+    // Moves at every attribute write on a `link`, `style` or `base`, and every child that joins or leaves one. See `sheet_revision`.
+    sheet_revision: u64,
+    // `sheet_revision` was read: until then nobody can see it move, so a page that is only built does not test each node.
+    sheet_read: std::cell::Cell<bool>,
     // Moves at every change that can alter the `id` or `name` of an element in the tree. See `name_revision`.
+    tab_positive: bool,
+    // Set when an attribute `tabindex` got a positive value. It never goes back. See `has_positive_tabindex`.
     seen_names: HashSet<u64, BuildHasherDefault<Fnv>>,
     // The hash of every non-empty value that an `id` or `name` attribute of this document ever had. It only grows. See `may_have_name`.
     shadow_of: HashMap<u32, NodeId, BuildHasherDefault<Fnv>>,
@@ -497,11 +520,19 @@ pub struct Document {
     // The first node of the list of dead trees and free nodes that `reclaim` made (`next` links). `alloc` takes from here before it grows `nodes`.
     free_nodes: usize,
     // The `FREE` nodes among them: the number that `live_len` takes off the length of the arena.
+    grow: HashMap<u32, append::Grow, BuildHasherDefault<Fnv>>,
+    // The text nodes that `append_text_data` grows, by `NodeId::index`: the UTF-16 length and the room after the text. See `append.rs`. `reclaim` clears it.
     dead_text: usize,
     // Bytes of `text` that only a freed node used, and slots of `attrs` that only a freed element used. `reclaim` rebuilds the two lists when these are a part of them.
     dead_attrs: usize,
     list_mark: usize,
     // The size of `text` and `attrs` in bytes when `reclaim` last freed the nodes that wait, and rebuilt the lists if they were mostly dead.
+    ids: RefCell<Option<Box<ids::IdIndex>>>,
+    // The index of the `id` attributes, made at the first look-up in a large document. See `find_id`.
+    id_asks: Cell<u8>,
+    // The look-ups of an id that walked because the index was not made yet. See `find_id`.
+    cuts: u32,
+    // The parser cuts that are open (`parse_cut` less `parse_close`): the links are not whole while one is open, so `find_id` does not answer.
     poison: bool,
     // Test mode (`set_poison`): a freed node is never reused and its links point outside the arena, so a stale `NodeId` panics at its first use.
 }
@@ -565,8 +596,10 @@ pub enum Mark {
     Text { node: NodeId },
     /// The form state of `el` changed (`set_ui`), or only the focus ring of it (`set_focus`).
     Ui { el: NodeId },
-    /// The picture of the `<img>` `el` came or went (`set_image`), or what an animation shows on `el` moved (`set_animated`).
+    /// The picture of the `<img>` `el` came, went or changed its size (`set_image`), or what an animation shows on `el` moved (`set_animated`).
     Image { el: NodeId },
+    /// The picture of `el` was replaced by one of the same size (`set_image`): layout and style read only the size, so only paint is new.
+    Pixels { el: NodeId },
     /// The size of the container `el` moved, or it became one or is none now (`set_containers`).
     Container { el: NodeId },
 }
@@ -593,17 +626,22 @@ pub type Bitmap = (u32, u32, Pixels);
 type ClassSets = HashMap<usize, HashSet<Box<str>, BuildHasherDefault<Fnv>>, BuildHasherDefault<Fnv>>;
 type UpMap = HashMap<NodeId, (Option<NodeId>, HashSet<NodeId, BuildHasherDefault<Fnv>>), BuildHasherDefault<Fnv>>;
 
-/// The pixels of a picture. A vector makes them at once. `lazy` makes them at the first read (`Deref`, `shared`): an SVG file gives its size
-/// without a raster, and a page that nobody paints or reads never pays for one. Clones share the pixels.
+/// The pixels of a picture. A vector makes them at once. `lazy` makes them at the first read (`shared`): an SVG file gives its size
+/// without a raster, and a page that nobody paints or reads never pays for one. `file` keeps the file of a raster picture and decodes it at
+/// a read: the pixels stay in a bounded list (`KEPT`) and go when a read needs room, or when the painter has made its own copy at the size
+/// that it draws (`release`). The next read decodes again. Clones share the pixels.
 #[derive(Clone)]
 pub struct Pixels(std::sync::Arc<LazyPixels>);
 
 struct LazyPixels {
     px: std::sync::OnceLock<std::sync::Arc<[u32]>>,
     make: Option<Box<dyn Fn() -> Vec<u32> + Send + Sync>>,
-    draw: Option<Draw>,
-    /// Dropped with the pixels (`Pixels::counted`).
-    _count: Option<Box<dyn std::any::Any + Send + Sync>>,
+    /// Decodes the file of a picture that is kept as its file (the closure owns the file). See `Pixels::halved` for the number.
+    file: Option<Box<dyn Fn(u32) -> std::sync::Arc<[u32]> + Send + Sync>>,
+    /// The text of a picture of shapes, and what draws it.
+    draw: Option<(std::sync::Arc<str>, Draw)>,
+    /// The size of a picture of shapes, as its file gives it.
+    own: Option<Own>,
 }
 
 /// The pixels of a picture that others hold (`Pixels::weak`).
@@ -616,18 +654,113 @@ impl WeakPixels {
     }
 }
 
-/// Draws a vector picture at a width and a height.
-type Draw = Box<dyn Fn(u32, u32) -> Vec<u32> + Send + Sync>;
+/// What the decoded pictures of all `Pixels::file` hold, at most, in bytes: the largest picture (16 M pixels) fits.
+pub const KEPT: usize = 64 << 20;
+
+/// The decoded pixels that `Pixels::file` pictures hold: the picture (the address of its `LazyPixels`), when it was read last, the pixels.
+struct Kept {
+    bytes: usize,
+    /// Bytes that decodes at a load have reserved (`Pixels::reserve`) and that no list entry holds yet.
+    pending: usize,
+    clock: u64,
+    /// The `clock` when the frame that paints now began: the pixels read since then stay (`u64::MAX`: no frame began, nothing stays).
+    frame: u64,
+    list: Vec<(usize, u64, std::sync::Arc<[u32]>)>,
+}
+
+static KEPT_PIXELS: std::sync::Mutex<Kept> = std::sync::Mutex::new(Kept { bytes: 0, pending: 0, clock: 0, frame: u64::MAX, list: Vec::new() });
+
+fn kept() -> std::sync::MutexGuard<'static, Kept> {
+    KEPT_PIXELS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Kept {
+    fn get(&mut self, owner: usize) -> Option<std::sync::Arc<[u32]>> {
+        self.clock += 1;
+        let e = self.list.iter_mut().find(|e| e.0 == owner)?;
+        e.1 = self.clock;
+        Some(e.2.clone())
+    }
+
+    fn remove(&mut self, owner: usize) {
+        if let Some(i) = self.list.iter().position(|e| e.0 == owner) {
+            self.bytes -= self.list.swap_remove(i).2.len() * 4;
+        }
+    }
+
+    /// Keep `px` for `owner`. The pixels that were read longest ago go first, when `evict`; without it a full list keeps what it has. Pixels
+    /// that the frame read stay: a cycle of reads that is larger than the list then hits for what fits, and does not miss for all of it.
+    fn put(&mut self, owner: usize, px: &std::sync::Arc<[u32]>, evict: bool) {
+        let n = px.len() * 4;
+        if n > KEPT || self.list.iter().any(|e| e.0 == owner) {
+            return;
+        }
+        while self.bytes + self.pending + n > KEPT {
+            let old = self.list.iter().enumerate().filter(|(_, e)| e.1 <= self.frame);
+            let Some(i) = old.min_by_key(|(_, e)| e.1).map(|(i, _)| i).filter(|_| evict) else { return };
+            self.bytes -= self.list.swap_remove(i).2.len() * 4;
+        }
+        self.clock += 1;
+        self.bytes += n;
+        self.list.push((owner, self.clock, px.clone()));
+    }
+}
+
+/// What `Pixels::id` gives.
+pub struct PixelsId(std::sync::Weak<LazyPixels>);
+
+impl PixelsId {
+    /// Is there a `Pixels` of this picture still?
+    pub fn alive(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+}
+
+/// Room in the list of kept pixels for one decode (`Pixels::reserve`). It gives the room back when it goes.
+pub struct Reserve(usize);
+
+impl Reserve {
+    /// Keep the pixels of the decode for `owner` when the list has room, and end the reservation. Nothing goes from the list for them.
+    pub fn keep(self, owner: &Pixels, px: &std::sync::Arc<[u32]>) {
+        if owner.0.file.is_some() {
+            let mut k = kept();
+            k.pending -= self.0;
+            std::mem::forget(self);
+            k.put(owner.addr(), px, false);
+        }
+    }
+}
+
+impl Drop for Reserve {
+    fn drop(&mut self) {
+        kept().pending -= self.0;
+    }
+}
+
+impl Drop for LazyPixels {
+    fn drop(&mut self) {
+        if self.file.is_some() {
+            kept().remove(self as *const LazyPixels as usize);
+        }
+    }
+}
+
+/// The natural size of a picture of shapes, not rounded. `w` and `h` are 0 when the file has only a ratio (`viewBox`): the picture is as wide as
+/// its room. `ratio` (width to height) is 0 when it has none: each side has its own size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Own {
+    pub w: f32,
+    pub h: f32,
+    pub ratio: f32,
+}
+
+/// Draws the text of a vector picture at a width and a height. The last one is the room that the picture has, before its sides go to whole pixels.
+type Draw = fn(&str, (u32, u32), (f32, f32)) -> Vec<u32>;
 
 impl Pixels {
     /// Pixels that `make` gives, called once, at the first read.
     pub fn lazy(make: impl Fn() -> Vec<u32> + Send + Sync + 'static) -> Pixels {
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(make)), draw: None, _count: None }))
-    }
-
-    /// `px`, and a `count` that is dropped when the last clone goes: what the pixels take from a budget comes back then.
-    pub fn counted(px: std::sync::Arc<[u32]>, count: impl std::any::Any + Send + Sync) -> Pixels {
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::from(px), make: None, draw: None, _count: Some(Box::new(count)) }))
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(make)), file: None, draw: None, own: None }))
     }
 
     /// A name for the pixels that does not keep them.
@@ -635,10 +768,20 @@ impl Pixels {
         WeakPixels(std::sync::Arc::downgrade(&self.0))
     }
 
-    /// `lazy` for a picture of shapes: `draw` gives its pixels at any size, and `(w, h)` is its own size.
-    pub fn vector((w, h): (u32, u32), draw: impl Fn(u32, u32) -> Vec<u32> + Send + Sync + Clone + 'static) -> Pixels {
-        let make = draw.clone();
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(move || make(w, h))), draw: Some(Box::new(draw)), _count: None }))
+    /// `lazy` for a picture of shapes: `draw` gives the pixels of `text` at any size, and `(w, h)` is its own size.
+    pub fn vector((w, h): (u32, u32), own: Own, text: std::sync::Arc<str>, draw: Draw) -> Pixels {
+        let make = text.clone();
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(move || draw(&make, (w, h), (w as f32, h as f32)))), file: None, draw: Some((text, draw)), own: Some(own) }))
+    }
+
+    /// The size that the file of a picture of shapes gives.
+    pub fn own(&self) -> Option<Own> {
+        self.0.own
+    }
+
+    /// The text of a picture of shapes.
+    pub fn text(&self) -> Option<&str> {
+        self.0.draw.as_ref().map(|d| &*d.0)
     }
 
     /// Is it a picture of shapes (`vector`)?
@@ -646,43 +789,105 @@ impl Pixels {
         self.0.draw.is_some()
     }
 
-    /// The pixels of a picture of shapes at another size.
-    pub fn at(&self, w: u32, h: u32) -> Option<Vec<u32>> {
-        self.0.draw.as_ref().map(|d| d(w, h))
+    /// The pixels of a picture of shapes at another size, or in a `room` with a part of a pixel.
+    pub fn at(&self, w: u32, h: u32, room: (f32, f32)) -> Option<Vec<u32>> {
+        self.0.draw.as_ref().map(|(text, draw)| draw(text, (w, h), room))
+    }
+
+    /// A picture that is kept as its file. `decode` makes the pixels at a read, and again after they went from the list. Its number is how many
+    /// times the file makes the picture half as large (`halved`), 0 for the pixels as they are.
+    pub fn file(decode: impl Fn(u32) -> std::sync::Arc<[u32]> + Send + Sync + 'static) -> Pixels {
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: None, file: Some(Box::new(decode)), draw: None, own: None }))
+    }
+
+    /// Reserve room in the list of kept pixels for the `n` pixels of a decode that starts now, or `None` when there is no room. Decodes that run
+    /// at once cannot reserve more than the list holds, so they cannot overshoot it. `Reserve::keep` puts the pixels in the list.
+    pub fn reserve(n: usize) -> Option<Reserve> {
+        let mut k = kept();
+        let bytes = n.checked_mul(4)?;
+        (k.bytes + k.pending + bytes <= KEPT).then(|| {
+            k.pending += bytes;
+            Reserve(bytes)
+        })
     }
 
     /// The pixels as a shared slice (made now if they were not).
     pub fn shared(&self) -> std::sync::Arc<[u32]> {
-        self.0.px.get_or_init(|| self.0.make.as_ref().map_or_else(Default::default, |m| m().into())).clone()
+        let Some(decode) = &self.0.file else {
+            return self.0.px.get_or_init(|| self.0.make.as_ref().map_or_else(Default::default, |m| m().into())).clone();
+        };
+        // The decode runs outside the lock.
+        let found = kept().get(self.addr());
+        found.unwrap_or_else(|| {
+            let px = decode(0);
+            kept().put(self.addr(), &px, true);
+            px
+        })
     }
 
-    /// Were the pixels made already?
+    /// The pixels, like `shared`, but pixels that are not in the list now are not put in it: for a reader that lets them go at once. Nothing
+    /// that is waiting for its first paint goes from the list for it.
+    pub fn read(&self) -> std::sync::Arc<[u32]> {
+        let Some(decode) = &self.0.file else { return self.shared() };
+        let found = kept().get(self.addr());
+        found.unwrap_or_else(|| decode(0))
+    }
+
+    /// The pixels of a picture that its file makes `times` times half as large (a JPEG can). `None`: this one cannot. They are not kept.
+    pub fn halved(&self, times: u32) -> Option<std::sync::Arc<[u32]>> {
+        self.0.file.as_ref().map(|decode| decode(times)).filter(|px| !px.is_empty())
+    }
+
+    /// Keep these pixels, which were decoded for another reason, if the list has room (nothing goes for them).
+    pub fn offer(&self, px: &std::sync::Arc<[u32]>) {
+        if self.0.file.is_some() {
+            kept().put(self.addr(), px, false);
+        }
+    }
+
+    /// Let the pixels of a picture that is kept as its file go: the reader has made what it needs from them.
+    pub fn release(&self) {
+        if self.0.file.is_some() {
+            kept().remove(self.addr());
+        }
+    }
+
+    /// Were the pixels made already (and kept, for a picture kept as its file)?
     pub fn is_ready(&self) -> bool {
-        self.0.px.get().is_some()
+        if self.0.file.is_some() { kept().list.iter().any(|e| e.0 == self.addr()) } else { self.0.px.get().is_some() }
+    }
+
+    /// A frame of the painter begins. The pixels that it reads stay in the list until the next frame begins.
+    pub fn next_frame() {
+        let mut k = kept();
+        k.frame = k.clock;
+    }
+
+    /// The bytes of decoded pixels that all pictures kept as their file hold now.
+    pub fn kept_bytes() -> usize {
+        kept().bytes
     }
 
     /// The identity of the pixels: equal for clones, and not for another picture.
     pub fn addr(&self) -> usize {
         std::sync::Arc::as_ptr(&self.0) as usize
     }
+
+    /// A handle that keeps `addr` for this picture and no other, and not the picture: the file and the pixels go with the last `Pixels`.
+    pub fn id(&self) -> PixelsId {
+        PixelsId(std::sync::Arc::downgrade(&self.0))
+    }
 }
 
 impl From<std::sync::Arc<[u32]>> for Pixels {
     fn from(px: std::sync::Arc<[u32]>) -> Pixels {
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::from(px), make: None, draw: None, _count: None }))
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::from(px), make: None, file: None, draw: None, own: None }))
     }
 }
 
 impl From<Vec<u32>> for Pixels {
     fn from(v: Vec<u32>) -> Pixels {
         std::sync::Arc::<[u32]>::from(v).into()
-    }
-}
-
-impl std::ops::Deref for Pixels {
-    type Target = [u32];
-    fn deref(&self) -> &[u32] {
-        self.0.px.get_or_init(|| self.0.make.as_ref().map_or_else(Default::default, |m| m().into()))
     }
 }
 
@@ -878,10 +1083,11 @@ thread_local! {
     // thread-local access. A `Document` is not `Send`, so it never sees the table of another thread.
     static NAMES: &'static Table = Box::leak(Box::new(Table(std::cell::UnsafeCell::new({
         let mut n = Names { text: Vec::new(), atoms: HashMap::default(), ns_atoms: HashMap::default(), atom_ns: HashMap::default(), recent: Box::new([Recent { key: 0, len: u8::MAX, atom: 0 }; RECENT]) };
-        // The order matters: it must match `Atom::ID`, `Atom::CLASS` and `Atom::NAME`.
+        // The order matters: it must match `Atom::ID`, `Atom::CLASS`, `Atom::NAME` and `Atom::TABINDEX`.
         n.intern("id");
         n.intern("class");
         n.intern("name");
+        n.intern("tabindex");
         n
     }))));
 }
@@ -1033,8 +1239,13 @@ impl Document {
             removed: Vec::new(),
             revision: 0,
             animations: 0,
+            quiet: 0,
+            mode: Mode::Standards,
             text_revision: 0,
             name_revision: 0,
+            sheet_revision: 0,
+            sheet_read: Default::default(),
+            tab_positive: false,
             seen_names: HashSet::default(),
             shadow_of: HashMap::default(),
             shadow_host: HashMap::default(),
@@ -1051,6 +1262,7 @@ impl Document {
             ui_revision: 0,
             images: HashMap::default(),
             css_images: HashMap::default(),
+            pictures: 0,
             containers: None,
             animated: None,
             fitted: RefCell::new(None),
@@ -1062,9 +1274,13 @@ impl Document {
             sheet_list: RefCell::new(None),
             dead: None,
             free_nodes: 0,
+            grow: HashMap::default(),
             dead_text: 0,
             dead_attrs: 0,
             list_mark: 0,
+            ids: RefCell::new(None),
+            id_asks: Cell::new(0),
+            cuts: 0,
             poison: false,
         };
         // The order matters: it must match `Atom::ID` and `Atom::CLASS`.
@@ -1088,6 +1304,30 @@ impl Document {
         self.revision + self.animations
     }
 
+    /// `style_revision` without the attribute changes that layout reads only through the styles (`quiet_attr`): `data-*`, `aria-*`, `class`, `id`,
+    /// `style`, `title`, `role` and `tabindex` of an HTML element. A host that keeps a layout looks at the styles too: such a change moves a size only
+    /// when the styles say so. Any other change of the tree, an attribute or a text moves it as `style_revision` does.
+    pub fn layout_revision(&self) -> u64 {
+        self.revision - self.quiet - self.ui_revision + self.animations + self.pictures
+    }
+
+    /// How many CSS pictures arrived (`set_css_image`). The damage log does not name the boxes that use one.
+    pub fn css_pictures(&self) -> u64 {
+        self.pictures
+    }
+
+    /// Can layout read the attribute `name` of `el` only through the styles (never by itself, as it reads `width` of an `img`)? The list is short on
+    /// purpose: a name that is not in it moves `layout_revision`. `content: attr(x)` reads any attribute: a host that has one keeps to `style_revision`.
+    pub fn quiet_attr(&self, el: NodeId, name: Atom) -> bool {
+        if self.is_foreign(el) {
+            return false;
+        }
+        name == Atom::ID || name == Atom::CLASS || {
+            let n = self.atom_str(name);
+            matches!(n, "style" | "title" | "role" | "tabindex") || n.starts_with("data-") || n.starts_with("aria-")
+        }
+    }
+
     /// An animation came to its end: what looks at the page after a change (an observer) looks again.
     pub fn animation_ended(&mut self) {
         self.revision += 1;
@@ -1101,6 +1341,15 @@ impl Document {
         self.name_revision
     }
 
+    /// A number that moves at every change of what a style sheet scan reads that `sheet_nodes` does not tell: an attribute of a `link`, `style` or
+    /// `base` is set or removed, a node joins or leaves one as a child (its text), or `reclaim` freed nodes (a node number can be used again).
+    /// With the list of `sheet_nodes` it tells if the style sources of the tree are the same. A change that moves `revision` only (any other
+    /// element, the text of a node that is not in a `style`) leaves it alone. It only grows.
+    pub fn sheet_revision(&self) -> u64 {
+        self.sheet_read.set(true);
+        self.sheet_revision
+    }
+
     /// Is `name` the `id` or the `name` attribute?
     fn names_attr(&self, name: Atom) -> bool {
         name == Atom::ID || name == Atom::NAME
@@ -1108,6 +1357,9 @@ impl Document {
 
     /// Record that an attribute `name` got the value `value`: a later `may_have_name` for it says yes.
     fn note_name(&mut self, name: Atom, value: &str) {
+        if name == Atom::TABINDEX && value.trim().parse::<i64>().is_ok_and(|v| v > 0) {
+            self.tab_positive = true;
+        }
         if !value.is_empty() && self.names_attr(name) {
             let mut h = Fnv::default();
             h.write(value.as_bytes());
@@ -1134,6 +1386,15 @@ impl Document {
     pub fn touch(&mut self) {
         self.revision += 1;
         self.mark_full();
+    }
+
+    /// Like `touch`, for a state of the control `el` that the host keeps outside the tree and that no selector and no layout reads: the chosen
+    /// options of a select (a rule reads the `selected` attribute and the tree, and layout reads the text of a select only through `refit`). It
+    /// moves `revision` and `ui_revision`, as `set_ui` does, and logs a `Mark::Ui` for `el`: a host that keeps a frame or a layout keeps them.
+    pub fn touch_ui(&mut self, el: NodeId) {
+        self.revision += 1;
+        self.ui_revision += 1;
+        self.mark(Mark::Ui { el });
     }
 
     /// A number that moves at every edit of the text of a node that exists (`set_text`, text that joins a text node). With
@@ -1222,14 +1483,16 @@ impl Document {
     }
 
     /// Give the `<img>` `el` its decoded picture (`None` takes it away). Layout reads its size (the hints of the style) and paint draws it.
+    /// A picture of the size of the old one logs `Mark::Pixels`, not `Mark::Image`.
     pub fn set_image(&mut self, el: NodeId, image: Option<Bitmap>) {
         let key = el.index() as u32;
+        let same = matches!((&image, self.images.get(&key)), (Some(new), Some(old)) if (new.0, new.1) == (old.0, old.1));
         match image {
             Some(i) => self.images.insert(key, i),
             None => self.images.remove(&key),
         };
         self.revision += 1;
-        self.mark(Mark::Image { el });
+        self.mark(if same { Mark::Pixels { el } } else { Mark::Image { el } });
     }
 
     /// The text that the control `el` holds now, when it is not the one of its attributes or children (`set_fitted`). Layout asks it for a control that is
@@ -1328,10 +1591,11 @@ impl Document {
         self.images.get(&(el.index() as u32))
     }
 
-    /// Give the picture of address number `id` to the styles that name it. Layout does not read it, so the document logs no change: the host
-    /// builds the display list again.
+    /// Give the picture of address number `id` to the styles that name it. Paint reads it, and layout reads the size of a `list-style-image`
+    /// (`layout::boxes::marker_image`): it moves `layout_revision` only. The host builds the display list again.
     pub fn set_css_image(&mut self, id: u32, image: Bitmap) {
         self.css_images.insert(id, image);
+        self.pictures += 1;
     }
 
     /// The picture of address number `id`, see `set_css_image`.
@@ -1612,6 +1876,12 @@ impl Document {
     /// Does any element have a shadow root?
     pub fn has_shadow_roots(&self) -> bool {
         !self.shadow_of.is_empty()
+    }
+
+    /// Can an element have a positive `tabindex` now? `false` is final: no element has one, and none had one that is gone. `true` means
+    /// maybe. The tab order then needs the whole list; without one it is the tree order, and a key press can stop at the first stop.
+    pub fn has_positive_tabindex(&self) -> bool {
+        self.tab_positive
     }
 
     /// Does any element have a custom element state?
@@ -2053,6 +2323,12 @@ impl Document {
         name.0 == a || name.0 == b || name.0 == c
     }
 
+    /// Is `node` a `link`, `style` or `base` element?
+    #[inline(always)]
+    fn is_sheet_el(&self, node: NodeId) -> bool {
+        matches!(self.nodes[node.index()].data, NodeData::Element { name, .. } if self.is_sheet_name(name))
+    }
+
     /// Can `node` (with its subtree) change `sheet_nodes` when it joins or leaves the tree? A `link`, `style` or `base` can, and so can a node
     /// that has children. A node with no children that is none of the three cannot. A list that is not made (no read yet) has nothing to drop, so a page that never reads it pays one test.
     fn may_hold_sheet(&mut self, node: NodeId) -> bool {
@@ -2070,6 +2346,7 @@ impl Document {
         self.places = Default::default();
         self.revision += 1;
         self.name_revision += u64::from(self.may_name(node));
+        self.sheet_revision += u64::from(self.sheet_read.get() && self.is_sheet_el(parent));
         if self.may_hold_sheet(node) {
             self.sheets_moved();
         }
@@ -2102,6 +2379,7 @@ impl Document {
         self.places = Default::default();
         self.revision += 1;
         self.name_revision += u64::from(self.may_name(node));
+        self.sheet_revision += u64::from(self.sheet_read.get() && self.is_sheet_el(parent));
         if self.may_hold_sheet(node) {
             self.sheets_moved();
         }
@@ -2121,6 +2399,7 @@ impl Document {
     /// that follows `el` in the tree exists yet. Nothing is reported to the watcher. `parse_open` puts `el` back at the end of its parent and
     /// `parse_close` gives back everything else. The host uses it to run the constructor of a custom element that the parser would make.
     pub fn parse_cut(&mut self, el: NodeId) -> Cut {
+        self.cuts += 1;
         let mut cut = Cut { el, attrs: None, kids: None, tails: Vec::new(), parent: self.nodes[el.index()].parent };
         if let NodeData::Element { name, attrs } = self.nodes[el.index()].data {
             cut.attrs = Some(attrs);
@@ -2186,6 +2465,7 @@ impl Document {
     /// Give back what `parse_cut` hid: the children of the element go after the ones it has now, and what followed it after the last child of each
     /// ancestor. A node that left the tree while it was hidden (a script that held it) is not put back.
     pub fn parse_close(&mut self, cut: Cut) {
+        self.cuts = self.cuts.saturating_sub(1);
         if let Some((f, l)) = cut.kids.filter(|&(f, l)| self.nodes[f.index()].parent == Some(cut.el) && self.nodes[l.index()].parent == Some(cut.el)) {
             self.append_chain(cut.el, f, l);
         }
@@ -2237,6 +2517,9 @@ impl Document {
         let data = NodeData::Element { name, attrs: AttrList { start: to_u32(start), len: attrs.len } };
         self.places = Default::default();
         let id = self.alloc(data);
+        if attrs.len != 0 {
+            self.id_added(id);
+        }
         if let Some(&f) = self.foreign.get(&(node.index() as u32)) {
             self.foreign.insert(id.index() as u32, f);
         }
@@ -2254,7 +2537,11 @@ impl Document {
             self.attrs.push(attr);
         }
         let attrs = AttrList { start: to_u32(start), len: to_u32(attrs.len()) };
-        self.insert(parent, before, NodeData::Element { name, attrs })
+        let id = self.insert(parent, before, NodeData::Element { name, attrs });
+        if attrs.len > 0 {
+            self.id_added(id);
+        }
+        id
     }
 
     /// A new element with no parent and no attributes. JS: `document.createElement(name)`. The caller
@@ -2321,7 +2608,11 @@ impl Document {
             self.attrs.push(attr);
         }
         let attrs = AttrList { start: to_u32(start), len: to_u32(attrs.len()) };
-        self.insert(parent, before, NodeData::Element { name, attrs })
+        let id = self.insert(parent, before, NodeData::Element { name, attrs });
+        if attrs.len > 0 {
+            self.id_added(id);
+        }
+        id
     }
 
     /// The namespace of an element. `Ns::Html` for an element made by the HTML rules, and for a node that is not an element.
@@ -2452,6 +2743,9 @@ impl Document {
                 }
                 let list = AttrList { start: to_u32(start), len: attrs.len };
                 let id = self.new_node(NodeData::Element { name, attrs: list });
+                if list.len > 0 {
+                    self.id_added(id);
+                }
                 if src.is_foreign(n) {
                     self.set_foreign(id, src.element_ns(n), src.element_prefix(n), src.element_uri(n));
                 }
@@ -2504,9 +2798,14 @@ impl Document {
     /// Like `set_attr`, for a name that is an atom already (see `intern_ns`).
     pub fn set_attr_atom(&mut self, el: NodeId, name: Atom, value: &str) {
         let NodeData::Element { name: tag, attrs } = self.nodes[el.index()].data else { return };
+        if name == Atom::ID {
+            self.id_set(el, Some(value));
+        }
         let span = self.push_text(value);
         self.revision += 1;
+        self.quiet += u64::from(self.quiet_attr(el, name));
         self.name_revision += u64::from(self.names_attr(name));
+        self.sheet_revision += u64::from(self.sheet_read.get() && self.is_sheet_name(tag));
         self.note_name(name, value);
         self.class_sets.get_mut().remove(&el.index());
         if name == Atom::CLASS {
@@ -2550,8 +2849,13 @@ impl Document {
             return false;
         }
         let Some(at) = self.attrs[start..start + len].iter().position(|a| a.name == name) else { return false };
+        if name == Atom::ID {
+            self.id_set(el, None);
+        }
         self.revision += 1;
+        self.quiet += u64::from(self.quiet_attr(el, name));
         self.name_revision += u64::from(self.names_attr(name));
+        self.sheet_revision += u64::from(self.sheet_read.get() && self.is_sheet_name(tag));
         self.class_sets.get_mut().remove(&el.index());
         if name == Atom::CLASS {
             self.class_cache.get_mut().forget(el.index());
@@ -2711,6 +3015,15 @@ impl Document {
     /// Add a comment at the end of the top node. Comments before and after the `html` element go there.
     pub fn append_comment(&mut self, text: &str) {
         self.append_comment_to(self.root(), text);
+    }
+
+    /// The mode of the page (DOM Standard, "mode"): quirks mode with no doctype.
+    pub fn mode(&self) -> Mode {
+        if self.children(self.root()).any(|n| matches!(self.data(n), NodeData::Doctype(_))) { self.mode } else { Mode::Quirks }
+    }
+
+    pub fn set_mode(&mut self, mode: Mode) {
+        self.mode = mode;
     }
 
     /// Add the doctype at the end of the top node.
@@ -3720,6 +4033,44 @@ mod tests {
     }
 
     #[test]
+    fn sheet_revision_moves_only_for_the_attributes_and_children_of_sheet_elements() {
+        let mut doc = crate::tree::parse("<!doctype html><head><style>a{}</style></head><body><p>x</p></body>");
+        let find = |doc: &Document, name: &str| doc.sheet_nodes().iter().map(|s| s.node).find(|&n| doc.element_name(n) == name);
+        let style = find(&doc, "style").unwrap();
+        let body = doc.children(doc.children(doc.root()).last().unwrap()).last().unwrap();
+        let p = doc.children(body).next().unwrap();
+        let r = doc.sheet_revision();
+        // Any other element: attributes, children and moves leave it alone.
+        let i = doc.create_element("i");
+        doc.move_to(i, body, None);
+        doc.set_attr(p, "class", "x");
+        doc.set_attr(p, "href", "y");
+        doc.remove_attr(p, "class");
+        doc.set_text(doc.children(p).next().unwrap(), "z");
+        doc.detach(i);
+        assert_eq!(doc.sheet_revision(), r);
+        // The attributes of a `style`, a `link` and a `base`, and a child that joins or leaves a `style`.
+        doc.set_attr(style, "media", "print");
+        let r1 = doc.sheet_revision();
+        assert!(r1 > r);
+        doc.remove_attr(style, "media");
+        let r2 = doc.sheet_revision();
+        assert!(r2 > r1);
+        let t = doc.create_text("b{}");
+        doc.move_to(t, style, None);
+        let r3 = doc.sheet_revision();
+        assert!(r3 > r2);
+        doc.detach(t);
+        assert!(doc.sheet_revision() > r3);
+        for name in ["link", "base"] {
+            let el = doc.create_element(name);
+            let r = doc.sheet_revision();
+            doc.set_attr(el, "href", "/x");
+            assert!(doc.sheet_revision() > r, "{name}");
+        }
+    }
+
+    #[test]
     fn name_revision_moves_only_for_named_changes() {
         let mut doc = crate::tree::parse("<!doctype html><body><p></p></body>");
         let body = doc.children(doc.children(doc.root()).last().unwrap()).last().unwrap();
@@ -3810,7 +4161,7 @@ mod pixels_tests {
         });
         let clone = px.clone();
         assert!(!px.is_ready() && MADE.load(Ordering::Relaxed) == 0, "nothing is made before a read");
-        assert_eq!((&*px, clone.addr() == px.addr(), clone.is_ready()), (&[1, 2, 3][..], true, true));
+        assert_eq!((&*px.shared(), clone.addr() == px.addr(), clone.is_ready()), (&[1, 2, 3][..], true, true));
         assert_eq!(clone.shared()[..], [1, 2, 3]);
         assert_eq!(MADE.load(Ordering::Relaxed), 1);
         assert!(Pixels::from(vec![7]).is_ready());

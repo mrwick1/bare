@@ -64,6 +64,14 @@ fn unit_of(styles: &Styles, style: &ComputedStyle) -> bool {
     })
 }
 
+/// Does the style say that the box will move or fade (`will-change`), or change what is behind it (`backdrop-filter`)?
+pub(super) fn lifted(styles: &Styles, style: &ComputedStyle) -> bool {
+    let list = ["transform", "translate", "rotate", "scale", "opacity", "filter", "backdrop-filter"];
+    let set = style.pictures();
+    let behind = |v| matches!(v, Value::Length(_)) || atoms(styles, v).is_some_and(|l| !l.is_empty());
+    set.find(Property::BackdropFilter).is_some_and(behind) || set.find(Property::WillChange).is_some_and(|v| atoms(styles, v).is_some_and(|l| l.iter().any(|a| list.contains(&a.word()))))
+}
+
 /// Is the mask of the style one picture in its usual place, over a plain color?
 pub(super) fn icon(set: Pictures, style: &ComputedStyle) -> bool {
     use Property as P;
@@ -116,7 +124,14 @@ pub(super) fn ops(styles: &Styles, style: &ComputedStyle, v: Value) -> Vec<Op> {
 /// The color in a list of atoms, or the color of the element.
 pub(super) fn ink_of(list: &[Atom], style: &ComputedStyle) -> u32 {
     let c = list.iter().find_map(|a| if let Atom::Color(c) = a { *c } else { None });
-    argb(c.unwrap_or(style.color(Property::TextColor)))
+    ink(c.unwrap_or(style.color(Property::TextColor)))
+}
+
+pub(super) fn blend(style: &ComputedStyle) -> Keyword {
+    match style.pictures().get(Property::MixBlendMode) {
+        Value::Keyword(k) => k,
+        _ => Keyword::Normal,
+    }
 }
 
 /// What `Builder::effect` opened.
@@ -131,20 +146,24 @@ pub(super) enum Open {
 }
 
 impl Builder<'_> {
-    /// How far the fragment paints out of its border box.
+    /// How far the fragment paints out of its border box, at the left, the top, the right and the bottom.
     #[inline(never)]
-    pub(super) fn spill(&self, style: &ComputedStyle) -> i32 {
+    pub(super) fn spill(&self, style: &ComputedStyle) -> [i32; 4] {
         use Property as P;
         let set = style.pictures();
-        let mut out = 0.0f32;
+        let (mut out, mut sides) = (0.0f32, [0.0f32; 4]);
         for (p, v) in set.iter() {
             out = out.max(match p {
                 P::BoxShadow => match v {
                     Value::Grid(i) => match self.tree.styles.grid(i) {
-                        Grid::Shadows(l) => l.iter().filter(|s| !s.inset).map(|s| {
-                            let px = |l| if let Length::Px(x) = l { x } else { 0.0 };
-                            px(s.x).abs().max(px(s.y).abs()) + px(s.blur) * 1.5 + px(s.spread).max(0.0)
-                        }).fold(0.0, f32::max),
+                        Grid::Shadows(l) => {
+                            for s in l.iter().filter(|s| !s.inset) {
+                                let px = |l| if let Length::Px(x) = l { x } else { 0.0 };
+                                let (x, y, all) = (px(s.x), px(s.y), (px(s.blur) * 1.5).ceil() + px(s.spread));
+                                sides = [sides[0].max(all - x), sides[1].max(all - y), sides[2].max(all + x), sides[3].max(all + y)];
+                            }
+                            0.0
+                        }
                         _ => 0.0,
                     },
                     _ => 0.0,
@@ -168,7 +187,7 @@ impl Builder<'_> {
                 _ => 0.0,
             });
         }
-        out.ceil().min(4096.0) as i32
+        sides.map(|s| s.max(out).ceil().min(4096.0) as i32)
     }
 
     /// Open the effect of the box at the fragment `i`, if it has one. `end_effect` closes it.
@@ -177,13 +196,9 @@ impl Builder<'_> {
         let set = style.pictures();
         let styles = self.tree.styles;
         let ops = set.find(Property::Filter).map_or_else(Vec::new, |v| ops(styles, style, v));
-        let blend = match set.get(Property::MixBlendMode) {
-            Value::Keyword(k) => k,
-            _ => Keyword::Normal,
-        };
         let shape = clip_shape(styles, style, f.rect).or_else(|| self.clip_ref(set, f));
         let masked = set.find(Property::MaskImage).is_some() && !icon(set, style);
-        if ops.is_empty() && blend == Keyword::Normal && !masked {
+        if ops.is_empty() && !masked {
             let Some(shape) = &shape else { return Open::Nothing };
             // A plain box needs no effect.
             let square = match &shape.subs[..] {
@@ -191,7 +206,9 @@ impl Builder<'_> {
                 [s] => matches!(s.pts[..], [a, b, c, d] if a.1 == b.1 && b.0 == c.0 && c.1 == d.1 && d.0 == a.0),
                 _ => false,
             };
-            if let (true, Some(b)) = (square, shape.bounds()) {
+            // Skia cuts at whole pixels when each side is less than 1/8 px from one.
+            let whole = |b: &[f32; 4]| b[0] >= b[2] || b[1] >= b[3] || b.iter().all(|v| (v - v.round()).abs() < 0.125);
+            if let (true, Some(b)) = (square, shape.bounds().filter(whole)) {
                 let r = IRect { x0: snap(b[0]), y0: snap(b[1]), x1: snap(b[2]), y1: snap(b[3]) };
                 if r.intersect(self.view).is_empty() {
                     return Open::Hidden;
@@ -217,10 +234,7 @@ impl Builder<'_> {
             (from, self.list.points.len() as u32 - from, s.evenodd)
         });
         let masks = if masked { self.masks(i, f, set, style) } else { Vec::new() };
-        let at = self.list.effects.len() as u32;
-        self.list.effects.push(Effect { ops, clip, masks, blend });
-        self.list.items.push(Item::PushEffect { r, at, len: 0 });
-        Open::Effect(self.list.items.len() - 1)
+        Open::Effect(self.list.open_effect(r, Effect { ops, clip, masks, ..Effect::default() }))
     }
 
     /// The shape of `clip-path: url(#id)`. An address with no `<clipPath>` clips nothing.
@@ -234,13 +248,7 @@ impl Builder<'_> {
 
     pub(super) fn end_effect(&mut self, open: Open) {
         match open {
-            Open::Effect(at) => {
-                let n = (self.list.items.len() - at - 1) as u32;
-                if let Item::PushEffect { len, .. } = &mut self.list.items[at] {
-                    *len = n;
-                }
-                self.list.items.push(Item::PopEffect);
-            }
+            Open::Effect(at) => self.list.close_effect(at),
             Open::Clip => {
                 self.list.items.push(Item::PopClip);
                 self.clips.pop();
@@ -254,7 +262,7 @@ impl Builder<'_> {
     pub(super) fn backdrop(&mut self, f: &Fragment, style: &ComputedStyle) {
         let Some(v) = style.pictures().find(Property::BackdropFilter) else { return };
         let b = border_box(f);
-        let round = radii(self.tree.styles, style, b);
+        let round = radii(self.tree.styles, style, f, b);
         if let (None, Value::Length(Length::Px(sigma))) = (round, v) {
             if sigma > 0.0 {
                 self.list.items.push(Item::Backdrop { r: b, sigma });

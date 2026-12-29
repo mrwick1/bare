@@ -5,7 +5,7 @@
 //! and a face that no text needs is never fetched. Until then no page downloads a font.
 //!
 //! One job loads one face. It tries the sources in order and stops at the first file that decodes and passes the check:
-//! - `local()` is never used: no system font is read.
+//! - `local()` takes the installed font with that name (`sysfonts.rs`), when the process uses the installed fonts. Else it is skipped.
 //! - A `url()` with a `format()` or a `tech()` that we do not support is skipped with no download.
 //! - A `data:` URL is decoded here. A `blob:` URL is read from the blob store when the job starts. Any other URL is downloaded with the
 //!   client of the session (cache, TLS, limits). A `file:` document may read a `file:` URL under the file root, as for pictures.
@@ -73,7 +73,7 @@ pub(crate) struct Fonts {
 
 /// What a finished job gives: the decoded file and the tables for its default instance. The tables are made on the worker, so the page
 /// thread does no work for a face that is not used.
-pub(crate) type Loaded = (Arc<[u8]>, Arc<FaceTables>);
+pub(crate) type Loaded = (State, Arc<FaceTables>);
 
 impl Fonts {
     /// The face set now.
@@ -128,6 +128,7 @@ impl Fonts {
 pub(crate) enum Cand {
     Url(String),
     Blob(Arc<[u8]>),
+    Local(Box<str>),
 }
 
 /// Do we read a `url()` source with this `format()` and `tech()`? A source that says no is skipped with no download.
@@ -224,6 +225,10 @@ fn download(client: &mut Client, url: &str, doc: Option<&Url>, origin: &str) -> 
 pub(crate) fn load(client: &mut Client, cands: &[Cand], doc: Option<&Url>, origin: &str, used: &AtomicUsize) -> Option<Loaded> {
     for c in cands {
         let raw: std::borrow::Cow<[u8]> = match c {
+            Cand::Local(name) => match crate::sysfonts::local(name) {
+                Some(found) => return Some(found),
+                None => continue,
+            },
             Cand::Blob(b) => (&**b).into(),
             Cand::Url(u) if u.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) => match crate::images::data_url(u) {
                 Some(b) => b.into(),
@@ -242,7 +247,7 @@ pub(crate) fn load(client: &mut Client, cands: &[Cand], doc: Option<&Url>, origi
             used.fetch_sub(font.len(), Ordering::Relaxed);
             continue;
         }
-        return Some((font, tables));
+        return Some((State::Loaded(font), tables));
     }
     None
 }
@@ -315,6 +320,10 @@ impl Page {
     /// Make the faces of this page the ones that its thread reads. Pages can share a thread (the tabs of a window, the wrapper of a frame), and
     /// scripts measure text between two frames. A document that has no set yet reads none, not the set of the document before it.
     pub(crate) fn fonts_here(&mut self) {
+        if bare_layout::web::system() {
+            // The text of a new document has the installed fonts from its first layout on.
+            self.fonts_doc();
+        }
         let mine = self.fonts.doc == self.doc_id() + 1;
         bare_layout::web::install_once(mine.then_some(&self.fonts.link.registry));
     }
@@ -398,7 +407,13 @@ impl Page {
             let Some(b) = self.source.browser() else { break };
             let mut cands = Vec::new();
             for s in self.fonts.set().face(face).map(|w| &w.face.sources[..]).unwrap_or_default() {
-                let Src::Url { url, format, tech } = s else { continue };
+                let (url, format, tech) = match s {
+                    Src::Url { url, format, tech } => (url, format, tech),
+                    Src::Local(name) => {
+                        cands.extend(bare_layout::web::system().then(|| Cand::Local(name.clone())));
+                        continue;
+                    }
+                };
                 if !supported(format.as_deref(), tech.as_deref()) {
                     continue;
                 }
@@ -438,8 +453,8 @@ impl Page {
             let (face, task, _) = self.fonts.jobs.swap_remove(k);
             (moved, finished) = (true, true);
             match task.wait().flatten() {
-                Some((bytes, tables)) => {
-                    self.fonts.state(face, State::Loaded(bytes));
+                Some((state, tables)) => {
+                    self.fonts.state(face, state);
                     self.fonts.link.tables.borrow_mut().insert(face, tables.clone());
                     self.fonts.link.registry.set_base(face, tables);
                     self.fonts.done += 1;

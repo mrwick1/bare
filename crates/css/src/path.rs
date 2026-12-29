@@ -26,6 +26,47 @@ pub struct Sub {
     pub closed: bool,
 }
 
+/// The number at the start of `s`, and how many bytes it has. Chrome adds up the digits of a path and of a `transform` in 32 bits, so its last bits are
+/// not those of the nearest number, and they can say if an outline is convex.
+pub fn number(s: &[u8]) -> Option<(f32, usize)> {
+    let digits = |from: usize| s[from..].iter().take_while(|c| c.is_ascii_digit()).count();
+    let sign = usize::from(matches!(s.first(), Some(b'+' | b'-')));
+    let mut end = sign + digits(sign);
+    let (mut n, mut unit) = (0.0f32, 1.0f32);
+    for c in s[sign..end].iter().rev() {
+        n += unit * f32::from(c - b'0');
+        unit *= 10.0;
+    }
+    let mut any = end > sign;
+    if s.get(end) == Some(&b'.') {
+        let len = digits(end + 1);
+        let (mut part, mut unit) = (0.0f32, 1.0f32);
+        for c in &s[end + 1..end + 1 + len] {
+            unit *= 0.1;
+            part += f32::from(c - b'0') * unit;
+        }
+        n += part;
+        any |= len > 0;
+        end += 1 + len;
+    }
+    if !any {
+        return None;
+    }
+    if s[0] == b'-' {
+        n = -n;
+    }
+    if matches!(s.get(end), Some(b'e' | b'E')) {
+        let from = end + 1 + usize::from(matches!(s.get(end + 1), Some(b'+' | b'-')));
+        let len = if from <= s.len() { digits(from) } else { 0 };
+        if len > 0 {
+            let power = std::str::from_utf8(&s[end + 1..from + len]).ok()?.parse::<f64>().ok()?;
+            n *= 10f64.powf(power) as f32;
+            end = from + len;
+        }
+    }
+    Some((n, end))
+}
+
 /// Read numbers, flags and commands out of the text of a path.
 struct Scan<'a> {
     s: &'a [u8],
@@ -41,39 +82,9 @@ impl Scan<'_> {
 
     fn num(&mut self) -> Option<f32> {
         self.skip();
-        let start = self.i;
-        let at = |s: &Self, i: usize| s.s.get(i).copied().unwrap_or(0);
-        if matches!(at(self, self.i), b'+' | b'-') {
-            self.i += 1;
-        }
-        let digits = |s: &mut Self| {
-            let from = s.i;
-            while at(s, s.i).is_ascii_digit() {
-                s.i += 1;
-            }
-            s.i > from
-        };
-        let int = digits(self);
-        let mut frac = false;
-        if at(self, self.i) == b'.' {
-            self.i += 1;
-            frac = digits(self);
-        }
-        if !int && !frac {
-            self.i = start;
-            return None;
-        }
-        if matches!(at(self, self.i), b'e' | b'E') {
-            let save = self.i;
-            self.i += 1;
-            if matches!(at(self, self.i), b'+' | b'-') {
-                self.i += 1;
-            }
-            if !digits(self) {
-                self.i = save;
-            }
-        }
-        std::str::from_utf8(&self.s[start..self.i]).ok()?.parse().ok()
+        let (n, len) = number(&self.s[self.i..])?;
+        self.i += len;
+        Some(n)
     }
 
     /// An arc flag is one digit, with no separator needed after it.

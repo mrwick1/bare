@@ -337,8 +337,13 @@ fn fill(sc: &mut Scratch, px: &mut [u32], w: u32, h: u32, path: &[(f32, f32)], e
         return;
     }
     // Picture pixels that are not premultiplied become so at each sample.
+    // The pixels of a picture that is kept as its file are read once for the whole fill.
+    let held;
     let (img_px, straight): (&[u32], bool) = match src {
-        Source::Image { img: Image { px: Px::Straight(p), .. }, .. } => (p, true),
+        Source::Image { img: Image { px: Px::Straight(p), .. }, .. } => {
+            held = p.shared();
+            (&held, true)
+        }
         Source::Image { img: Image { px: Px::Premul(p), .. }, .. } => (p, false),
         Source::Solid(_) => (&[], false),
     };

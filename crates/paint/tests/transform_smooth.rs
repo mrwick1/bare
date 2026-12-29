@@ -176,7 +176,7 @@ fn a_click_lands_on_the_warped_box() {
 fn the_matrix_of_the_list_is_the_one_about_the_middle() {
     let (_, painter) = page(&box_with("transform: rotate(45deg)")).paint();
     assert!(painter.list.items.iter().any(|i| matches!(i, Item::PushTransform { .. })));
-    let m = painter.list.mats[0];
+    let m = painter.list.mats[0].0;
     assert!((m[0] - 0.7071).abs() < 1e-3 && (m[1] - 0.7071).abs() < 1e-3, "{m:?}");
     // The middle (100, 75) stays where it is.
     let (x, y) = bare_css::transform::apply(m, 100.0, 75.0);

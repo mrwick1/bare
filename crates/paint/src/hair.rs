@@ -6,33 +6,62 @@
 //!
 //! Skia: Copyright 2011 Google Inc. Its BSD 3-clause license is `data/licenses/skia.txt`.
 
-use crate::analytic::{Pt, Seg};
+use crate::analytic::{Dot, Pt, Seg};
+use crate::canvas::IRect;
 use bare_css::path::Verb;
 
 const HALF: i32 = 1 << 15;
 
-/// A mask of `w` by `h` that lines are drawn in. Two lines on one pixel cover it as two layers of the color do.
+/// A box of `w` by `h` that lines are drawn in.
 struct Mask<'a> {
-    px: &'a mut [u8],
+    /// The coverage of the upright and the level lines, when the middle of the box is left out and grows later.
+    px: Option<&'a mut [u8]>,
     w: i32,
     h: i32,
+    /// The pixels in the order of the lines: each one covers what is there.
+    again: &'a mut Vec<Dot>,
+    /// `None`: nothing is cut.
+    clip: Option<IRect>,
+    /// Only the pixels in it are drawn.
+    shown: IRect,
 }
 
+/// A line of `lines`, from `a` to `b` in 1/64 px, with the clip that cuts it and the pixels that it is drawn in.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Line {
+    pub a: (i32, i32),
+    pub b: (i32, i32),
+    pub clip: Option<IRect>,
+    pub shown: IRect,
+}
+
+/// All the pixels.
+pub const ALL: IRect = IRect { x0: i32::MIN, y0: i32::MIN, x1: i32::MAX, y1: i32::MAX };
+
 impl Mask<'_> {
-    fn add(&mut self, x: i32, y: i32, a: i32) {
-        if a > 0 && (0..self.w).contains(&x) && (0..self.h).contains(&y) {
-            let p = &mut self.px[(y * self.w + x) as usize];
-            *p = 255 - ((255 - *p as i32) * (255 - a) + 127).div_euclid(255) as u8;
+    fn add(&mut self, x: i32, y: i32, a: i32, straight: bool, pair: bool) {
+        let s = self.shown;
+        if a > 0 && (0..self.w).contains(&x) && (0..self.h).contains(&y) && (s.x0..s.x1).contains(&x) && (s.y0..s.y1).contains(&y) {
+            let at = (y * self.w + x) as usize;
+            // Where two lines meet, each one covers what is there.
+            if let (Some(px), true) = (&mut self.px, straight)
+                && px[at] == 0
+                && !self.again.iter().any(|d| d.at == at)
+            {
+                px[at] = a as u8;
+                return;
+            }
+            self.again.push(Dot { at, cov: a as u8, pair: pair && !straight });
         }
     }
 
     /// The two pixels that the line covers at the column `u` (at the row `u` when `steep`), where its middle is at `v` (16.16).
-    fn pair(&mut self, u: i32, v: i32, coverage: i32, steep: bool) {
+    fn pair(&mut self, u: i32, v: i32, coverage: i32, steep: bool, straight: bool, pair: bool) {
         let v = v + HALF;
         let (at, a) = (v >> 16, (v >> 8) & 0xff);
         for (at, a) in [(at - 1, ((255 - a) * coverage) >> 6), (at, (a * coverage) >> 6)] {
             let (x, y) = if steep { (at, u) } else { (u, at) };
-            self.add(x, y, a);
+            self.add(x, y, a, straight, pair);
         }
     }
 
@@ -55,23 +84,66 @@ impl Mask<'_> {
         }
         let slope = ((b.1 - a.1) << 16) / (b.0 - a.0);
         let mut v = (a.1 << 10) + if slope == 0 { 0 } else { (slope * (32 - (a.0 & 63)) + 32) >> 6 };
-        let (first, end) = (a.0 >> 6, (b.0 + 63) >> 6);
-        let (start, stop) = if end - first == 1 { (b.0 - a.0, 0) } else { (64 - (a.0 & 63), b.0 & 63) };
+        let (mut first, mut end) = (a.0 >> 6, (b.0 + 63) >> 6);
+        let (mut start, mut stop) = if end - first == 1 { (b.0 - a.0, 0) } else { (64 - (a.0 & 63), b.0 & 63) };
+        if let Some(c) = self.clip {
+            let (from, to) = if steep { (c.y0, c.y1) } else { (c.x0, c.x1) };
+            if first < from {
+                v += slope * (from - first);
+                (first, start) = (from, 64);
+                if end - first == 1 {
+                    (start, stop) = (((b.0 - 1) & 63) + 1, 0);
+                }
+            }
+            if end > to {
+                (end, stop) = (to, 0);
+            }
+            if first >= end {
+                return;
+            }
+        }
+        // Skia draws a line that can leave the clip, or is next to its edge, through a blitter that knows no pairs.
+        let far = v + (end - first - 1) * slope;
+        let (low, high) = (((v.min(far) - HALF) >> 16) - 1, ((v.max(far) + HALF + 0xffff) >> 16) + 1);
+        let pair = self.clip.is_none_or(|c| {
+            let (from, to) = if steep { (c.x0, c.x1) } else { (c.y0, c.y1) };
+            from <= low && high <= to
+        });
         for u in first..end {
             let coverage = if u == first { start } else if u == end - 1 && stop > 0 { stop } else { 64 };
-            self.pair(u, v, coverage, steep);
+            self.pair(u, v, coverage, steep, slope == 0, pair);
             v += slope;
         }
     }
 }
 
-/// Draw `segs` as lines of 1 px in the mask of `w` by `h`.
-pub fn draw(segs: &[Seg], mask: &mut [u8], w: usize, h: usize) {
-    let mut mask = Mask { px: mask, w: w as i32, h: h as i32 };
-    let dot6 = |p: Pt| ((p.0 * 64.0) as i32, (p.1 * 64.0) as i32);
+/// Draw `segs` as lines of 1 px in a box of `w` by `h`, whose corner is `corner` in their numbers. `clip` cuts the box later: Skia cuts each
+/// line there first, 1 px outside of it, and that changes its slope a bit. `px`: see `Mask`. `again`: the pixels.
+pub fn draw(segs: &[Seg], px: Option<&mut [u8]>, again: &mut Vec<Dot>, clip: Option<IRect>, corner: (i32, i32), size: (usize, usize)) {
+    let mut all = Vec::new();
+    lines(segs, clip, corner, ALL, &mut all);
+    draw_lines(&all, px, again, size);
+}
+
+/// Draw the lines in a box of `w` by `h`, as `draw`.
+pub fn draw_lines(all: &[Line], px: Option<&mut [u8]>, again: &mut Vec<Dot>, (w, h): (usize, usize)) {
+    let mut mask = Mask { px, w: w as i32, h: h as i32, again, clip: None, shown: ALL };
+    for l in all {
+        (mask.clip, mask.shown) = (l.clip, l.shown);
+        mask.line(l.a, l.b);
+    }
+}
+
+/// The lines that `draw` draws for `segs`, from the corner of its box.
+pub fn lines(segs: &[Seg], clip: Option<IRect>, corner: (i32, i32), shown: IRect, out: &mut Vec<Line>) {
+    let moved = |c: IRect| IRect { x0: c.x0.saturating_sub(corner.0), y0: c.y0.saturating_sub(corner.1), x1: c.x1.saturating_sub(corner.0), y1: c.y1.saturating_sub(corner.1) };
+    let around = clip.map(|c| [c.x0 as f32 - 1.0, c.y0 as f32 - 1.0, c.x1 as f32 + 1.0, c.y1 as f32 + 1.0]);
+    let clip = clip.map(moved);
+    let dot6 = |p: Pt| ((p.0 * 64.0) as i32 - corner.0 * 64, (p.1 * 64.0) as i32 - corner.1 * 64);
     for s in segs {
         let (n, at): (u32, &dyn Fn(f32) -> Pt) = match s {
-            Seg::Line(..) => (1, &|_| s.end()),
+            // A conic is quads here already (`Seg::quads`).
+            Seg::Line(..) | Seg::Conic(..) => (1, &|_| s.end()),
             &Seg::Quad(a, b, c) => {
                 let away = |a: f32, b: f32, c: f32| ((a + c) / 2.0 - b).abs().ceil() as u32;
                 let (x, y) = (away(a.0, b.0, c.0), away(a.1, b.1, c.1));
@@ -98,10 +170,15 @@ pub fn draw(segs: &[Seg], mask: &mut [u8], w: usize, h: usize) {
                 (n, &move |t| (one(a.0, b.0, c.0, d.0, t), one(a.1, b.1, c.1, d.1, t)))
             }
         };
-        let mut from = dot6(s.start());
+        let mut from = s.start();
         for i in 1..=n {
-            let to = dot6(if i == n { s.end() } else { at(i as f32 / n as f32) });
-            mask.line(from, to);
+            let to = if i == n { s.end() } else { at(i as f32 / n as f32) };
+            if let Some([a, b]) = around.map_or(Some([from, to]), |c| crate::clipper::inside([from, to], c)) {
+                let (a, b) = (dot6(a), dot6(b));
+                // The box of the line. Skia looks at the clip only inside of it.
+                let own = IRect { x0: (a.0.min(b.0) >> 6) - 1, y0: (a.1.min(b.1) >> 6) - 1, x1: ((a.0.max(b.0) + 63) >> 6) + 1, y1: ((a.1.max(b.1) + 63) >> 6) + 1 };
+                out.push(Line { a, b, clip: clip.map(|c| c.intersect(own)).filter(|&c| c != own), shown });
+            }
             from = to;
         }
     }

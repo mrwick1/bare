@@ -146,6 +146,12 @@ impl Geo<'_> {
         (k(Property::OverflowX), k(Property::OverflowY))
     }
 
+    /// Can the user scroll this box: `overflow: scroll`, or `auto` with more content than room?
+    pub fn has_bar(&self, n: NodeId) -> bool {
+        let (max, k) = (self.max_of(n), |p| keyword(self.styles, n, p));
+        self.areas.get(n).is_some() && [(max.0, k(Property::OverflowX)), (max.1, k(Property::OverflowY))].iter().any(|&(m, k)| k == Keyword::Scroll || k == Keyword::Auto && m > 0.0)
+    }
+
     fn page_user(&self) -> (bool, bool) {
         let (x, y) = self.areas.page_overflow;
         let k = |k| !matches!(k, Keyword::Hidden | Keyword::Clip);
@@ -422,20 +428,47 @@ impl<E: Eng> Dom<E> {
             let g = &self.geometry;
             let vp = self.plat.s.borrow().viewport;
             (g.probe.get().is_none() && !g.uncull.get())
-                .then(|| (Rc::as_ptr(styles) as usize, doc.style_revision(), doc.text_revision(), doc.len(), (vp.0.to_bits(), vp.1.to_bits()), (bare_layout::web::generation(), bare_layout::web::version())))
+                .then(|| (Rc::as_ptr(styles) as usize, doc.style_revision(), doc.layout_revision(), doc.text_revision(), doc.len(), (vp.0.to_bits(), vp.1.to_bits()), (bare_layout::web::generation(), bare_layout::web::version())))
         };
         if let Some(k) = key
-            && let Some((c, lay)) = self.geometry.shared.borrow().as_ref()
-            && *c == k
+            && let Some(s) = self.geometry.shared.borrow().as_ref()
+            && s.is(&k)
         {
             it.charge_o(1)?;
             crate::force::layout("hit", crate::force::start(), 0);
-            return Ok(lay.clone());
+            return Ok(s.lay.clone());
         }
-        let (layout, areas, bars) = self.layout_areas(it, styles, None)?;
+        let Some(key) = key else {
+            let (layout, areas, bars) = self.layout_areas(it, styles, None)?;
+            return Ok(Rc::new(Lay { layout, areas, bars }));
+        };
+        let pictures = self.doc.borrow().css_pictures();
+        let old = self.geometry.shared.borrow_mut().take().filter(|s| s.key.0 == key.0 && s.key.6 == key.6 && s.pictures == pictures);
+        let (layout, areas, bars) = match old.and_then(|s| Some((s.log?, s.lay))) {
+            // The styles changed in place since the last layout. A page that does that does it again, so this layout keeps its results, and it uses
+            // the ones of the last layout, if that kept any and nothing far from a change reads it.
+            Some((log, lay)) if !self.reads_far(styles) => {
+                let mut kept = Rc::try_unwrap(lay).ok().and_then(|l| {
+                    let mut k = l.layout.kept?;
+                    k.recycle(l.layout.fragments);
+                    Some(k)
+                });
+                let dirty = kept.as_ref().map(|_| crate::browser_ui::dirty_boxes(&self.doc.borrow(), styles, &log.marks, &log.moved));
+                // A change that no box is known for: all is laid out again.
+                let dirty = dirty.filter(|d| !d.is_empty());
+                self.layout_areas(it, styles, Some((kept.take(), dirty.as_deref())))?
+            }
+            _ => self.layout_areas(it, styles, None)?,
+        };
         let lay = Rc::new(Lay { layout, areas, bars });
-        *self.geometry.shared.borrow_mut() = key.map(|k| (k, lay.clone()));
+        *self.geometry.shared.borrow_mut() = Some(crate::browser_geometry::Shared { key, lay: lay.clone(), attrs: bare_css::generated::reads_attrs(styles), pictures, stale: false, log: None });
         Ok(lay)
+    }
+
+    /// Can a change move a box that is not above or in the changed one? A counter or a quote counts the boxes before it, `attr()` reads the attribute
+    /// in the layout, and `::first-letter` and `::first-line` go to another block when the first one leaves.
+    fn reads_far(&self, styles: &Styles) -> bool {
+        bare_css::generated::reads_far(styles) || self.font_rules().is_none_or(|r| r.has_first_line())
     }
 
     /// The page as scrolling sees it now: runs the cascade and the layout, then `f`. `f` may change the offsets: the changes are
@@ -756,7 +789,8 @@ fn sizes<E: Eng>(d: &Dom<E>, it: &mut E::Vm, el: NodeId) -> R<E, [f32; 6]> {
             }
             None => {
                 let (w, h) = ((b.w - l - r).max(0.0), (b.h - t - bt).max(0.0));
-                [round(w), round(h), round(w), round(h), round(t), round(l)]
+                let far = g.layout.of(el).next().map_or((0.0, 0.0), |(i, _)| bare_layout::scroll::reach(g.doc, g.styles, g.layout, i));
+                [round(w.max(far.0 - b.x - l)), round(h.max(far.1 - b.y - t)), round(w), round(h), round(t), round(l)]
             }
         };
         if let (Some(v), Some(st)) = (area.as_deref(), style) {

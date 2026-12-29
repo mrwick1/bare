@@ -14,6 +14,10 @@ pub mod font_set;
 pub mod modern_color;
 mod relative_color;
 #[cfg(test)]
+mod shadow_generated_tests;
+#[cfg(test)]
+mod at_rules_calc_tests;
+#[cfg(test)]
 mod relative_color_tests;
 #[cfg(test)]
 mod lang_tests;
@@ -24,6 +28,10 @@ pub mod generated;
 pub mod gradient;
 #[cfg(test)]
 mod gradient_tests;
+#[cfg(test)]
+mod gradient_fine_tests;
+#[cfg(test)]
+mod gradient_webkit_tests;
 pub mod flow;
 #[cfg(test)]
 mod flow_tests;
@@ -40,8 +48,15 @@ pub mod rare;
 mod anchor_values_tests;
 #[cfg(test)]
 mod rare_tests;
+#[cfg(test)]
+mod display_controls_tests;
+#[cfg(test)]
+mod font_size_family_tests;
+#[cfg(test)]
+mod rare_font_lists_tests;
 pub mod rule_cache;
 pub mod shapes;
+mod system;
 mod scan;
 mod has_names;
 #[cfg(test)]
@@ -60,6 +75,10 @@ mod font_face_tests;
 #[cfg(test)]
 mod font_set_tests;
 #[cfg(test)]
+mod font_shapes_tests;
+#[cfg(test)]
+mod font_units_tests;
+#[cfg(test)]
 mod hints_quirks_tests;
 #[cfg(test)]
 mod selector_eof_tests;
@@ -72,6 +91,8 @@ mod values_clip_tests;
 #[cfg(test)]
 mod values_grid_gap_tests;
 #[cfg(test)]
+mod list_math_tests;
+#[cfg(test)]
 mod values_cap_tests;
 #[cfg(test)]
 mod values_translate_calc_tests;
@@ -81,6 +102,7 @@ pub mod transform;
 pub mod urls;
 pub mod values;
 pub mod var;
+pub mod wide;
 // `pub mod` makes the module visible to other crates: `bare_css::tokenizer`.
 #[cfg(test)]
 mod matching_has_tests;

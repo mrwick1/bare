@@ -848,6 +848,11 @@ pub fn outline(path: &[Verb], pen: Pen, scale: f32) -> Vec<Verb> {
 
 /// The outline of a line of 2 times `half` along `segs`, all in pixels.
 pub fn along(segs: &[Seg], half: f32) -> Vec<Seg> {
+    crate::svg::segs(&outline(&path_of(segs), Pen { half, cap: 0, join: 0, miter: 4.0 }, 1.0), true)
+}
+
+/// The path that `segs` make: a new part starts where a piece does not start at the end of the one before it.
+pub fn path_of(segs: &[Seg]) -> Vec<Verb> {
     let mut path = Vec::with_capacity(segs.len() + 2);
     let (mut at, mut start) = (None, (0.0, 0.0));
     for s in segs {
@@ -859,6 +864,7 @@ pub fn along(segs: &[Seg], half: f32) -> Vec<Seg> {
             Seg::Line(_, p) => Verb::Line(p),
             Seg::Quad(_, c, p) => Verb::Quad(c, p),
             Seg::Cubic(_, a, b, p) => Verb::Cubic(a, b, p),
+            Seg::Conic(_, a, p, w) => Verb::Conic(a, p, w),
         });
         at = Some(s.end());
         if s.end() == start && s.start() != start {
@@ -866,7 +872,7 @@ pub fn along(segs: &[Seg], half: f32) -> Vec<Seg> {
             at = None;
         }
     }
-    crate::svg::segs(&outline(&path, Pen { half, cap: 0, join: 0, miter: 4.0 }, 1.0), true)
+    path
 }
 
 /// `segs` as polygons, apart by a NaN point. `wide`: the width of a `How::Frame`.
@@ -895,6 +901,11 @@ pub fn flat(segs: &[Seg], how: How, wide: Pt) -> Vec<Pt> {
                 Seg::Line(_, b) => b,
                 Seg::Quad(a, b, c) => quad_at([a, b, c], t),
                 Seg::Cubic(a, b, c, d) => cubic_at([a, b, c, d], t),
+                Seg::Conic(a, b, c, w) => {
+                    let (u, v, k) = ((1.0 - t) * (1.0 - t), t * t, 2.0 * w * t * (1.0 - t));
+                    let one = |a: f32, b: f32, c: f32| (a * u + b * k + c * v) / (u + k + v);
+                    (one(a.0, b.0, c.0), one(a.1, b.1, c.1))
+                }
             }
         }));
         at = Some(s.end());

@@ -6,7 +6,7 @@
 
 use crate::eng::{Eng, Fault};
 use crate::browser::*;
-use bare_css::matching::{matches, subject_matches};
+use bare_css::matching::{HasMeter, matches, subject_matches};
 use bare_css::selector::{Combinator, Compound, Selector, Simple};
 use bare_html::dom::{Atom, Document, NodeData, NodeId};
 use crate::browser_scoped::*;
@@ -92,14 +92,22 @@ fn chain_work(doc: &Document, depth: usize, compounds: &[Compound]) -> u64 {
                 inner = inner.saturating_add(chain_work(doc, depth, a));
             }
         }
-        // `:has()` tries each argument on each element below (or after) the element.
-        if let Simple::Has(h) = x {
-            for a in &h.args {
-                inner = inner.saturating_add((doc.len() as u64).saturating_mul(chain_work(doc, depth, a)));
-            }
-        }
+        // `:has()` is not in the bound: the matcher counts what it visits (`HasMeter`), and the host charges that.
     }
     cost.saturating_mul(inner)
+}
+
+/// Does the selector have `:has()` anywhere? Then the host meters the matcher.
+fn uses_has(s: &Selector) -> bool {
+    fn simple(x: &Simple) -> bool {
+        match x {
+            Simple::Has(_) => true,
+            Simple::Not(v) | Simple::Is(v) => v.iter().flatten().any(simple),
+            Simple::Complex(c) => c.args.iter().flatten().flat_map(|c| &c.simples).any(simple),
+            _ => false,
+        }
+    }
+    s.compounds.iter().flat_map(|c| &c.simples).any(simple)
 }
 
 fn needs_places(s: &Selector) -> bool {
@@ -230,21 +238,28 @@ impl<E: Eng> Dom<E> {
             s.charge(doc.len() as u64)?;
         }
         let mut out = Vec::new();
+        let has = sels.iter().any(uses_has);
         let (mut cur, mut d) = (scope, 0usize);
         while let Some((c, cd)) = next_in(&doc, scope, cur, d) {
             (cur, d) = (c, cd);
             s.charge(1)?;
             // The matcher stops at once when the last compound does not fit: only a selector that fits has to search up or back.
+            // `:has()` does its work there too, so it is counted from here. It is charged when the candidate is done, by what it did.
+            let meter = has.then(|| HasMeter::start(s.steps_left()));
             let mut hit = false;
             for sel in sels.iter() {
                 if !subject_matches(&doc, c, sel) {
                     continue;
                 }
                 s.charge(match_work(&doc, base + d, std::slice::from_ref(sel)))?;
-                if matches(&doc, c, sel) {
+                // One compound: `subject_matches` is the answer. It would run the `:has()` of that compound again.
+                if sel.compounds.len() == 1 || matches(&doc, c, sel) {
                     hit = true;
                     break;
                 }
+            }
+            if let Some(m) = &meter {
+                s.charge(m.work())?;
             }
             if hit {
                 out.push(c);
@@ -258,6 +273,13 @@ impl<E: Eng> Dom<E> {
 
     /// Match the ID directly. The walk and each match use the same charges as a selector query.
     fn query_id_s<'s>(&self, s: &mut Sc<'s, E>, doc: &Document, scope: NodeId, id: &str, all: bool) -> Res<'s, Vec<NodeId>> {
+        let mut work = 0;
+        let found = doc.find_id(scope, id, &mut work);
+        s.charge(work)?;
+        if let Some(found) = found {
+            s.charge(u64::from(found.is_some()))?;
+            return Ok(found.into_iter().collect());
+        }
         let mut out = Vec::new();
         let (mut cur, mut depth) = (scope, 0);
         while let Some((node, next_depth)) = next_in(doc, scope, cur, depth) {
@@ -584,13 +606,18 @@ impl<E: Eng> Dom<E> {
         let doc = self.doc.borrow();
         let area = crate::browser_selection::text_control(&doc, n)?;
         let st = self.st.borrow();
-        if let Some(v) = st.inputs.get(&n).and_then(|i| i.value.as_deref()) {
+        let held = st.inputs.get(&n).and_then(|i| i.value.as_deref());
+        let kind = if area { "" } else { input_kind(&doc, n) };
+        if matches!(kind, "range" | "color") {
+            let get = |name: &str| doc.find_atom(name).and_then(|a| doc.attr(n, a));
+            return Some(f(&crate::browser_controls::sanitize_look(kind, held.or(get("value")).unwrap_or(""), get)));
+        }
+        if let Some(v) = held {
             return Some(f(v));
         }
         if area {
             return Some(f(&crate::browser_textarea::api_value(&crate::browser_textarea::default_text(&doc, n))));
         }
-        let kind = input_kind(&doc, n);
         let Some(attr) = doc.find_atom("value").and_then(|a| doc.attr(n, a)) else { return Some(f(if matches!(kind, "checkbox" | "radio") { "on" } else { "" })) };
         let multiple = kind == "email" && doc.find_atom("multiple").is_some_and(|a| doc.attr(n, a).is_some());
         Some(f(&crate::browser_controls::sanitize(kind, multiple, attr)))
@@ -1546,7 +1573,12 @@ fn match_here<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, n: NodeId, sels: &[Sele
     if sels.iter().any(needs_places) {
         s.charge(doc.len() as u64)?;
     }
-    Ok(sels.iter().any(|sel| matches(&doc, n, sel)))
+    let meter = sels.iter().any(uses_has).then(|| HasMeter::start(s.steps_left()));
+    let hit = sels.iter().any(|sel| matches(&doc, n, sel));
+    if let Some(m) = &meter {
+        s.charge(m.work())?;
+    }
+    Ok(hit)
 }
 
 pub(crate) fn closest<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
@@ -1629,16 +1661,24 @@ pub(crate) fn get_element_by_id<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this:
     }
     let found = {
         let doc = d.doc.borrow();
-        let (mut cur, mut depth, mut found) = (root, 0, None);
-        while let Some((c, cd)) = next_in(&doc, root, cur, depth) {
-            s.charge(1)?;
-            (cur, depth) = (c, cd);
-            if doc.attr(c, Atom::ID) == Some(want.as_str()) {
-                found = Some(c);
-                break;
+        let mut work = 0;
+        let hit = doc.find_id(root, &want, &mut work);
+        s.charge(work)?;
+        match hit {
+            Some(hit) => hit,
+            None => {
+                let (mut cur, mut depth, mut found) = (root, 0, None);
+                while let Some((c, cd)) = next_in(&doc, root, cur, depth) {
+                    s.charge(1)?;
+                    (cur, depth) = (c, cd);
+                    if doc.attr(c, Atom::ID) == Some(want.as_str()) {
+                        found = Some(c);
+                        break;
+                    }
+                }
+                found
             }
         }
-        found
     };
     d.wrap_opt_s(s, found)
 }
@@ -1784,6 +1824,13 @@ pub(crate) fn set_input_value<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: L
         "checkbox" | "radio" | "submit" | "reset" | "button" | "image" | "hidden" => attr_set_s(d, s, n, "value", &text)?,
         "file" if !text.is_empty() => return Err(d.dom_err_s(s, "InvalidStateError", "This input element accepts a filename, which may only be programmatically set to the empty string.")),
         "file" => {}
+        "range" | "color" => {
+            let clean = {
+                let doc = d.doc.borrow();
+                crate::browser_controls::sanitize_look(kind, &text, |name| doc.find_atom(name).and_then(|a| doc.attr(n, a))).into_owned()
+            };
+            put_input_value_s(d, s, n, clean)?
+        }
         _ => {
             let multiple = kind == "email" && d.doc.borrow().find_atom("multiple").is_some_and(|a| d.doc.borrow().attr(n, a).is_some());
             let clean = match crate::browser_controls::sanitize(kind, multiple, &text) {

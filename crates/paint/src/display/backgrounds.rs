@@ -67,6 +67,14 @@ fn along(word: &str, size: f32, from: f32, room: f32, at: f32) -> Run {
     }
 }
 
+/// How many pictures the background shows.
+pub(super) fn pictures(styles: &Styles, set: Pictures) -> usize {
+    match set.find(Property::BackgroundImage) {
+        None => 0,
+        Some(v) => atoms(styles, v).map_or(1, |l| l.iter().filter(|a| matches!(a, Atom::Image(_) | Atom::Url(_))).count()),
+    }
+}
+
 /// Does the box need `Builder::layers`? The usual one has one picture, positioned in the padding box and cut by the border box.
 pub(super) fn layered(styles: &Styles, set: Pictures) -> bool {
     use Property as P;
@@ -79,8 +87,8 @@ pub(super) fn layered(styles: &Styles, set: Pictures) -> bool {
 }
 
 /// The box of a fragment for `border-box`, `padding-box` and `content-box`, with its round corners.
-fn named(word: &str, b: IRect, style: &ComputedStyle, round: Option<Shape>) -> Shape {
-    let border = round.unwrap_or(Shape { r: b, rad: [0.0; 8] });
+pub(super) fn named(word: &str, b: IRect, style: &ComputedStyle, round: Option<Shape>) -> Shape {
+    let border = round.unwrap_or(Shape::square(b));
     let w = |p| style.px(p).max(0.0).floor() as i32;
     let cut = |s: Shape, p: [Property; 4]| s.inset(w(p[0]), w(p[1]), w(p[2]), w(p[3]));
     let padding = || cut(border, [Property::BorderTopWidth, Property::BorderRightWidth, Property::BorderBottomWidth, Property::BorderLeftWidth]);
@@ -101,6 +109,7 @@ pub(super) struct Boxed<'a> {
     /// The border box. For the canvas: the box of the root element.
     pub b: IRect,
     pub round: Option<Shape>,
+    pub edge: Bleed,
     /// The canvas shows the background: no clip box counts.
     pub canvas: Option<IRect>,
 }
@@ -121,6 +130,18 @@ impl Builder<'_> {
             self.push(line, Item::PopRound);
         }
         self.push(line, Item::PopClip);
+    }
+
+    /// Fill the box of `s`, cut by `s`.
+    pub(super) fn cut_rect(&mut self, line: bool, s: Shape, color: u32) {
+        if s.is_square() {
+            return self.rect(line, s.r, color);
+        }
+        if color >> 24 != 0 && !s.r.intersect(self.view).is_empty() {
+            let shape = self.list.shapes.len() as u32;
+            self.list.shapes.push(s);
+            self.push(line, Item::Cut { shape, color });
+        }
     }
 
     /// The place in the list that the items go to.
@@ -146,12 +167,19 @@ impl Builder<'_> {
         let images = each(styles, set.get(Property::BackgroundImage));
         let [clip, blend] = [Property::BackgroundClip, Property::BackgroundBlendMode].map(|p| each(styles, set.get(p)));
         let n = images.len();
+        // `Bleed` is about a background under the border. Another one is cut by its own box.
+        let shape = |w: &str| {
+            let s = named(w, x.b, x.style, x.round);
+            if x.round.is_some() && !matches!(w, "padding-box" | "content-box" | "fill-box") { x.edge.background(s) } else { s }
+        };
         let mut letters: Option<Mask> = None;
         if bg >> 24 != 0 {
             let at = self.here(line);
             let w = word(&clip, n - 1);
-            let s = named(w, x.b, x.style, x.round);
-            if s.is_square() { self.rect(line, s.r, bg) } else { self.fill(line, s, bg) }
+            let s = shape(w);
+            // Chrome draws only a color of the whole box as one shape.
+            let whole = !matches!(w, "padding-box" | "content-box" | "fill-box") && matches!(x.edge, Bleed::Own | Bleed::Shared);
+            if s.is_square() || !whole { self.cut_rect(line, s, bg) } else { self.fill(line, s, bg) }
             if w == "text" {
                 let m = *letters.get_or_insert_with(|| self.letters(x.i));
                 self.through(line, at, s.r, Effect { masks: vec![m], ..Effect::default() });
@@ -160,7 +188,7 @@ impl Builder<'_> {
         for i in (0..n).rev() {
             let at = self.here(line);
             let w = word(&clip, i);
-            let s = x.canvas.map_or_else(|| named(w, x.b, x.style, x.round), |r| Shape { r, rad: [0.0; 8] });
+            let s = x.canvas.map_or_else(|| shape(w), |r| Shape::square(r));
             if s.r.intersect(self.view).is_empty() {
                 continue;
             }
@@ -184,9 +212,18 @@ impl Builder<'_> {
         let from = self.list.hidden.len() as u32;
         let at = self.list.lines.len();
         let ink = self.ink.replace(0xff00_0000);
-        for j in i + 1..self.frags[i].end as usize {
+        let f = self.frags[i];
+        // The letters of an inline box are not inside its fragment: they come after the boxes of the line.
+        let inline = f.end as usize == i + 1;
+        let to = if inline { self.frags.len() } else { f.end as usize };
+        for j in i + 1..to {
             let g = self.frags[j];
-            if let FragmentKind::Text { start, end } = g.kind {
+            if inline && g.rect.y >= f.rect.y + f.rect.h {
+                break;
+            }
+            if let FragmentKind::Text { start, end } = g.kind
+                && (!inline || self.doc.in_chain(f.node, Some(g.node)))
+            {
                 self.text(&g, j, start as usize, end as usize);
             }
         }
@@ -221,10 +258,14 @@ impl Builder<'_> {
                 let r = named("padding-box", x.b, x.style, None).r;
                 (IRect { x1: r.x0 + a.content.0.ceil() as i32, y1: r.y0 + a.content.1.ceil() as i32, ..r }, Some(Item::PushScroll(x.f.node)))
             }
-            None => (named(word(&origin, i), x.b, x.style, None).r, None),
+            None => (self.placed_in(word(&origin, i), x.f, x.b, x.style), None),
         };
         // The place that the tiles fill, where they are drawn.
-        let to = if open.is_some() { area } else { s.r };
+        let to = match open {
+            Some(_) => area,
+            None if !mask && x.canvas.is_none() => s.r.intersect(in_view_of_border(x.style, x.b)),
+            None => s.r,
+        };
         let (aw, ah) = ((area.x1 - area.x0) as f32, (area.y1 - area.y0) as f32);
         let [sx, sy, px, py] = [p.size[0], p.size[1], p.position[0], p.position[1]].map(get);
         let at = |l: &List, base: f32| l[i % l.len()].first().and_then(|a| a.px(base));
@@ -260,6 +301,25 @@ impl Builder<'_> {
                 across = along(rx, w, x0, aw, x0 + start(&px, aw - w));
             }
         }
+        if let [Atom::Url(id)] = image
+            && !["round", "space"].iter().any(|w| rx == *w || ry == *w)
+            && let Some(bitmap) = self.doc.css_image(*id)
+        {
+            let size = crate::layer::exact(cover, sides, (nw, nh), (aw, ah), true);
+            let free = |r: IRect| if open.is_some() || x.canvas.is_some() { [r.x0, r.y0, r.x1, r.y1].map(f64::from) } else { loose(x.f, r) };
+            let one = crate::layer::one(bitmap, size, |i, free| at([&px, &py][i], free).unwrap_or(0.0), (rx == "repeat", ry == "repeat"), free(area), free(to), to);
+            if let Some((r, part)) = one {
+                let k = self.list.layers.len() as u32;
+                self.list.layers.push(crate::layer::Layer { bitmap: bitmap.clone(), tile: (1, 1), origin: (r.x0, r.y0), repeat: (false, false), color: 0, part: Some(part) });
+                self.cut(line, s);
+                if let Some(open) = open {
+                    self.push(line, open);
+                }
+                self.push(line, Item::Layer { r, at: k });
+                self.close(line, open);
+                return self.uncut(line, s);
+            }
+        }
         let tile = (across.size.ceil().max(1.0) as u32, down.size.ceil().max(1.0) as u32);
         // One item repeats the tiles that touch, with whole sizes. The others are drawn one by one.
         let joined = |r: Run| r.repeat && r.step == r.size && r.size.fract() == 0.0;
@@ -275,11 +335,25 @@ impl Builder<'_> {
             return;
         }
         let repeat = (joined(across), joined(down));
-        self.cut(line, s);
+        // One gradient cuts itself, as in `Builder::gradient`.
+        let own = natural.is_none() && open.is_none() && !s.is_square() && (cols, rows) == ((0, 1), (0, 1));
+        let cut = if own { Shape::square(s.r) } else { s };
+        self.cut(line, cut);
         if let Some(open) = open {
             self.push(line, open);
         }
         let mut paint = None;
+        // One gradient that does not repeat, or that is as large as the area.
+        let ends = (natural.is_none() && open.is_none() && x.canvas.is_none() && (cols, rows) == ((0, 1), (0, 1))).then(|| {
+            let free = loose(x.f, area);
+            let last = |k: usize, r: &str, size, pos| crate::layer::last(at(size, (free[k + 2] - free[k]) as f32), r != "no-repeat", |room| at(pos, room).unwrap_or(0.0), (free[k], free[k + 2]), ([area.x0, area.y0][k], [area.x1, area.y1][k]));
+            (last(0, rx, &sx, &px), last(1, ry, &sy, &py))
+        });
+        // Chrome asks if the clip inside the border fits in the tile before it goes to whole pixels. So a part of a pixel asks for a second tile.
+        let past = natural.is_none() && !mask && matches!(word(&get(Property::BackgroundClip), i), "padding-box" | "content-box" | "fill-box") && {
+            let free = loose(x.f, to);
+            repeat.0 && free[2] - free[0] > f64::from(tile.0) || repeat.1 && free[3] - free[1] > f64::from(tile.1)
+        };
         for row in rows.0..rows.1 {
             for col in cols.0..cols.1 {
                 let edge = |r: Run, k: i64| (r.from + k as f32 * r.step).round() as i32;
@@ -288,12 +362,20 @@ impl Builder<'_> {
                     [Atom::Url(id)] => {
                         let Some(bitmap) = self.doc.css_image(*id) else { continue };
                         let at = self.list.layers.len() as u32;
-                        self.list.layers.push(crate::layer::Layer { bitmap: bitmap.clone(), tile, origin: from, repeat, color: 0 });
+                        self.list.layers.push(crate::layer::Layer { bitmap: bitmap.clone(), tile, origin: from, repeat, color: 0, part: None });
                         self.push(line, Item::Layer { r: to, at });
                     }
                     [Atom::Image(g)] => {
                         let mut one = *paint.get_or_insert_with(|| crate::gradient::Paint::new(g, tile, from, repeat, x.style.color(Property::TextColor), &mut self.list.ramp));
                         one.origin = from;
+                        one.tiled = past;
+                        if let Some(ends) = ends {
+                            one.end(ends);
+                        }
+                        if own {
+                            one.shape = self.list.shapes.len() as u32;
+                            self.list.shapes.push(s);
+                        }
                         let at = self.list.gradients.len() as u32;
                         self.list.gradients.push(one);
                         self.push(line, Item::Gradient { r: to, at });
@@ -302,12 +384,17 @@ impl Builder<'_> {
                 }
             }
         }
+        self.close(line, open);
+        self.uncut(line, cut);
+    }
+
+    /// The end of what `open` started.
+    fn close(&mut self, line: bool, open: Option<Item>) {
         match open {
             Some(Item::PushAttach) => self.push(line, Item::PopAttach),
             Some(_) => self.push(line, Item::PopScroll),
             None => {}
         }
-        self.uncut(line, s);
     }
 
     /// The layers of `mask-*` of the box at the fragment `i`, the bottom one first. `url(#id)` is an SVG `<mask>`.
@@ -318,7 +405,7 @@ impl Builder<'_> {
         let get = |p| each(styles, set.get(p));
         let (clip, mode, op) = (get(Property::MaskClip), get(Property::MaskMode), get(Property::MaskComposite));
         let b = border_box(f);
-        let x = Boxed { f, i, style, b, round: radii(styles, style, b), canvas: None };
+        let x = Boxed { f, i, style, b, round: radii(styles, style, f, b), edge: Bleed::Own, canvas: None };
         let mut out = Vec::new();
         for i in (0..images.len()).rev() {
             let at = self.list.items.len();
@@ -336,7 +423,7 @@ impl Builder<'_> {
             }
             let from = self.list.hidden.len() as u32;
             let s = match word(&clip, i) {
-                "no-clip" => Shape { r: ALL, rad: [0.0; 8] },
+                "no-clip" => Shape::square(ALL),
                 w => named(w, b, style, x.round),
             };
             self.picture_layer(false, set, crate::layer::MASK, &images[i], i, x, s);

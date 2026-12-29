@@ -215,6 +215,18 @@ pub(crate) fn sanitize<'a>(kind: &str, multiple: bool, s: &'a str) -> Cow<'a, st
     }
 }
 
+/// `sanitize` of a slider and of a color input, which always have a value. `get` reads an attribute.
+pub(crate) fn sanitize_look<'a, 'b>(kind: &str, s: &'a str, get: impl Fn(&str) -> Option<&'b str>) -> Cow<'a, str> {
+    if kind == "color" {
+        let good = s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|b| b.is_ascii_hexdigit());
+        return if good { Cow::Owned(s.to_ascii_lowercase()) } else { Cow::Borrowed("#000000") };
+    }
+    // The number of decimals takes out the error of the steps: 3 steps of 0.1 are 0.30000000000000004.
+    let (_, _, v, decimals) = bare_layout::controls::slide(s, get);
+    let v = decimals.map_or(v, |d| format!("{v:.d$}").parse().unwrap_or(v));
+    Cow::Owned((v + 0.0).to_string())
+}
+
 // ------------------------------------------------------------------------------------------ messages
 
 /// Is `s` an absolute URL? A special scheme (not `file`) needs a host and a port that fits; any other scheme needs nothing more.

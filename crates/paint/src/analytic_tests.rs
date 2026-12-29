@@ -1,11 +1,10 @@
 //! The masks of letters against Chrome 159 (`--disable-lcd-text`, no hinting).
 
-use crate::glyf::real_points;
 use crate::glyphs::Glyphs;
 use bare_layout::font::Face;
 
 /// The ink of a black "o" of Noto Sans at 32 px in Chrome. One point of its inner contour is halfway between two control points, but it is
-/// in the font file: `glyf` must find it.
+/// in the font file: it is rounded by itself.
 #[rustfmt::skip]
 const O: [[u8; 17]; 19] = [
     [0, 0, 0, 0, 0, 5, 42, 76, 117, 104, 72, 13, 0, 0, 0, 0, 0],
@@ -51,17 +50,4 @@ fn the_color_changes_the_mask() {
     };
     let (black, white) = (sum(0xff00_0000), sum(0xffff_ffff));
     assert!(black < white, "{black} {white}");
-}
-
-#[test]
-fn a_broken_font_file_gives_fewer_points() {
-    let font = include_bytes!("../../../data/fonts/NotoSans-Regular-subset.ttf");
-    let id = Glyphs::new().glyph(Face::Sans, 'é').1;
-    let mut all = Vec::new();
-    assert!(real_points(font, id, (0, 0), 0, &mut all).is_some());
-    assert!(all.len() > 10, "a glyph of two parts: {all:?}");
-    for len in (0..font.len()).step_by(97) {
-        real_points(&font[..len], id, (0, 0), 0, &mut Vec::new());
-    }
-    assert!(real_points(font, u16::MAX, (0, 0), 0, &mut Vec::new()).is_none());
 }

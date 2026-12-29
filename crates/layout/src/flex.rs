@@ -23,6 +23,7 @@
 
 use crate::block::{self, Kids, Sides, Space, border_padding, resolve};
 use crate::boxes::{Child, Kind};
+use crate::font::{Parts, share};
 use crate::fragment::{self, Fragment};
 use crate::{Cx, inline, intrinsic, memo};
 use bare_css::cascade::ComputedStyle;
@@ -61,6 +62,8 @@ struct Item {
     align: K,
     /// The content box size in the cross axis of a column item (its width).
     width: f32,
+    /// A picture in a row.
+    picture: bool,
     /// Its layout does not depend on its height: a new height changes only its box.
     rigid: bool,
     /// Its fragments: `cx.out[from..to]`, or `moved` if it was laid out again.
@@ -226,7 +229,8 @@ pub(crate) fn layout(cx: &mut Cx, node: NodeId, space: Space, bp: Sides, (lo, hi
     // Lay out each item at its main size, for its cross size.
     for it in &mut items {
         if row {
-            lay(cx, node, it, space, it.main, None);
+            let tall = if it.picture { block::picture_tall(cx, it.node, it.main, space) } else { None };
+            lay(cx, node, it, space, it.main, tall);
         } else if (it.main - (it.cross - it.bp_main)).abs() > 0.01 {
             // A column item was laid out for its content height. Its final height differs.
             resize(cx, node, it, space, it.width, it.main, it.bp_main);
@@ -261,20 +265,23 @@ pub(crate) fn layout(cx: &mut Cx, node: NodeId, space: Space, bp: Sides, (lo, hi
     let n = lines.len();
     let total = sum(&lines, cross_gap, |l| l.cross);
     let free = if single { 0.0 } else { cross_size.map_or(0.0, |c| c - total) };
-    let (mut offset, mut between) = (0.0, cross_gap);
+    let (mut offset, mut between) = (0.0, f64::from(cross_gap));
+    let mut parts = Parts::default();
     match align_content {
         K::Normal | K::Stretch | K::LastBaseline if free > 0.0 => {
+            let each = f64::from(free) / n as f64;
             for line in &mut lines {
-                line.cross += free / n as f32;
+                line.cross += parts.near(each);
             }
         }
         k => (offset, between) = distribute(k, free, n, wrap_reverse, cross_gap),
     }
+    let (mut content_cross, mut parts) = (0.0, Parts::default());
     for line in &mut lines {
         line.at = offset;
-        offset += line.cross + between;
+        content_cross = offset + line.cross;
+        offset = content_cross + parts.near(between);
     }
-    let content_cross = if lines.is_empty() { 0.0 } else { offset - between };
     let container_cross = cross_size.unwrap_or(content_cross);
 
     // Stretch, then place each item in its line.
@@ -282,21 +289,23 @@ pub(crate) fn layout(cx: &mut Cx, node: NodeId, space: Space, bp: Sides, (lo, hi
         let free = main_size - sum(&items[line.start..line.end], main_gap, |it| it.outer(it.main));
         let autos = items[line.start..line.end].iter().map(|it| it.margins[..2].iter().filter(|m| m.is_none()).count()).sum::<usize>();
         let (mut x, between) = if autos > 0 && free > 0.0 {
+            let mut parts = Parts::default();
             for it in &mut items[line.start..line.end] {
                 for m in 0..2 {
                     if it.margins[m].is_none() {
-                        it.margins[m] = Some(free / autos as f32);
+                        it.margins[m] = Some(parts.near(f64::from(free) / autos as f64));
                     }
                 }
             }
-            (0.0, main_gap)
+            (0.0, f64::from(main_gap))
         } else {
             distribute(justify, free, line.end - line.start, reverse, main_gap)
         };
+        let mut parts = Parts::default();
         for it in &mut items[line.start..line.end] {
             let size = it.outer(it.main);
             it.at.0 = if reverse { main_size - x - size } else { x };
-            x += size + between;
+            x += size + parts.near(between);
             if row && it.last.is_none() && it.align == K::Stretch && it.margins[2].is_some() && it.margins[3].is_some() && cx.tree.style(it.node).get(P::Height) == Value::Keyword(K::Auto) {
                 let style = cx.tree.style(it.node);
                 let tall = stretched(cx, style, line.cross - it.margin(2) - it.margin(3) - it.bp_cross, space, border_box_of(style), it.bp_cross);
@@ -323,11 +332,11 @@ pub(crate) fn layout(cx: &mut Cx, node: NodeId, space: Space, bp: Sides, (lo, hi
                 if wrap_reverse { free - top } else { top }
             } else {
                 match (it.margins[2], it.margins[3]) {
-                    (None, None) => free.max(0.0) / 2.0,
+                    (None, None) => share(free.max(0.0), 2.0),
                     (None, Some(_)) => free.max(0.0),
                     (Some(_), None) => 0.0,
                     _ => match it.align {
-                        K::Center => free / 2.0,
+                        K::Center => share(free, 2.0),
                         K::FlexEnd => free,
                         K::End | K::SelfEnd if !wrap_reverse => free,
                         K::Start | K::SelfStart if wrap_reverse => free,
@@ -417,18 +426,19 @@ fn sum<T>(list: &[T], gap: f32, size: impl Fn(&T) -> f32) -> f32 {
 
 /// `justify-content` or `align-content`: where the first item (or line) starts, and the space between two of them, for
 /// `free` space and `n` of them. `reverse`: the main axis goes the other way, so `start` and `end` (of the page) swap.
-fn distribute(k: K, free: f32, n: usize, reverse: bool, gap: f32) -> (f32, f32) {
-    let n = n.max(1) as f32;
+/// The space between two is exact: it goes through `font::Parts`.
+fn distribute(k: K, free: f32, n: usize, reverse: bool, gap: f32) -> (f32, f64) {
+    let (n, room, gap) = (n.max(1) as f32, f64::from(free), f64::from(gap));
     match k {
         K::FlexEnd => (free, gap),
         K::End | K::Right if !reverse => (free, gap),
         K::Start | K::Left if reverse => (free, gap),
-        K::Center => (free / 2.0, gap),
-        K::SpaceBetween if free > 0.0 && n > 1.0 => (0.0, gap + free / (n - 1.0)),
+        K::Center => (share(free, 2.0), gap),
+        K::SpaceBetween if free > 0.0 && n > 1.0 => (0.0, gap + room / f64::from(n - 1.0)),
         // With no room, or one item, `space-around` and `space-evenly` center.
-        K::SpaceAround | K::SpaceEvenly if free < 0.0 || n == 1.0 => (free / 2.0, gap),
-        K::SpaceAround => (free / n / 2.0, gap + free / n),
-        K::SpaceEvenly => (free / (n + 1.0), gap + free / (n + 1.0)),
+        K::SpaceAround | K::SpaceEvenly if free < 0.0 || n == 1.0 => (share(free, 2.0), gap),
+        K::SpaceAround => (share(free, 2.0 * n), gap + room / f64::from(n)),
+        K::SpaceEvenly => (share(free, n + 1.0), gap + room / f64::from(n + 1.0)),
         _ => (0.0, gap),
     }
 }
@@ -455,14 +465,17 @@ fn flex(items: &mut [Item], size: f32, gap: f32) {
         }
         let scaled: f64 = items.iter().filter(|it| !it.frozen).map(|it| f64::from(it.shrink) * f64::from(it.base)).sum();
         let mut total = 0.0;
+        // The part of each item is on the 1/64 px grid. What the rounding takes or gives goes to the next item, as in Chrome.
+        let mut parts = Parts::default();
+        let mut near = |px| parts.near(px);
         for (it, v) in items.iter_mut().zip(&mut violations) {
             if it.frozen {
                 continue;
             }
             let target = if grow {
-                it.base + (f64::from(rest) * f64::from(it.grow) / factors) as f32
+                it.base + near(f64::from(rest) * f64::from(it.grow) / factors)
             } else if scaled > 0.0 {
-                it.base - (f64::from(rest.abs()) * f64::from(it.shrink) * f64::from(it.base) / scaled) as f32
+                it.base - near(f64::from(rest.abs()) * f64::from(it.shrink) * f64::from(it.base) / scaled)
             } else {
                 it.base
             };
@@ -517,6 +530,7 @@ fn item(cx: &mut Cx, container: NodeId, node: NodeId, last: Option<NodeId>, spac
         content: 0.0,
         align: align_items,
         width: space.width,
+        picture: false,
         rigid: true,
         from: 0,
         to: 0,
@@ -574,8 +588,16 @@ fn item(cx: &mut Cx, container: NodeId, node: NodeId, last: Option<NodeId>, spac
         // it stretches to its line, once the lines are known.
         let cross_auto = it.margins[2].is_none() || it.margins[3].is_none();
         let (w, _, _) = block::widths(cx, node, style, space.width, bpx);
+        let mut tall = None;
         it.width = if auto(P::Width) && (it.align != K::Stretch || cross_auto || wrap) {
-            let (min, max) = intrinsic::sizes(cx, node);
+            // The size of a picture depends on its room.
+            let (min, max) = match block::picture_basis(cx, node, None, (Some(space.width), space.height), block::Through::All) {
+                Some((w, h)) => {
+                    tall = Some((w, h));
+                    (w, w)
+                }
+                None => intrinsic::sizes(cx, node),
+            };
             let room = space.width - it.margin(2) - it.margin(3) - bpx;
             let cb = |v: f32| if border_box { (v - bpx).max(0.0) } else { v };
             let lo = block::wide(cx, node, style.get(P::MinWidth), Some(space.width), space.width).map_or(0.0, cb);
@@ -585,7 +607,9 @@ fn item(cx: &mut Cx, container: NodeId, node: NodeId, last: Option<NodeId>, spac
             w
         };
         let w = it.width;
-        lay(cx, container, &mut it, space, w, None);
+        let tall = tall.filter(|t| t.0 == w).map(|t| t.1);
+        lay(cx, container, &mut it, space, w, tall);
+        it.content = tall.unwrap_or(it.content);
     }
     // The content sizes of a height are its `auto` height: only a width has them.
     let sized = |p, cx: &mut Cx| if row { block::wide(cx, node, style.get(p), main_base, space.width) } else { resolve(cx, style.get(p), main_base) };
@@ -595,13 +619,11 @@ fn item(cx: &mut Cx, container: NodeId, node: NodeId, last: Option<NodeId>, spac
     // The content size: the max-content width of a row item, the height of a column item laid out at its width.
     let mut measured = (!row).then_some((it.content, it.content));
     if row && crate::block::natural(cx, node).is_some() {
+        it.picture = true;
         // A picture that stretches to a height that is known takes its width from it.
         let stretch = it.align == K::Stretch && !wrap && auto(P::Height) && it.margins[2].is_some() && it.margins[3].is_some();
-        let w = match space.height.filter(|_| stretch) {
-            Some(h) => block::picture_width_at(cx, node, (h - it.margin(2) - it.margin(3) - bpy).max(0.0), (Some(space.width), space.height)),
-            None => block::picture_width(cx, node, (Some(space.width), space.height)),
-        };
-        measured = w.map(|w| (w, w));
+        let tall = space.height.filter(|_| stretch).map(|h| (h - it.margin(2) - it.margin(3) - bpy).max(0.0));
+        measured = block::picture_basis(cx, node, tall, (Some(space.width), space.height), block::Through::Own).map(|(w, _)| (w, w));
     }
     let mut measure = |cx: &mut Cx| *measured.get_or_insert_with(|| intrinsic::sizes(cx, node));
     let basis = match style.get(P::FlexBasis) {
@@ -856,7 +878,8 @@ mod tests {
         let html = format!("<div class=f style='justify-content:space-between'>{items}</div>");
         assert!(close(rect(&html, CSS, "c").x, 8.0 + 400.0 - 9.6));
         let html = format!("<div class=f style='justify-content:center'>{items}</div>");
-        assert!(close(rect(&html, CSS, "a").x, 8.0 + (400.0 - 28.8) / 2.0));
+        // (400 - 28.828125) / 2 is cut to 1/64 px.
+        assert_eq!(rect(&html, CSS, "a").x, 8.0 + 185.578125);
         // An auto margin takes the free space before `justify-content` does.
         let html = "<div class=f style='justify-content:center'><p style='margin:0'>a</p><p id=c style='margin:0 0 0 auto'>c</p></div>";
         assert!(close(rect(html, CSS, "c").x, 8.0 + 400.0 - 9.6));

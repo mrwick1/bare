@@ -38,7 +38,7 @@ use crate::breaks::{self, Point, Run};
 use crate::text::Wrap;
 use crate::Cx;
 use crate::block::{self, MAX_DEPTH, Pos, Space, border_padding, clear_sides, resolve};
-use crate::boxes::Kind;
+use crate::boxes::{Kind, Tree};
 use crate::font::{self, Metrics};
 use crate::fragment::{Fragment, Kind as FragmentKind, Rect};
 use crate::intrinsic;
@@ -248,7 +248,11 @@ fn spaced_pieces<const WRAPS: bool>(b: &mut Breaker<'_, '_, WRAPS>, node: NodeId
                 b.commit();
                 b.add_space(node, start, end, metrics.px(width) + font::extra_spaces(metrics.face, width, sp));
             }
-            Piece::Space { start, end, width } => b.add_text(node, start, end, metrics.px(width) + font::extra_spaces(metrics.face, width, sp)),
+            Piece::Space { start, end, width } => {
+                let w = metrics.px(width) + font::extra_spaces(metrics.face, width, sp);
+                b.add_text(node, start, end, w);
+                if ws.collapse { b.glued = Some((node, start, end, w)); }
+            }
             Piece::Tab { at } => {
                 if WRAPS { b.pending_wrap |= wrap != Wrap::Normal; }
                 let stop = font::tab(tree.style(node), &metrics, sp);
@@ -328,6 +332,10 @@ struct Breaker<'c, 'a, const WRAPS: bool> {
     /// The last space on the line, which hangs if the line ends after it: the item, the byte where the space starts,
     /// and its width.
     trail: Option<(usize, u32, f32)>,
+    /// The last space that collapses and does not wrap: its node, its bytes and its width. At the end of a line it goes too.
+    glued: Option<(NodeId, u32, u32, f32)>,
+    /// The last thing in the line is in `white-space: nowrap`: no break before the next atomic box, unless that one is in text that wraps.
+    tied: bool,
     /// The unit that waits for the next break opportunity, and its width.
     pending: Vec<Item>,
     pending_w: f32,
@@ -349,6 +357,16 @@ struct Breaker<'c, 'a, const WRAPS: bool> {
     place: (f32, u32),
     /// The same for the block itself, the "strut": as if each line started with a letter in the block's font.
     strut: (f32, f32),
+    /// Quirks mode: the lines have no strut. Only what is on a line gives it a height.
+    quirks: bool,
+    /// Quirks mode: the last text that gave this line its height, the last text that is in no inline box with its reach, the reach of the block,
+    /// and the last inline box with its reach.
+    told: Option<NodeId>,
+    text: (Option<NodeId>, (f32, f32)),
+    base: Option<(f32, f32)>,
+    read: (Option<NodeId>, (f32, f32)),
+    /// How far the line reached before the space at its end.
+    before_space: (f32, f32),
     /// The top of the line, from the top of the first line.
     y: f32,
     any: bool,
@@ -363,6 +381,8 @@ struct Breaker<'c, 'a, const WRAPS: bool> {
     avail: f32,
     /// Floats that did not fit on the line where they are in the source. They go at the top of the next line.
     deferred: Vec<(NodeId, bool, Atomic)>,
+    /// The list items in the inline boxes that are open: the parent, and the number of its next one.
+    lists: Vec<(NodeId, crate::boxes::Counter)>,
     /// Out-of-flow boxes that were blocks before: their static position is at the start of the next line.
     statics: Vec<NodeId>,
     /// The static positions on this line of out-of-flow boxes that were inline: `text-align` moves them with the line.
@@ -384,6 +404,9 @@ fn reach_of(m: &Metrics, line_height: f32) -> (f32, f32) {
     (m.ascent + up, m.descent + leading - up)
 }
 
+/// The reach of a line with nothing on it that has a height, in quirks mode.
+const EMPTY: (f32, f32) = (-1e6, -1e6);
+
 /// No `top` or `bottom` box.
 const NONE: u32 = u32::MAX;
 
@@ -398,25 +421,110 @@ enum Align {
 /// The `vertical-align` of an inline box or an atomic inline. `above` and `below`: how far the box reaches above and below
 /// its own baseline, with its half-leading (for an atomic inline: its margin box). The numbers are those of Chrome:
 /// `sub` and `super` use the font size of the parent, `middle` its x-height, `text-top` and `text-bottom` its font.
-fn align(cx: &Cx, node: NodeId, above: f32, below: f32) -> Align {
-    let style = cx.tree.style(node);
+fn align(tree: &Tree, node: NodeId, above: f32, below: f32) -> Align {
+    let style = tree.style(node);
     let v = style.get(Property::VerticalAlign);
     if matches!(v, Value::Keyword(Keyword::Baseline)) {
         return Align::Shift(0.0);
     }
-    let parent = || Metrics::of(cx.tree.style(cx.tree.box_parent(node).expect("an inline box has a parent")));
+    let parent = || Metrics::of(tree.style(tree.box_parent(node).expect("an inline box has a parent")));
     let size = |m: &Metrics| (m.size * 64.0).floor() as i32;
     Align::Shift(match v {
         Value::Keyword(Keyword::Top) => return Align::Top,
         Value::Keyword(Keyword::Bottom) => return Align::Bottom,
         Value::Keyword(Keyword::Sub) => -((size(&parent()) / 5 + 64) as f32 / 64.0),
         Value::Keyword(Keyword::Super) => (size(&parent()) / 3 + 64) as f32 / 64.0,
-        Value::Keyword(Keyword::Middle) => parent().half_x_height() - (above - below) / 2.0,
+        Value::Keyword(Keyword::Middle) => parent().half_x_height() - (((above - below) * 64.0) as i32 / 2) as f32 / 64.0,
         Value::Keyword(Keyword::TextTop) => parent().ascent - above,
         Value::Keyword(Keyword::TextBottom) => below - parent().descent,
         // A length, and a percent of the line height of the box itself.
-        Value::Length(_) => font::lu(resolve(cx, v, Some(font::lu(Metrics::of(style).line_height(style)))).unwrap_or(0.0)),
+        Value::Length(l) => {
+            let line = font::lu(Metrics::of(style).line_height(style));
+            let px = match l {
+                Length::Percent(p) => line * p / 100.0,
+                Length::Calc(i) => tree.styles.calc_at(i, line),
+                Length::Px(x) => x,
+                _ => 0.0,
+            };
+            font::share(px.clamp(-block::MAX_PX, block::MAX_PX), 1.0)
+        }
         _ => 0.0,
+    })
+}
+
+/// Keep `Layout::lines` for the texts of a line.
+#[cold]
+#[inline(never)]
+fn note(lines: &mut crate::Lines, line: &[Item], baseline: f32) {
+    let part = baseline - font::floor(baseline);
+    for item in line {
+        if let Item::Text { node, start, .. } = *item {
+            let text = (node.index() as u32, start);
+            if part == 0.0 {
+                lines.remove(&text);
+            } else {
+                lines.insert(text, part);
+            }
+        }
+    }
+}
+
+/// How far below its place in the layout a text is drawn: `top` is that place. Chrome rounds the place of the box around the text, and keeps the
+/// text at its distance from that box (`TextFragmentPainter`). The box is the nearest inline box with a fragment in Chrome (`holds`), or the line.
+/// `line`: the entry of the text in `Layout::lines`.
+#[cold]
+#[inline(never)]
+pub fn snap_raised(tree: &Tree, text: NodeId, top: f32, line: Option<&f32>) -> f32 {
+    // From the box to the text, up to whole pixels.
+    let mut down = 0.0;
+    let (mut at, mut child) = (tree.box_parent(text), None);
+    while let Some(node) = at {
+        if tree.kind(node) != Kind::Inline {
+            down += line.copied().unwrap_or(0.0);
+            break;
+        }
+        let style = tree.style(node);
+        if holds(tree, node, child) {
+            let px = |p| if let Value::Length(Length::Px(x)) = style.get(p) { x.max(0.0) } else { 0.0 };
+            down += px(Property::PaddingTop) + style.px(Property::BorderTopWidth);
+            break;
+        }
+        if !matches!(style.get(Property::VerticalAlign), Value::Keyword(Keyword::Baseline)) {
+            let m = Metrics::of(style);
+            let (above, below) = reach_of(&m, m.line_height(style));
+            // A `top` or `bottom` box starts at a whole pixel of the line.
+            let Align::Shift(up) = align(tree, node, above, below) else { break };
+            down -= up;
+        }
+        (at, child) = (tree.box_parent(node), Some(node));
+    }
+    let around = top - down;
+    font::floor(around + 0.5) - around
+}
+
+/// Has the inline box a fragment in Chrome? It has one when it draws something or has edges, and when a box in it has a margin, another font or
+/// a `vertical-align` (`InlineItemsBuilder`, `ShouldCreateBoxFragmentForChild`). `child`: a box in it that is looked at first.
+fn holds(tree: &Tree, node: NodeId, child: Option<NodeId>) -> bool {
+    let style = tree.style(node);
+    let some = |s: &bare_css::cascade::ComputedStyle, p: &Property| !matches!(s.get(*p), Value::Length(Length::Px(0.0)) | Value::Initial);
+    use Property::*;
+    let margins = [MarginTop, MarginRight, MarginBottom, MarginLeft];
+    if style.color(BackgroundColor).a != 0
+        || [BorderTopWidth, BorderRightWidth, BorderBottomWidth, BorderLeftWidth].iter().any(|&p| style.px(p) != 0.0)
+        || margins.iter().chain(&[PaddingTop, PaddingRight, PaddingBottom, PaddingLeft]).any(|p| some(style, p))
+        || tree.position(node) != Keyword::Static
+        || style.has(groups::BOX) && decorated(style)
+        || matches!(style.get(Opacity), Value::Number(o) if o < 1.0)
+    {
+        return true;
+    }
+    let m = Metrics::of(style);
+    child.into_iter().chain(tree.box_children(node)).filter(|&c| tree.kind(c) == Kind::Inline).any(|c| {
+        let s = tree.style(c);
+        !matches!(s.get(VerticalAlign), Value::Keyword(Keyword::Baseline)) || margins.iter().any(|p| some(s, p)) || {
+            let own = Metrics::of(s);
+            (own.ascent, own.descent) != (m.ascent, m.descent)
+        }
     })
 }
 
@@ -437,7 +545,8 @@ fn inline_box(cx: &Cx, node: NodeId, width: f32) -> Inline {
     let edges = (border.left + padding.left, border.right + padding.right);
     let m = Metrics::of(style);
     let line_height = m.line_height(style);
-    let paint = style.color(Property::BackgroundColor).a != 0 || border.horizontal() + border.vertical() != 0.0 || style.has(groups::BOX) && decorated(style);
+    let paint = style.color(Property::BackgroundColor).a != 0 || border.horizontal() + border.vertical() != 0.0 || matches!(style.get(Property::Opacity), Value::Number(o) if o < 1.0)
+        || style.has(groups::BOX) && decorated(style);
     let parent = cx.tree.box_parent(node).expect("an inline box has a parent");
     let parent_style = cx.tree.style(parent);
     let parent_metrics = Metrics::of(parent_style);
@@ -447,7 +556,7 @@ fn inline_box(cx: &Cx, node: NodeId, width: f32) -> Inline {
     let positioned = cx.tree.position(node) != Keyword::Static;
     // A box with `vertical-align` moves its content: it stays in the line.
     let raised = !matches!(style.get(Property::VerticalAlign), Value::Keyword(Keyword::Baseline));
-    let culled = !paint && flat && same_font && !positioned && !raised && !cx.uncull && !matches!(style.get(Property::Opacity), Value::Number(o) if o < 1.0);
+    let culled = !paint && flat && same_font && !positioned && !raised && !cx.uncull;
     // A culled box has no use for the numbers.
     let (above, below) = if culled { (0.0, 0.0) } else { reach_of(&m, line_height) };
     Inline { margins, edges, above, below, paint, positioned, raised, culled }
@@ -468,18 +577,19 @@ pub fn lines(cx: &mut Cx, block: NodeId, first: NodeId, last: NodeId, (width, he
 const MAX_BALANCED: u32 = 10;
 
 /// `text-wrap: balance`: how much shorter the lines can be with the same number of lines. The lines are made again at each step of a search: at most
-/// `MAX_BALANCED` lines, and only text (a box in the lines would be laid out again).
+/// `MAX_BALANCED` lines, and the boxes in them are not laid out (`Cx::counting`).
 #[cold]
 #[inline(never)]
 fn balance(cx: &mut Cx, block: NodeId, first: NodeId, last: NodeId, width: f32, bfc: (f32, f32)) -> f32 {
     let tree = cx.tree;
     if tree.style(block).pictures().find(Property::TextWrapStyle) != Some(Value::Keyword(Keyword::Balance))
         || !cx.floats.is_empty()
-        || Events::new(&tree, first, last).any(|e| !matches!(e, Event::Text(_) | Event::Open(_) | Event::Close(_) | Event::Break(_)))
+        || Events::new(&tree, first, last).any(|e| !matches!(e, Event::Text(_) | Event::Atomic(_) | Event::Open(_) | Event::Close(_) | Event::Break(_)))
     {
         return 0.0;
     }
     let (marker, at) = (cx.marker.take(), cx.out.len());
+    cx.counting = true;
     let mut count = |narrow: f32| {
         let l = if tree.styles.wrapping() { lines_with::<true>(cx, block, first, last, (width, None), bfc, narrow) } else { lines_with::<false>(cx, block, first, last, (width, None), bfc, narrow) };
         cx.out.truncate(at);
@@ -494,13 +604,15 @@ fn balance(cx: &mut Cx, block: NodeId, first: NodeId, last: NodeId, width: f32, 
             if count(mid) == all { lo = mid } else { hi = mid }
         }
     }
-    cx.marker = marker;
+    (cx.marker, cx.counting) = (marker, false);
     lo
 }
 
 fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last: NodeId, (width, height): (f32, Option<f32>), bfc: (f32, f32), narrow: f32) -> Lines {
     let tree = cx.tree;
-    let strut = reach(cx, block);
+    // In quirks mode a line has no strut, but the lines of a list item have one (Chrome).
+    let quirks = tree.quirks && tree.kind(block) != Kind::ListItem;
+    let strut = if quirks { EMPTY } else { reach(cx, block) };
     let own = tree.style(block);
     let side = |v: Value| match v {
         // `start` is the right edge in an `rtl` block, and `end` the left edge.
@@ -539,6 +651,8 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
         x: 0.0,
         content: false,
         trail: None,
+        glued: None,
+        tied: false,
         pending: Vec::new(),
         pending_w: 0.0,
         pending_wrap: false,
@@ -553,6 +667,12 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
         rooted: 0,
         place: (0.0, NONE),
         strut,
+        quirks,
+        told: None,
+        text: (None, EMPTY),
+        base: None,
+        read: (None, EMPTY),
+        before_space: EMPTY,
         y: 0.0,
         any: false,
         baseline: None,
@@ -561,7 +681,7 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
         bfc,
         left: 0.0,
         avail: width,
-        deferred: Vec::new(),
+        lists: Vec::new(), deferred: Vec::new(),
         statics: Vec::new(),
         line_statics: Vec::new(),
     };
@@ -573,6 +693,7 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
     }
     let mut flow = Flow::new();
     let mut before_text = "";
+    let mut joint = text::Joint::default();
     for event in Events::new(&tree, first, last) {
         match event {
             Event::Text(node) => {
@@ -581,22 +702,29 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
                 let (ws, transform, metrics) = (WhiteSpace::of(style), Transform::of(style), Metrics::of(style));
                 let text = tree.doc.text(span);
                 if tree.split && b.split(node, text, &mut flow) {
+                    joint.cut();
                     continue;
                 }
                 let before_node = std::mem::replace(&mut before_text, text);
-                if !flow.after_space && ws.wrap && text::breaks(before_node, text) {
+                if ws.wrap && (b.tied || !flow.after_space && text::breaks(before_node, text)) {
                     b.commit_before();
+                }
+                b.tied = !ws.wrap;
+                if let Some((kern, _)) = joint.before(text, &metrics, ws, transform, &flow) {
+                    b.kern(kern);
                 }
                 let wrap = if WRAPS { Wrap::of(style, ws) } else { Wrap::Normal };
                 if tree.styles.spaced() {
                     let sp = font::spacing(true, style);
                     if sp != (0.0, 0.0) {
                         spaced_pieces(&mut b, node, text, (ws, transform, metrics), (sp, wrap), &mut flow);
+                        joint.cut();
                         continue;
                     }
                 }
                 if wrap != Wrap::Normal {
                     spaced_pieces(&mut b, node, text, (ws, transform, metrics), ((0.0, 0.0), wrap), &mut flow);
+                    joint.after(text, &metrics, ws, transform, &flow);
                     continue;
                 }
                 let px = metrics.scale();
@@ -611,7 +739,10 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
                             b.commit();
                             b.add_space(node, start, end, px(width));
                         }
-                        Piece::Space { start, end, width } => b.add_text(node, start, end, px(width)),
+                        Piece::Space { start, end, width } => {
+                            b.add_text(node, start, end, px(width));
+                            if ws.collapse { b.glued = Some((node, start, end, px(width))); }
+                        }
                         Piece::Tab { at } => {
                             // The next tab stop: every 8 letters, or `tab-size`.
                             let stop = font::tab(style, &metrics, (0.0, 0.0));
@@ -629,14 +760,23 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
                         }
                     }
                 }
+                joint.after(text, &metrics, ws, transform, &flow);
             }
             Event::Open(node) | Event::Close(node) => {
                 if matches!(event, Event::Open(_)) && tree.is_wbr(node) && WhiteSpace::of(tree.style(node)).wrap {
                     b.commit_before();
+                    joint.cut();
+                }
+                if joint.open() && tree.isolates(node) {
+                    joint.cut();
                 }
                 let info = inline_box(b.cx, node, b.width);
                 if info.culled {
                     continue;
+                }
+                let side = if matches!(event, Event::Open(_)) { (info.edges.0, info.margins.0) } else { (info.edges.1, info.margins.1) };
+                if side != (0.0, 0.0) || info.raised {
+                    joint.cut();
                 }
                 if matches!(event, Event::Open(_)) && b.cx.tree.position(node) == Keyword::Relative {
                     let offset = block::relative_offset(b.cx, tree.style(node), Space { width: b.width, height: None });
@@ -656,16 +796,22 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
                 }
             }
             Event::Atomic(node) => {
-                b.commit();
-                let item = atomic(b.cx, node, b.width, height);
+                joint.cut();
+                // A line breaks before and after the box, but not in text that does not wrap.
+                let wraps = tree.box_parent(node).is_none_or(|p| WhiteSpace::of(tree.style(p)).wrap);
+                if wraps || !b.tied { b.commit(); }
+                b.tied = !wraps;
+                let mut item = atomic(b.cx, node, b.width, height);
+                item.x += b.pending_w;
                 b.pending_w += item.w;
                 b.pending.push(Item::Atomic(Box::new(item)));
                 b.pending_content = true;
-                b.commit();
+                if wraps { b.commit(); }
                 flow.after_space = false;
                 if WRAPS { b.pending_word_start = false; }
             }
             Event::Float(node) => {
+                joint.cut();
                 // Not a break opportunity: the unit that waits stays as it is.
                 let item = atomic(b.cx, node, b.width, height);
                 let left = tree.style(node).get(Property::Float) == Value::Keyword(Keyword::Left);
@@ -677,6 +823,7 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
                 }
             }
             Event::OutOfFlow(node) => {
+                joint.cut();
                 // Its static position (CSS 2.1, 10.3.7). A box that was inline before `position` made it a block sits
                 // where the line is now. One that was a block starts a line of its own: this one if it is still empty.
                 let was_inline = matches!(tree.style(node).get(Property::Display), Value::Keyword(Keyword::Inline | Keyword::InlineBlock | Keyword::InlineFlex | Keyword::InlineGrid));
@@ -691,10 +838,14 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
                 }
             }
             Event::Break(node) => {
+                joint.cut();
                 if b.cx.uncull {
                     b.add_text(node, 0, 1, 0.0);
                 }
                 b.commit();
+                if b.quirks {
+                    b.reach_quirk(node, true);
+                }
                 b.content = true;
                 b.end_line();
                 // A `<br>` with `clear` puts the next line below the floats.
@@ -706,6 +857,7 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
                 if WRAPS { b.pending_word_start = true; }
             }
             Event::Block(node) => {
+                joint.cut();
                 b.commit();
                 b.end_line();
                 b.block_in_inline(node);
@@ -830,7 +982,10 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
         self.pending.push(Item::Atomic(Box::new(Atomic { fragments: vec![fragment], x: self.pending_w, w: before + w + after, h, baseline: m.ascent, margin_left: before, margin_top: 0.0, align: Align::Shift(0.0), shift: 0.0, root: NONE })));
         self.pending_w += before + w + after;
         self.pending_content = true;
-        self.commit();
+        self.tied = !WhiteSpace::of(own).wrap;
+        if !self.tied {
+            self.commit();
+        }
     }
 
     /// The style of the text at `start` on the line that is being made.
@@ -879,7 +1034,12 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
                     self.band();
                 }
             } else {
-                self.add_text(node, r.start, r.end, w);
+                // The letter and the text after it are kerned as in one text.
+                flow.after_space = false;
+                let mut joint = text::Joint::default();
+                joint.after(part, &m, ws, transform, flow);
+                let kern = joint.before(&text[r.end as usize..], &Metrics::of(own), ws, Transform::of(own), flow);
+                self.add_text(node, r.start, r.end, w + kern.map_or(0.0, |k| k.0));
                 // The letters after it stay in an item of their own.
                 self.pending.push(Item::Place { shift: 0.0, root: NONE });
             }
@@ -968,8 +1128,12 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
             *pw += w;
         } else {
             self.mark();
-            self.x = font::lu_up(self.x);
+            self.x = self.grid(self.x);
             self.line.push(Item::Text { node, start, end, x: self.x, w });
+            if self.quirks {
+                self.before_space = (self.above, self.below);
+                self.reach_letters(node);
+            }
         }
         self.trail = Some((self.line.len() - 1, start, w));
         self.x += w;
@@ -1012,7 +1176,17 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
     #[inline(always)]
     fn open_box(&mut self, node: NodeId, x: f32) {
         let info = inline_box(self.cx, node, self.width);
-        let al = if info.raised { align(self.cx, node, info.above, info.below) } else { Align::Shift(0.0) };
+        let al = if info.raised { align(&self.cx.tree, node, info.above, info.below) } else { Align::Shift(0.0) };
+        if self.quirks {
+            // Its text asks for this next. A culled box reaches as far as its parent.
+            if !info.culled {
+                self.read = (Some(node), (info.above, info.below));
+            } else if let Some(base) = self.base && self.cx.tree.box_parent(node) == Some(self.block) {
+                self.read = (Some(node), base);
+            }
+        }
+        // In quirks mode only a box with an edge has a height of its own.
+        let info = if self.quirks && info.edges == (0.0, 0.0) && info.margins == (0.0, 0.0) { Inline { above: EMPTY.0, below: EMPTY.1, ..info } } else { info };
         let (shift, root) = self.open.last().map_or((0.0, NONE), |o| (o.shift, o.root));
         let (shift, root, above, below) = match al {
             Align::Shift(s) => {
@@ -1060,6 +1234,44 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
         }
     }
 
+    /// Quirks mode: the text `node` is on the line. Only its first word tells.
+    #[inline]
+    fn reach_letters(&mut self, node: NodeId) {
+        if self.told != Some(node) {
+            self.told = Some(node);
+            if self.text.0 == Some(node) {
+                (self.above, self.below) = (self.above.max(self.text.1.0), self.below.max(self.text.1.1));
+                return;
+            }
+            self.reach_quirk(node, false);
+            if let Some(base) = self.base && self.cx.tree.box_parent(node) == Some(self.block) {
+                self.text = (Some(node), base);
+            }
+        }
+    }
+
+    /// Quirks mode: the text or the `<br>` `node` gives the line the height of the box that it is in. `end`: a `<br>` or a newline, which counts
+    /// only on a line with nothing else.
+    #[cold]
+    #[inline(never)]
+    fn reach_quirk(&mut self, node: NodeId, end: bool) {
+        let tree = self.cx.tree;
+        if (end || !matches!(tree.doc.data(node), NodeData::Text(_))) && self.above > EMPTY.0 / 2.0 {
+            return;
+        }
+        let Some(parent) = tree.box_parent(node) else { return };
+        let (above, below) = if self.read.0 == Some(parent) {
+            self.read.1
+        } else if parent == self.block {
+            *self.base.get_or_insert_with(|| reach(self.cx, parent))
+        } else {
+            self.read = (Some(parent), reach(self.cx, parent));
+            self.read.1
+        };
+        let (shift, root, line) = self.open.last().map_or((0.0, NONE, true), |o| (o.shift, o.root, o.paint));
+        self.reach_in(root, above, below, shift, line);
+    }
+
     /// An atomic inline goes on the line: where it sits, and how far it reaches.
     #[inline(never)]
     fn place_atomic(&mut self, a: &mut Atomic) {
@@ -1073,6 +1285,24 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
             al => {
                 self.aligned.push(Aligned { bottom: al == Align::Bottom, above, below, shift: 0.0 });
                 a.root = self.aligned.len() as u32 - 1;
+            }
+        }
+    }
+
+    /// The next text is `dx` closer to the last one or farther from it: the last one gets that much wider, and the ends of boxes after it move.
+    #[cold]
+    #[inline(never)]
+    fn kern(&mut self, dx: f32) {
+        if let Some(i) = self.pending.iter().rposition(|i| !matches!(i, Item::Open { .. } | Item::Close { .. })) {
+            let Item::Text { ref mut w, .. } = self.pending[i] else { return };
+            *w += dx;
+            self.pending[i + 1..].iter_mut().for_each(|i| i.shift(dx));
+            self.pending_w += dx;
+        } else if let Some(Item::Text { w, .. }) = self.line.last_mut() {
+            *w += dx;
+            self.x += dx;
+            if let Some(space) = &mut self.trail {
+                space.2 += dx;
             }
         }
     }
@@ -1181,10 +1411,14 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
         if self.pending.is_empty() {
             return;
         }
-        if self.content && self.x + self.pending_w > self.avail + FIT {
+        if self.content && self.x + self.pending_w > self.avail + FIT && self.x + self.pending_w - self.glue() > self.avail + FIT {
             // Too wide, and the line has something on it: this line is done. (A unit that is too wide for an empty line
             // stays, and sticks out: `overflow-wrap: normal`.) `FIT` is for rounding: sums of `f32` are not exact.
-            self.finish();
+            if self.line_statics.is_empty() {
+                self.finish();
+            } else {
+                self.finish_with_statics();
+            }
         }
         // An empty line next to floats, and the unit does not fit: the line goes down below the floats until it fits.
         while !self.content && self.x + self.pending_w > self.avail + FIT && self.avail < self.width {
@@ -1228,10 +1462,13 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
                 *pw += w;
                 continue;
             }
-            if let Item::Text { x, .. } | Item::Open { x, .. } | Item::Close { x, .. } = item {
-                dx = font::lu_up(x + dx) - x;
-            } else if let Item::Atomic(ref a) = item {
-                dx = font::lu_up(a.x + dx) - a.x;
+            let x = match item {
+                Item::Text { x, .. } | Item::Open { x, .. } | Item::Close { x, .. } => Some(x),
+                Item::Atomic(ref a) => Some(a.x),
+                _ => None,
+            };
+            if let Some(x) = x {
+                dx = self.grid(x + dx) - x;
             }
             item.shift(dx);
             match item {
@@ -1257,8 +1494,11 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
                 Item::Atomic(ref mut a) => self.place_atomic(a),
                 Item::Place { ref mut shift, ref mut root } => (*shift, *root) = self.open.last().map_or((0.0, NONE), |o| (o.shift, o.root)),
             }
-            if let Item::Text { node, start, .. } = item {
+            if let Item::Text { node, start, end, .. } = item {
                 self.mark();
+                if self.quirks {
+                    if start == end { self.reach_quirk(node, true) } else { self.reach_letters(node) }
+                }
                 if self.cx.tree.contents || self.cx.tree.split {
                     self.reach_text(node, start);
                 }
@@ -1273,18 +1513,114 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
         if WRAPS { self.pending_wrap = false; }
     }
 
+    /// `finish`, when boxes out of the flow have their static position on the line: one inside the unit that waits goes on with the unit.
+    #[cold]
+    fn finish_with_statics(&mut self) {
+        let unit = self.left + self.x;
+        let (inside, before) = std::mem::take(&mut self.line_statics).into_iter().partition(|&i| self.cx.out[i].rect.x > unit);
+        self.line_statics = before;
+        self.finish();
+        self.line_statics = inside;
+        for &i in &self.line_statics {
+            let r = &mut self.cx.out[i].rect;
+            (r.x, r.y) = (r.x - unit + self.left, self.y);
+        }
+    }
+
+    /// With `line-height: normal`, a letter of another font than the first one of the list reaches as far as that font (Blink,
+    /// `InlineBoxState::AccumulateUsedFonts`).
+    #[cold]
+    #[inline(never)]
+    fn reach_fonts(&mut self) {
+        let tree = self.cx.tree;
+        let mut place = (0.0, NONE);
+        for i in 0..self.line.len() {
+            let (node, start, end) = match self.line[i] {
+                Item::Place { shift, root } => {
+                    place = (shift, root);
+                    continue;
+                }
+                Item::Text { node, start, end, .. } if end > start => (node, start, end),
+                _ => continue,
+            };
+            let style = if tree.split { self.first(node, start) } else { tree.style(node) };
+            if style.get(Property::LineHeight) != Value::Keyword(Keyword::Normal) {
+                continue;
+            }
+            let m = Metrics::of(style);
+            let (Some(chain), NodeData::Text(span)) = (m.face.chain(), *tree.doc.data(node)) else { continue };
+            let text = tree.doc.text(span);
+            let mut far = (f32::MIN, f32::MIN);
+            crate::web::other_lines(chain, &text[start as usize..end as usize], |lines| {
+                let (a, d) = Metrics::of_lines(m.size, lines);
+                far = (far.0.max(a), far.1.max(d));
+            });
+            if far.0 != f32::MIN {
+                self.reach_in(place.1, far.0, far.1, place.0, true);
+            }
+        }
+    }
+
+    /// `at` on the 1/64 px grid, where the last thing on the line ends.
+    #[inline(always)]
+    fn grid(&self, at: f32) -> f32 {
+        if crate::web::any() { self.web_grid(at) } else { font::lu_up(at) }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn web_grid(&self, at: f32) -> f32 {
+        match self.line.last() {
+            Some(&Item::Text { node, start, end, x, w }) if (x + w - at).abs() < 0.01 => text::end_of(&self.cx.tree, node, (start, end), x, w),
+            _ => font::lu_up(at),
+        }
+    }
+
+    /// The end of the text item `i` of the line on the grid, with the space from the byte `space` on, `gap` wide, and without it. When no box and
+    /// nothing else ends after the space, nobody asks for the first.
+    #[cold]
+    #[inline(never)]
+    fn web_trail(&self, i: usize, space: u32, gap: f32) -> (f32, f32) {
+        let Item::Text { node, start, end, x, w } = self.line[i] else { unreachable!("the item is text") };
+        let to = |end, w| text::end_of(&self.cx.tree, node, (start, end), x, w);
+        let edge = to(space, w - gap);
+        (if self.segments.is_empty() && self.x == x + w { edge } else { to(end, w) }, edge)
+    }
+
+    /// The width of the space at the end of the unit that waits, when it goes at the end of a line (`glued`).
+    #[cold]
+    fn glue(&self) -> f32 {
+        match (self.glued, self.pending.iter().rfind(|i| matches!(i, Item::Text { .. } | Item::Atomic(_)))) {
+            (Some((node, _, end, w)), Some(Item::Text { node: n, end: e, .. })) if *n == node && *e == end => w,
+            _ => 0.0,
+        }
+    }
+
     /// The line is done: find its height and baseline, write its fragments, and start the next line.
     fn finish(&mut self) {
+        let web = crate::web::any();
+        if let (Some((node, start, end, w)), None) = (self.glued, self.trail)
+            && let Some(i) = self.line.iter().rposition(|i| matches!(i, Item::Text { .. } | Item::Atomic(_)))
+            && matches!(self.line[i], Item::Text { node: n, end: e, .. } if n == node && e == end)
+        {
+            self.trail = Some((i, start, w));
+        }
         // The space at the end hangs: it is not shown, and `text-align` does not count it.
         if let Some((i, start, w)) = self.trail.take()
-            && let Some(Item::Text { end, w: tw, x, .. }) = self.line.get_mut(i)
+            && matches!(self.line.get(i), Some(Item::Text { .. }))
         {
+            // A space that is alone in its item gave the line the height of its box.
+            if self.quirks && matches!(self.line.get(i), Some(Item::Text { start: s, .. }) if *s == start) {
+                (self.above, self.below) = self.before_space;
+            }
+            let ends = if web { Some(self.web_trail(i, start, w)) } else { None };
+            let Some(Item::Text { end, w: tw, x, .. }) = self.line.get_mut(i) else { unreachable!("the item is text") };
             *end = start;
             *tw -= w;
             let x0 = *x + *tw;
-            let edge = font::lu_up(x0);
+            let edge = ends.map_or_else(|| font::lu_up(x0), |e| e.1);
             // The boxes that end after the space end before it, by as much as the text is shorter now.
-            let by = font::lu_up(x0 + w) - edge;
+            let by = ends.map_or_else(|| font::lu_up(x0 + w), |e| e.0) - edge;
             for seg in &mut self.segments {
                 if seg.3 >= x0 + w - FIT {
                     seg.3 -= by;
@@ -1293,9 +1629,12 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
             // The space is the last thing on the line, or edges of boxes come after it.
             self.x = if self.x == x0 + w { edge } else { self.x - by };
         } else {
-            self.x = font::lu_up(self.x);
+            self.x = if web { self.web_grid(self.x) } else { font::lu_up(self.x) };
         }
         if self.content {
+            if web {
+                self.reach_fonts();
+            }
             self.write();
             self.fresh = self.last && self.indent.as_ref().is_some_and(|i| i.each);
         }
@@ -1311,8 +1650,9 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
         }
         self.aligned.clear();
         self.place = (0.0, NONE);
+        self.told = None;
         if self.rooted == 0 {
-            let (a, b) = self.open.last().map_or((0.0, 0.0), |o| (o.above, o.below));
+            let (a, b) = self.open.last().map_or(self.strut, |o| (o.above, o.below));
             self.above = self.strut.0.max(a);
             self.below = self.strut.1.max(b);
         } else {
@@ -1354,7 +1694,7 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
 
     /// The room for the line at `y`, next to the floats.
     fn band(&mut self) {
-        let h = self.strut.0 + self.strut.1;
+        let h = (self.strut.0 + self.strut.1).max(0.0);
         let (l, r) = self.cx.floats.line_band(self.bfc.1 + self.y, h, self.bfc.0, self.bfc.0 + self.width);
         self.left = l - self.bfc.0;
         self.avail = r - l;
@@ -1397,6 +1737,14 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
             self.segments.push((o.order, o.node, o.x0, line_end, o.shift, o.root));
         }
         self.segments.sort_unstable_by_key(|s| s.0);
+        if self.quirks {
+            // Nothing on it has a height: the line has none.
+            for (above, below) in std::iter::once((&mut self.above, &mut self.below)).chain(self.aligned.iter_mut().map(|a| (&mut a.above, &mut a.below))) {
+                if *above < EMPTY.0 / 2.0 {
+                    (*above, *below) = (0.0, 0.0);
+                }
+            }
+        }
         let (mut above, mut below) = (self.above, self.below);
         // The `top` and `bottom` boxes go last, the tallest first: the line grows below the baseline for a `top` box and
         // above it for a `bottom` box, as in Chrome. The boxes do not change the baseline for the others.
@@ -1456,6 +1804,9 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
         }
         let shifted = !self.cx.rel.is_empty();
         let mut line = std::mem::take(&mut self.line);
+        if baseline != baseline as i32 as f32 || !self.cx.lines.is_empty() {
+            note(&mut self.cx.lines, &line, baseline);
+        }
         for item in line.drain(..) {
             match item {
                 Item::Place { shift, root } => lift = at_root(root) - shift,
@@ -1470,13 +1821,14 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
                         end: at + 1,
                     });
                 }
-                Item::Atomic(a) => {
+                Item::Atomic(a) if !a.fragments.is_empty() => {
                     let Atomic { mut fragments, x, baseline: b, margin_left, margin_top, shift, root, .. } = *a;
                     let base = self.cx.out.len() as u32;
                     for f in &mut fragments {
                         f.end += base;
                     }
-                    let (rx, ry) = moved(self.cx, self.block, tree.box_parent(fragments[0].node).expect("an inline-block has a parent"));
+                    // A marker is of the block itself: no inline box around it moves it.
+                    let (rx, ry) = if fragments[0].node == self.block { (0.0, 0.0) } else { moved(self.cx, self.block, tree.box_parent(fragments[0].node).expect("an inline-block has a parent")) };
                     fragments[0].rect.x = dx + x + margin_left + rx;
                     fragments[0].rect.y = y + at_root(root) - shift - b + margin_top + ry;
                     self.cx.out.append(&mut fragments);
@@ -1499,11 +1851,28 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
         self.count += 1;
     }
 
+    /// The number of a list item inside an inline box. The items of one parent come in order.
+    #[cold]
+    #[inline(never)]
+    fn number(&mut self, item: NodeId) {
+        let tree = self.cx.tree;
+        let parent = tree.box_parent(item).expect("a list item has a parent");
+        match self.lists.iter().rposition(|l| l.0 == parent) {
+            Some(i) => self.lists.truncate(i + 1),
+            None => self.lists.push((parent, tree.counter(parent))),
+        }
+        let counter = &mut self.lists.last_mut().expect("just added").1;
+        self.cx.number = tree.list_number(counter, item);
+    }
+
     /// A block inside an inline box: it goes under the line before, as wide as the lines, and the next line goes under it.
     /// (CSS 2.1 splits the inline box in two around it. Chrome since 2022 keeps the block in the line content, as here.)
     fn block_in_inline(&mut self, node: NodeId) {
         if self.cx.depth >= MAX_DEPTH {
             return;
+        }
+        if self.cx.tree.kind(node) == Kind::ListItem {
+            self.number(node);
         }
         let from = self.cx.out.len();
         self.cx.depth += 1;
@@ -1526,6 +1895,7 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
 /// Lay out an atomic inline (`inline-block`) for a line `cb` pixels wide. With `width: auto` it is as wide as its content,
 /// but not wider than the line: "shrink to fit" (CSS 2.1, 10.3.9).
 fn atomic(cx: &mut Cx, node: NodeId, cb: f32, height: Option<f32>) -> Atomic {
+    let counting = std::mem::take(&mut cx.counting);
     let style = cx.tree.style(node);
     let (border, padding) = border_padding(cx, style, cb);
     let bp = border.horizontal() + padding.horizontal();
@@ -1546,11 +1916,15 @@ fn atomic(cx: &mut Cx, node: NodeId, cb: f32, height: Option<f32>) -> Atomic {
     } else {
         w
     };
+    if counting {
+        cx.counting = true;
+        return Atomic { fragments: Vec::new(), x: 0.0, w: ml + width + bp + mr, h: 0.0, baseline: 0.0, margin_left: ml, margin_top: 0.0, align: Align::Shift(0.0), shift: 0.0, root: NONE };
+    }
     // Lay it out on its own list, so that its fragments can go in after the inline boxes of the line.
     let list = cx.spare.pop().unwrap_or_default();
     let saved = std::mem::replace(&mut cx.out, list);
-    let marker = cx.marker.take();
-    // A marker of a list item around this inline-block goes on the line, not inside the inline-block.
+    // A marker of a list item around this inline-block goes on the line, not inside the inline-block, and it keeps its number.
+    let (marker, number) = (cx.marker.take(), cx.number);
     let done = if cx.depth < MAX_DEPTH {
         cx.depth += 1;
         let done = block::sized(cx, node, Space { width: cb, height }, Some((width, ml, mr)), None, Pos::default());
@@ -1559,7 +1933,7 @@ fn atomic(cx: &mut Cx, node: NodeId, cb: f32, height: Option<f32>) -> Atomic {
     } else {
         block::sized(cx, node, Space { width: 0.0, height: Some(0.0) }, Some((0.0, 0.0, 0.0)), None, Pos::default())
     };
-    cx.marker = marker;
+    (cx.marker, cx.number) = (marker, number);
     let fragments = std::mem::replace(&mut cx.out, saved);
     let h = done.margin_top + done.height + done.margin_bottom;
     // The baseline is the last line inside. With no line, or in a scroll container, the bottom of the margin box (CSS 2.1,
@@ -1576,7 +1950,7 @@ fn atomic(cx: &mut Cx, node: NodeId, cb: f32, height: Option<f32>) -> Atomic {
     };
     // The width can grow by a scrollbar in layout: the fragment has the final one.
     let width = fragments[done.fragment].rect.w - bp;
-    let align = if matches!(style.get(Property::VerticalAlign), Value::Keyword(Keyword::Baseline)) { Align::Shift(0.0) } else { align(cx, node, baseline, h - baseline) };
+    let align = if matches!(style.get(Property::VerticalAlign), Value::Keyword(Keyword::Baseline)) { Align::Shift(0.0) } else { align(&cx.tree, node, baseline, h - baseline) };
     Atomic { fragments, x: 0.0, w: ml + width + bp + mr, h, baseline, margin_left: ml, margin_top: done.margin_top, align, shift: 0.0, root: NONE }
 }
 
@@ -1595,6 +1969,21 @@ fn moved(cx: &Cx, block: NodeId, mut node: NodeId) -> (f32, f32) {
         node = parent;
     }
     (x, y)
+}
+
+/// The room of the marker inside `item`, for its intrinsic widths, when `first` is its first content. A marker with a number is not counted: the
+/// number is not known here.
+#[cold]
+pub fn inside_room(cx: &Cx, item: NodeId, first: NodeId) -> Option<f32> {
+    let own = cx.tree.style(item);
+    let inside = own.has(groups::LIST) && own.pictures().find(Property::ListStylePosition) == Some(Value::Keyword(Keyword::Inside));
+    if !inside || cx.tree.kind(item) != crate::boxes::Kind::ListItem || cx.tree.doc.children(item).next() != Some(first) {
+        return None;
+    }
+    if crate::boxes::Symbol::of(&cx.tree, item).is_none() && crate::boxes::marker_image(&cx.tree, own).is_none() {
+        return None;
+    }
+    marker_size(cx, item, 0).map(|(w, _, (before, after), _)| before + w + after)
 }
 
 /// How wide the marker of a list item is, how far its left edge is from the text when it is outside, the room before and after it when it is

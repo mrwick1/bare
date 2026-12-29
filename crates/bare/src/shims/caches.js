@@ -44,7 +44,7 @@
     o = o || {};
     return [!!o.ignoreSearch, !!o.ignoreMethod, !!o.ignoreVary];
   }
-  function found(name, r, o, first) {
+  function found(name, r, o, first, noBodies) {
     var q =
         r === undefined ? { url: null, method: "GET", headers: "" } : req(r),
       p = opts(o);
@@ -58,6 +58,7 @@
       p[1],
       p[2],
       first,
+      !!noBodies,
     );
   }
   // A new `Response` for a stored entry. A status that `Response` refuses comes back as 200.
@@ -199,7 +200,7 @@
     },
     keys: function (r, o) {
       try {
-        return Promise.resolve(found(st(this).name, r, o, false).map(request));
+        return Promise.resolve(found(st(this).name, r, o, false, true).map(request));
       } catch (x) {
         return Promise.reject(x);
       }

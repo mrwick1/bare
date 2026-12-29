@@ -3,7 +3,7 @@
 
 use super::effects::{atoms, width_of};
 use super::*;
-use crate::effect::Effect;
+use crate::analytic::Pt;
 use bare_css::cascade::Pictures;
 use bare_css::rare::Atom;
 
@@ -21,6 +21,8 @@ enum Edge {
     Out,
     Third,
     Half,
+    /// `Half` of a round frame, which Chrome rounds the other way.
+    HalfRound,
     Thirds,
     In,
 }
@@ -32,6 +34,7 @@ impl Edge {
             Edge::Out => 0,
             Edge::Third => third,
             Edge::Half => (w + 1) / 2,
+            Edge::HalfRound => w / 2,
             Edge::Thirds => w - third,
             Edge::In => w,
         }
@@ -53,10 +56,21 @@ fn relief(c: u32, dark: bool) -> u32 {
     match (dark, black) {
         (true, true) => light(c),
         (false, true) => light(light(c)),
+        // A color that is light already stays as it is (Chrome 159, measured on 60 colors).
+        (false, false) if luminance(c) > 0.831 => c,
         (false, false) => light(c),
         (true, false) if c & 0xff_ffff == 0xff_ffff => c & 0xff00_0000 | 0xab_abab,
         (true, false) => times(c, ((top(c) - 0.33) / top(c)).max(0.0)),
     }
+}
+
+/// The relative luminance (WCAG 2).
+fn luminance(c: u32) -> f32 {
+    let of = |k: u32| {
+        let v = (c >> k & 255) as f32 / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * of(16) + 0.7152 * of(8) + 0.0722 * of(0)
 }
 
 /// The bands of a side, the outer first. `first`: the top or the left side.
@@ -68,19 +82,57 @@ fn bands(s: Side, first: bool) -> [Option<(Edge, Edge, u32)>; 2] {
     let (dark, light) = (relief(s.color, first), relief(s.color, !first));
     match s.style {
         Keyword::Double if s.w >= 3 => [Some((Out, Third, s.color)), Some((Thirds, In, s.color))],
-        Keyword::Groove if s.w >= 2 => [Some((Out, Half, dark)), Some((Half, In, light))],
-        Keyword::Ridge if s.w >= 2 => [Some((Out, Half, light)), Some((Half, In, dark))],
-        Keyword::Inset | Keyword::Groove => [Some((Out, In, dark)), None],
-        Keyword::Outset | Keyword::Ridge => [Some((Out, In, light)), None],
+        Keyword::Groove => [Some((Out, Half, dark)), Some((Half, In, light))],
+        Keyword::Ridge => [Some((Out, Half, light)), Some((Half, In, dark))],
+        Keyword::Inset => [Some((Out, In, dark)), None],
+        Keyword::Outset => [Some((Out, In, light)), None],
         _ => [Some((Out, In, s.color)), None],
     }
 }
 
 impl Builder<'_> {
     fn quad(&mut self, line: bool, p: [(f32, f32); 4], color: u32) {
-        let at = self.list.points.len() as u32;
-        self.list.points.extend(p);
-        self.push(line, Item::Poly { at, n: 4, color, evenodd: false });
+        let first = self.list.segs.len();
+        self.list.segs.extend((0..4).filter(|&k| p[k] != p[(k + 1) % 4]).map(|k| Seg::Line(p[k], p[(k + 1) % 4])));
+        self.filled(line, first, color, true);
+    }
+
+    /// The square frame of `sides` that are all solid, in the order of Chrome: a side that comes later covers the corner that it shares with this one, so
+    /// only the later one has a miter there, with soft edges. The see-through sides go first. False (nothing drawn): Chrome needs a layer, or a side
+    /// is not solid.
+    fn solid_sides(&mut self, line: bool, b: IRect, sides: &[Side; 4]) -> bool {
+        let seen = |i: usize| sides[i].w > 0 && sides[i].color >> 24 != 0;
+        let faint = |i: usize| seen(i) && sides[i].color >> 24 != 255;
+        if (0..4).any(|i| seen(i) && sides[i].style != Keyword::Solid || faint(i) && faint((i + 1) % 4)) || (0..2).any(|i| faint(i) && faint(i + 2) && sides[i].color >> 24 != sides[i + 2].color >> 24) {
+            return false;
+        }
+        let order = [0, 2, 1, 3];
+        let mut done = [0, 1, 2, 3].map(|i| !seen(i));
+        for i in order.into_iter().filter(|&i| faint(i)).chain(order.into_iter().filter(|&i| seen(i) && !faint(i))) {
+            // How far the miter goes in from each end of the inner edge.
+            let [a, z] = if i % 2 == 0 { [3, 1] } else { [0, 2] }.map(|j| if done[j] && sides[j].color != sides[i].color { sides[j].w } else { 0 });
+            done[i] = true;
+            let w = sides[i].w;
+            let r = match i {
+                0 => IRect { y1: b.y0 + w, ..b },
+                1 => IRect { x0: b.x1 - w, ..b },
+                2 => IRect { y0: b.y1 - w, ..b },
+                _ => IRect { x1: b.x0 + w, ..b },
+            };
+            if a == 0 && z == 0 {
+                self.rect(line, r, sides[i].color);
+                continue;
+            }
+            // The points of `DrawSolidBoxSide`, from its first one on.
+            let p = match i {
+                0 => [(r.x0, r.y0), (r.x0 + a, r.y1), (r.x1 - z, r.y1), (r.x1, r.y0)],
+                1 => [(r.x0, r.y0 + a), (r.x0, r.y1 - z), (r.x1, r.y1), (r.x1, r.y0)],
+                2 => [(r.x0 + a, r.y0), (r.x0, r.y1), (r.x1, r.y1), (r.x1 - z, r.y0)],
+                _ => [(r.x0, r.y0), (r.x0, r.y1), (r.x1, r.y1 - z), (r.x1, r.y0 + a)],
+            };
+            self.quad(line, p.map(|(x, y)| (x as f32, y as f32)), sides[i].color);
+        }
+        true
     }
 
     /// The frame inside the box `b`: the top, right, bottom and left side.
@@ -93,15 +145,25 @@ impl Builder<'_> {
         sides[3].w = sides[3].w.min(w);
         sides[1].w = sides[1].w.min(w - sides[3].w);
         let widths = sides.map(|s| s.w);
+        for s in sides.iter_mut().filter(|s| s.w == 1 && matches!(s.style, Keyword::Groove | Keyword::Ridge)) {
+            s.style = Keyword::Solid;
+        }
         let dashed = |s: Side| matches!(s.style, Keyword::Dashed | Keyword::Dotted);
         if let Some(outer) = round && dashed(sides[0]) && sides.iter().all(|s| *s == sides[0]) && widths[0] > 0 && self.round_dashes(line, outer, widths[0], sides[0].color, sides[0].style == Keyword::Dotted) {
             return;
         }
+        if round.is_none() && self.solid_sides(line, b, &sides) {
+            return;
+        }
         let all: [[Option<(Edge, Edge, u32)>; 2]; 4] = std::array::from_fn(|i| bands(sides[i], i == 0 || i == 3));
-        let shape = round.unwrap_or(Shape { r: b, rad: [0.0; 8] });
+        let shape = round.unwrap_or(Shape::square(b));
         let inset = |e: Edge| shape.inset(e.at(widths[0]), e.at(widths[1]), e.at(widths[2]), e.at(widths[3]));
         for k in 0..2 {
             let band = |i: usize| all[i][k].filter(|_| !dashed(sides[i]));
+            // `frame_round` draws both bands of a side at once.
+            if k == 1 && round.is_some() && band(0).is_none_or(|b| (1..4).any(|i| band(i) != Some(b))) {
+                break;
+            }
             // Four sides in one color: one ring.
             if round.is_some() && let Some((from, to, color)) = band(0) && (1..4).all(|i| band(i) == band(0)) {
                 let at = self.list.shapes.len() as u32;
@@ -109,13 +171,45 @@ impl Builder<'_> {
                 self.push(line, Item::Ring { shape: at, color });
                 continue;
             }
+            if round.is_some() {
+                let seen = |j: usize| sides[j].w > 0 && sides[j].color >> 24 != 0;
+                let relief = |i: usize| matches!(sides[i].style, Keyword::Inset | Keyword::Outset | Keyword::Groove | Keyword::Ridge);
+                // A clear side that has a width is not like the others.
+                let one = (0..4).filter(|&j| sides[j].w > 0).all(|j| seen(j) && (0..4).all(|o| !seen(o) || sides[o].color == sides[j].color && sides[o].style == sides[j].style));
+                let inner = inset(Edge::In);
+                for (n, i) in [0, 2, 1, 3].into_iter().enumerate() {
+                    // The light sides meet the dark ones at the top right and at the bottom left.
+                    let same = [(i + 3) % 4, (i + 1) % 4].map(|j| seen(j) && sides[j].color == sides[i].color && !(relief(i) && i / 2 == j / 2));
+                    for (from, to, color) in all[i].into_iter().flatten().filter(|_| !dashed(sides[i])) {
+                        if (from, to) == (Edge::Out, Edge::In)
+                            && [2 * i, 2 * ((i + 1) % 4)].iter().all(|&k| inner.rad[k] == 0.0 || inner.rad[k + 1] == 0.0)
+                            && let Some(p) = straight(shape.r, widths, i, |j, k| {
+                                let later = [2, 1, 3][n..].contains(&j) && !dashed(sides[j]) && sides[j].style != Keyword::Double;
+                                if !seen(j) || later { Some(false) } else { (!same[k]).then_some(true).or((sides[j].style == sides[i].style).then_some(false)) }
+                            })
+                        {
+                            let at = self.list.points.len() as u32;
+                            self.list.points.extend(p);
+                            self.list.points.extend([p[3]; 8]);
+                            self.list.points.push((i as f32, 4.0));
+                            let of = self.list.shapes.len() as u32;
+                            self.list.shapes.extend([shape, inner]);
+                            self.push(line, Item::Side { shape: of, at, color });
+                            continue;
+                        }
+                        // The outer band of a groove goes on under the inner one.
+                        let to = if relief(i) { Edge::In } else { to };
+                        let from = if from == Edge::Half { Edge::HalfRound } else { from };
+                        // Solid sides in one color meet without a seam: each pixel is of one of them only.
+                        let side = if one && sides[i].style == Keyword::Solid { i + 4 } else { i };
+                        self.round_side(line, side, (inset(from), inset(to)), (shape, inset(Edge::In)), same, !one || relief(i), color);
+                    }
+                }
+                continue;
+            }
             // The left and the right side go first, so that the others cover the corners that they share.
             for i in [3, 1, 0, 2] {
                 let Some((from, to, color)) = band(i) else { continue };
-                if round.is_some() {
-                    self.round_side(line, i, (inset(from), inset(to)), widths, shape.r, color);
-                    continue;
-                }
                 let (o, n) = (inset(from).r, inset(to).r);
                 let f = |x: i32, y: i32| (x as f32, y as f32);
                 // Does the side at this end cover the corner? Then this one runs to the corner square.
@@ -150,28 +244,24 @@ impl Builder<'_> {
         }
     }
 
-    /// Side `i` of a round frame: the ring between two shapes, cut by the lines from the corners.
-    fn round_side(&mut self, line: bool, i: usize, (outer, inner): (Shape, Shape), widths: [i32; 4], b: IRect, color: u32) {
-        let [t, r, bo, l] = widths.map(|w| w as f32);
-        let (w, h) = ((b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32);
-        // The line of a corner goes on past the inner corner, until it meets the line of the next one: a round inner edge reaches into the box.
-        let across = if l + r > 0.0 { w / (l + r) } else { f32::MAX };
-        let down = if t + bo > 0.0 { h / (t + bo) } else { f32::MAX };
-        let k = across.min(down).min(1e4);
-        let (x0, y0, x1, y1) = (b.x0 as f32, b.y0 as f32, b.x1 as f32, b.y1 as f32);
-        let p = match i {
-            0 => [(x0, y0), (x1, y0), (x1 - k * r, y0 + k * t), (x0 + k * l, y0 + k * t)],
-            1 => [(x1, y0), (x1, y1), (x1 - k * r, y1 - k * bo), (x1 - k * r, y0 + k * t)],
-            2 => [(x1, y1), (x0, y1), (x0 + k * l, y1 - k * bo), (x1 - k * r, y1 - k * bo)],
-            _ => [(x0, y1), (x0, y0), (x0 + k * l, y0 + k * t), (x0 + k * l, y1 - k * bo)],
-        };
-        let at = if line { self.list.lines.len() } else { self.list.items.len() };
-        let from = self.list.points.len() as u32;
-        self.list.points.extend(p);
+    /// Side `i` of a round frame: the ring between two shapes, with the half of each corner cut off that is of the next side (`ClipBorderSidePolygonFromCorners`).
+    /// `full`: the outer and the inner edge of the whole frame. `same`: the side at the first and at the second corner has the same color.
+    /// `miters`: the sides are not all the same.
+    #[allow(clippy::too_many_arguments)]
+    fn round_side(&mut self, line: bool, i: usize, (outer, inner): (Shape, Shape), full: (Shape, Shape), same: [bool; 2], miters: bool, color: u32) {
+        let at = self.list.points.len() as u32;
+        if miters {
+            for (from, other) in [(i, (i + 1) % 4), ((i + 1) % 4, i)] {
+                let p = miter(from, other, i % 2 == 0, full);
+                self.list.points.extend(p);
+            }
+        } else {
+            self.list.points.extend([(0.0, 0.0); 12]);
+        }
+        self.list.points.push((i as f32, (u8::from(same[0]) + 2 * u8::from(same[1])) as f32));
         let shape = self.list.shapes.len() as u32;
         self.list.shapes.extend([outer, inner]);
-        self.push(line, Item::Shadow { shape, color, sigma: 0.0, inset: false });
-        self.through(line, at, b, Effect { clip: Some((from, 4, false)), ..Effect::default() });
+        self.push(line, Item::Side { shape, at, color });
     }
 
     /// The outline of the box at `f`, outside its border box by `outline-offset`.
@@ -183,10 +273,13 @@ impl Builder<'_> {
             return;
         }
         let (w, off) = (width_of(set, Property::OutlineWidth), width_of(set, Property::OutlineOffset));
+        if kind == Keyword::Auto && w > 0.0 {
+            return self.focus_ring(f, style, off.round() as i32);
+        }
         let w = if w > 0.0 { w.floor().max(1.0) as i32 } else { return };
         let color = match set.get(Property::OutlineColor) {
-            Value::Color(c) => argb(c),
-            _ => argb(style.color(Property::TextColor)),
+            Value::Color(c) => ink(c),
+            _ => ink(style.color(Property::TextColor)),
         };
         let b = border_box(f);
         // An offset under zero goes in to the middle of the box at most.
@@ -195,9 +288,42 @@ impl Builder<'_> {
         if r.intersect(self.view).is_empty() || color >> 24 == 0 {
             return;
         }
-        let round = radii(self.tree.styles, style, b).map(|s| Shape::new(r, s.rad.map(|q| if q > 0.0 { (q + by as f32).max(0.0) } else { 0.0 })));
-        let style = if kind == Keyword::Auto { Keyword::Solid } else { kind };
-        self.frame(false, r, round, [Side { w, style, color }; 4]);
+        let round = radii(self.tree.styles, style, f, b).map(|s| Shape::new(r, s.rad.map(|q| if q > 0.0 { (q + by as f32).max(0.0) } else { 0.0 })));
+        self.frame(false, r, round, [Side { w, style: kind, color }; 4]);
+    }
+
+    /// The ring of a focused box (`OutlinePainter::PaintFocusRing`): a line of 2 pixels in white, and one in the color of the outline that covers
+    /// its inner half. Both have the same radii in the middle of the line.
+    fn focus_ring(&mut self, f: &Fragment, style: &ComputedStyle, offset: i32) {
+        let dark = self.tree.styles.dark(style);
+        let inner = match style.pictures().get(Property::OutlineColor) {
+            Value::Color(c) => ink(c),
+            _ => ink(style.color(Property::TextColor)),
+        };
+        let (white, black) = (0xffff_ffff, 0xff10_1010);
+        // `-webkit-focus-ring-color` is a light gray on a dark page.
+        let (inner, outer) = if dark { (if inner == black { 0xffee_eeee } else { inner }, black) } else { (inner, white) };
+        let b = border_box(f);
+        let control = controls::of(&self.tree, f.node).filter(|&c| super::is_native(style, c));
+        let rad = match (radii(self.tree.styles, style, f, b), control) {
+            (Some(s), _) => s.rad.map(|q| if q > 0.0 { q + offset as f32 } else { 0.0 }.max(3.0)),
+            (None, Some(Control::Check { radio: true })) => [((b.x1 - b.x0).max(b.y1 - b.y0)) as f32 / 2.0; 8],
+            (None, Some(c)) if c != Control::Select => [2.0; 8],
+            _ => [3.0; 8],
+        };
+        // One pixel of the ring is on the border, if there is one on each side.
+        let bordered = [Property::BorderTopWidth, Property::BorderRightWidth, Property::BorderBottomWidth, Property::BorderLeftWidth].iter().all(|&p| style.px(p) >= 1.0);
+        let offset = offset - i32::from(bordered);
+        for (color, by) in [(outer, offset + 1), (inner, offset)] {
+            let (x, y) = (by.max(-(b.x1 - b.x0) / 2), by.max(-(b.y1 - b.y0) / 2));
+            let line = IRect { x0: b.x0 - x, y0: b.y0 - y, x1: b.x1 + x, y1: b.y1 + y };
+            if line.is_empty() || color >> 24 == 0 {
+                continue;
+            }
+            let r = IRect { x0: line.x0 - 1, y0: line.y0 - 1, x1: line.x1 + 1, y1: line.y1 + 1 };
+            let round = Shape { r, rad: Shape::new(line, rad).rad.map(|q| q + 1.0), under: [0.0; 4] };
+            self.frame(false, r, Some(round), [Side { w: 2, style: Keyword::Solid, color }; 4]);
+        }
     }
 
     /// `border-image`: `true` when its picture is here. Then the border itself is not drawn.
@@ -245,6 +371,7 @@ impl Builder<'_> {
         if pw < 1.0 || ph < 1.0 {
             return false;
         }
+        let pixels = picture.2.shared();
         let side = |i: usize, across: f32, down: f32| if i % 2 == 0 { down } else { across };
         let cut = four(P::BorderImageSlice);
         let cut: [f32; 4] = std::array::from_fn(|i| match &cut[i] {
@@ -281,7 +408,7 @@ impl Builder<'_> {
                 if r.is_empty() || size.0 == 0 || size.1 == 0 {
                     continue;
                 }
-                let part: Vec<u32> = (0..size.1).flat_map(|y| &picture.2[(from.1 + y) * picture.0 as usize + from.0..][..size.0]).copied().collect();
+                let part: Vec<u32> = (0..size.1).flat_map(|y| &pixels[(from.1 + y) * picture.0 as usize + from.0..][..size.0]).copied().collect();
                 let (rw, rh) = ((r.x1 - r.x0) as f32, (r.y1 - r.y0) as f32);
                 let kx = match row {
                     0 => grow(wide[0], cut[0]),
@@ -326,7 +453,7 @@ impl Builder<'_> {
                         let (ax, ay) = ((x0 + x as f32 * dx).round(), (y0 + y as f32 * dy).round());
                         let tile = (((x0 + x as f32 * dx + tw).round() - ax).max(1.0) as u32, ((y0 + y as f32 * dy + th).round() - ay).max(1.0) as u32);
                         let at = self.list.layers.len() as u32;
-                        self.list.layers.push(crate::layer::Layer { bitmap: bitmap.clone(), tile, origin: (ax as i32, ay as i32), repeat: (false, false), color: 0 });
+                        self.list.layers.push(crate::layer::Layer { bitmap: bitmap.clone(), tile, origin: (ax as i32, ay as i32), repeat: (false, false), color: 0, part: None });
                         self.push(line, Item::Layer { r, at });
                     }
                 }
@@ -334,4 +461,53 @@ impl Builder<'_> {
         }
         true
     }
+}
+
+/// What the side between the corners `from` and `other` (0: the top left one, then clockwise) leaves to the next side at `from`: `ClipOutHalfCornerWithMiter`.
+/// `flat`: the side is the top or the bottom. `outer` and `inner` are the edges of the frame.
+fn miter(from: usize, other: usize, flat: bool, (outer, inner): (Shape, Shape)) -> [Pt; 6] {
+    let of = |s: &Shape, k: usize| (if k == 1 || k == 2 { s.r.x1 } else { s.r.x0 } as f32, if k >= 2 { s.r.y1 } else { s.r.y0 } as f32);
+    // Where the curve of the corner `k` ends on the side next to it.
+    let end = |s: &Shape, k: usize, flat: bool| {
+        let ((x, y), rx, ry) = (of(s, k), s.rad[2 * k], s.rad[2 * k + 1]);
+        if flat { (if k == 1 || k == 2 { x - rx } else { x + rx }, y) } else { (x, if k >= 2 { y - ry } else { y + ry }) }
+    };
+    let (o, n) = (of(&outer, from), of(&inner, from));
+    let off = (n.0 - o.0, n.1 - o.1);
+    let (opposite, next) = (of(&outer, (from + 2) % 4), of(&outer, (other + 2) % 4));
+    let add = |p: Pt, k: f32| (p.0 + k * off.0, p.1 + k * off.1);
+    let (near, far, corner) = (end(&inner, other, flat), end(&inner, other, !flat), of(&inner, other));
+    let within = |v: f32, a: f32, b: f32| a.min(b) <= v && v <= a.max(b);
+    if near != far
+        && let Some(x) = meet((near, far), (o, n)).filter(|x| within(x.0, near.0, far.0) && within(x.1, near.1, far.1))
+    {
+        let outside = of(&outer, other);
+        let y = meet((near, far), (outside, end(&outer, other, !flat))).unwrap_or((near.0 + far.0 - corner.0, near.1 + far.1 - corner.1));
+        return [o, x, y, opposite, next, end(&outer, from, !flat)];
+    }
+    let tip = meet((o, n), (add(opposite, 1.0), add(next, 1.0))).unwrap_or(opposite);
+    let last = add(next, -1.0);
+    [add(o, -1.0), tip, add(next, 1.0), last, last, last]
+}
+
+/// Side `i` of a frame whose inner edge is square at both ends (`DrawSolidBoxSide`). `slant(j, k)`: is the corner with the side `j`, which is the first (0) or
+/// the second (1) one, shared along the diagonal? `None`: Chrome clips it as it does a curved side.
+fn straight(o: IRect, w: [i32; 4], i: usize, slant: impl Fn(usize, usize) -> Option<bool>) -> Option<[Pt; 4]> {
+    let by = |j: usize, k: usize| Some(if slant(j, k)? { w[j] } else { 0 });
+    let (before, after) = (by((i + 3) % 4, 0)?, by((i + 1) % 4, 1)?);
+    let p = match i {
+        0 => [(o.x0, o.y0), (o.x0 + before, o.y0 + w[0]), (o.x1 - after, o.y0 + w[0]), (o.x1, o.y0)],
+        1 => [(o.x1 - w[1], o.y0 + before), (o.x1 - w[1], o.y1 - after), (o.x1, o.y1), (o.x1, o.y0)],
+        2 => [(o.x0 + after, o.y1 - w[2]), (o.x0, o.y1), (o.x1, o.y1), (o.x1 - before, o.y1 - w[2])],
+        _ => [(o.x0, o.y0), (o.x0, o.y1), (o.x0 + w[3], o.y1 - before), (o.x0 + w[3], o.y0 + after)],
+    };
+    Some(p.map(|(x, y)| (x as f32, y as f32)))
+}
+
+/// Where the lines through the pairs of points meet.
+fn meet((a, b): (Pt, Pt), (c, d): (Pt, Pt)) -> Option<Pt> {
+    let (u, v) = ((b.0 - a.0, b.1 - a.1), (d.0 - c.0, d.1 - c.1));
+    let det = u.0 * v.1 - u.1 * v.0;
+    let t = ((c.0 - a.0) * v.1 - (c.1 - a.1) * v.0) / det;
+    (det != 0.0).then(|| (a.0 + t * u.0, a.1 + t * u.1))
 }

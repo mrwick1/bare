@@ -14,10 +14,10 @@
 //! `fill-rule` (the `style` attribute or the attribute, from the shape or the nearest element above it) picks the non-zero rule or the
 //! even-odd rule. A stroke is the outline that Skia's stroker makes (`stroke.rs`), and a stroke of one pixel or less is a hairline
 //! (`hair.rs`). A dashed stroke is cut into open polylines first, and each one gets its caps. Letters under a turn or a skew and shapes
-//! with a gradient are still polygons, and `Canvas::fill_poly_rule` fills them.
+//! with a gradient on a box or a thin line are still polygons, and `Canvas::fill_poly_rule` fills them.
 //!
 //! `opacity` (the attribute or the cascade) of each element from the shape up to the `<svg>`, and `fill-opacity` or `stroke-opacity` (the
-//! nearest one, as for the stroke), multiply the alpha of a paint. A group with `opacity` fades each of its shapes apart, not as one layer.
+//! nearest one, as for the stroke), multiply the alpha of a paint. A group with `opacity`, and a shape with a fill and a stroke, fade as one layer.
 //!
 //! `look.rs` says where a value comes from, and `refs.rs` has the gradients, the markers, the clips and the masks.
 //!
@@ -31,9 +31,9 @@ mod refs;
 mod uses;
 
 use crate::analytic::Seg;
-use crate::display::argb;
+use crate::display::ink;
 pub use curves::How;
-pub(crate) use curves::segs;
+pub(crate) use curves::{head, round_box, round_shape, segs};
 pub(crate) use look::{id_of, id_of_number, order_of};
 use look::{Given, On, order};
 pub(crate) use refs::{html_clip, html_mask};
@@ -42,9 +42,9 @@ use bare_css::rare::groups;
 use bare_css::cascade::{ComputedStyle, Styles};
 pub use bare_css::path::GeometryMath;
 pub(crate) use bare_css::path::NativeMath;
-use bare_css::path::{Flat, Sub, path};
+use bare_css::path::{Flat, Sub, Verb, path};
 use bare_css::values::{Length, Property, Value};
-use bare_html::dom::{Document, NodeData, NodeId};
+use bare_html::dom::{Document, NodeData, NodeId, Own};
 use bare_layout::font::{Face, Metrics};
 
 /// Where a user space is in pixels: the matrix `[a c e; b d f]`, so a point goes to `(a x + c y + e, b x + d y + f)`. `s` is the pixels for
@@ -53,6 +53,10 @@ use bare_layout::font::{Face, Metrics};
 struct Map {
     m: [f32; 6],
     s: f32,
+    /// The user space in the space of the picture. Chrome multiplies the matrices of the elements in 64 bits, and cuts the result to 32.
+    own: [f64; 6],
+    /// The picture on the page: a scale for x and y, and then a move.
+    out: [f32; 4],
 }
 
 /// What a shape is painted with: the `fill` and the `stroke`, or `None` for `none`.
@@ -66,9 +70,20 @@ enum Ink {
     Server(u32),
 }
 
+/// `shape-rendering: crispEdges` of an upright box: its sides go to whole pixels. (A gap: other shapes keep their soft edges.)
+fn crisp(on: &On<'_>, node: NodeId, (mut segs, how): (Vec<Seg>, How)) -> (Vec<Seg>, How) {
+    if how == How::Box {
+        let v = on.nearest(node, "shape-rendering", Property::ShapeRendering);
+        if v.is_some_and(|v| ["crispedges", "optimizespeed"].iter().any(|w| v.word().eq_ignore_ascii_case(w))) {
+            segs[0].each(|p| *p = ((p.0 + 0.5).floor(), (p.1 + 0.5).floor()));
+        }
+    }
+    (segs, how)
+}
+
 fn paint_of(style: &ComputedStyle) -> Paint {
     let one = |p| match style.get(p) {
-        Value::Color(c) if c.a > 0 => Some(Ink::Color(argb(c))),
+        Value::Color(c) if c.a > 0 => Some(Ink::Color(ink(c))),
         Value::Number(id) => Some(Ink::Server(id as u32)),
         _ => None,
     };
@@ -108,11 +123,16 @@ pub enum Shape<'a> {
     Text { x: f32, baseline: f32, size: f32, color: u32, face: Face, text: &'a str },
     /// A polygon list filled with a gradient, and whether it fills with the even-odd rule.
     Shade(&'a [(f32, f32)], bool, Server),
+    /// The curves of a shape filled with a gradient.
+    ShadePath(&'a [Seg], How, Server),
     /// The shapes up to the matching `End` show only inside these polygons.
-    Clip(&'a [(f32, f32)], bool),
+    Clip(&'a [(f32, f32)], bool, Option<(Vec<Seg>, How)>),
     /// The shapes up to `Masked` are a mask for the ones up to the matching `End`.
     Mask,
-    Masked { luminance: bool },
+    /// `region`: the corners of the box that the mask can show, in pixels, and `Effect::soft`.
+    Masked { luminance: bool, region: ([(f32, f32); 4], Option<[(f32, f32); 4]>) },
+    /// The shapes up to the matching `End` show as one, with this opacity (0 to 255).
+    Fade(u8),
     End,
 }
 
@@ -143,21 +163,35 @@ fn fade(c: u32, k: f32) -> Option<u32> {
     (a > 0).then_some(a << 24 | c & 0xff_ffff)
 }
 
+/// The attribute that `page` gives to the `<svg>` of a file: the room of the picture before its sides went to whole pixels. No page can write it.
+const ROOM: &str = "\0room";
+
 /// Where the user space of the `<svg>` `root` is in the pixel box `(x, y, w, h)`: the `viewBox` fitted in the box as `preserveAspectRatio` says.
+/// The sums are in 64 bits and in the order of Chrome.
 fn root_map(doc: &Document, root: NodeId, (x, y, w, h): (f32, f32, f32, f32)) -> Map {
-    match view_box(doc, root) {
-        Some((vx, vy, vw, vh)) => {
-            let (sx, sy) = (w / vw, h / vh);
-            let how = attr(doc, root, "preserveAspectRatio").map_or("", str::trim);
-            if how == "none" {
-                return Map::new([sx, 0.0, 0.0, sy, x - vx * sx, y - vy * sy]);
-            }
-            let s = if how.ends_with("slice") { sx.max(sy) } else { sx.min(sy) };
-            let part = |min: &str, max: &str| if how.contains(min) { 0.0 } else if how.contains(max) { 1.0 } else { 0.5 };
-            Map::new([s, 0.0, 0.0, s, x + (w - vw * s) * part("xMin", "xMax") - vx * s, y + (h - vh * s) * part("YMin", "YMax") - vy * s])
-        }
-        None => Map::new([1.0, 0.0, 0.0, 1.0, x, y]),
+    let Some(view) = view_box(doc, root) else { return Map::new([1.0, 0.0, 0.0, 1.0, x, y]) };
+    let room = attr(doc, root, ROOM).and_then(|v| v.split_once(' ')).and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?)));
+    let (rw, rh) = room.unwrap_or((w, h));
+    let [vx, vy, vw, vh, pw, ph] = [view.0, view.1, view.2, view.3, rw, rh].map(f64::from);
+    let how = attr(doc, root, "preserveAspectRatio").map_or("", str::trim);
+    let part = |min: &str, max: &str| if how.contains(min) { 0.0 } else if how.contains(max) { 1.0 } else { 0.5 };
+    let (sx, sy, dx, dy) = if how == "none" {
+        (pw / vw, ph / vh, 0.0, 0.0)
+    } else if (vw / vh < pw / ph) != how.ends_with("slice") {
+        (ph / vh, ph / vh, (vw - pw * vh / ph) * part("xMin", "xMax"), 0.0)
+    } else {
+        (pw / vw, pw / vw, 0.0, (vh - ph * vw / pw) * part("YMin", "YMax"))
+    };
+    let own = |kx: f32, ky: f32| [sx * f64::from(kx), 0.0, 0.0, sy * f64::from(ky), sx * (-vx - dx) * f64::from(kx), sy * (-vy - dy) * f64::from(ky)];
+    if room.is_none() {
+        let [a, b, c, d, e, f] = own(1.0, 1.0);
+        return Map::made([a, b, c, d, f64::from(x) + e, f64::from(y) + f], [1.0, 1.0, 0.0, 0.0]);
     }
+    // The picture is stretched to the whole pixels that are nearest to its own size (`TransformToPixelSnappedBorderBox`), and that is then
+    // stretched to the pixels where it is on the page (`SVGImage::DrawForContainer`).
+    let snap = |v: f32| if v >= 0.5 { v.round() / v } else { 1.0 };
+    let (kx, ky) = (snap(rw), snap(rh));
+    Map::made(own(kx, ky), [w / (rw * kx), h / (rh * ky), x, y])
 }
 
 /// The four numbers of a `viewBox` with an area.
@@ -337,12 +371,34 @@ fn walk(on: &On<'_>, node: NodeId, map: Map, opacity: f32, out: Out<'_>, buf: &m
 /// Draw one element, and what is inside it when it is a `g`.
 fn element(on: &On<'_>, child: NodeId, style: &ComputedStyle, map: Map, opacity: f32, out: Out<'_>, buf: &mut Vec<(f32, f32)>) {
     let doc = on.doc;
-    let opacity = opacity
-        * match style.get(Property::Opacity) {
-            Value::Number(n) if n < 1.0 && on.via[0].is_none() => n,
-            _ => attr(doc, child, "opacity").and_then(alpha).unwrap_or(1.0),
-        };
+    let own = match style.get(Property::Opacity) {
+        Value::Number(n) if n < 1.0 && on.via[0].is_none() => n,
+        _ => attr(doc, child, "opacity").and_then(alpha).unwrap_or(1.0),
+    };
     let name = doc.element_name(child);
+    if own < 1.0 && many(on, child, name, style) {
+        let all = own * opacity;
+        if all > 0.0 {
+            out(Shape::Fade((all * 255.0).round() as u8));
+            inside(on, child, (style, name), map, 1.0, out, buf);
+            out(Shape::End);
+        }
+        return;
+    }
+    inside(on, child, (style, name), map, own * opacity, out, buf);
+}
+
+/// Can the element draw two shapes, one over the other?
+fn many(on: &On<'_>, node: NodeId, name: &str, style: &ComputedStyle) -> bool {
+    match name {
+        "g" | "a" | "svg" => on.doc.children(node).filter(|&c| matches!(on.doc.data(c), NodeData::Element { .. })).nth(1).is_some(),
+        "use" => true,
+        _ => matches!(on.paint(node, style), (Some(_), Some(_))) || marked(on),
+    }
+}
+
+/// `element` with its opacity known.
+fn inside(on: &On<'_>, child: NodeId, (style, name): (&ComputedStyle, &str), map: Map, opacity: f32, out: Out<'_>, buf: &mut Vec<(f32, f32)>) {
     match name {
         "g" | "a" => return walk(on, child, map, opacity, out, buf),
         "use" => return uses::draw(on, child, map, opacity, out, buf),
@@ -367,16 +423,19 @@ fn element(on: &On<'_>, child: NodeId, style: &ComputedStyle, map: Map, opacity:
         return letters(out);
     }
     let path = curves::outline(on, child, name);
-    // A gradient and a text need polygons.
-    let server = [fill, stroke].iter().any(|i| matches!(i, Some(Ink::Server(_))));
-    let subs = match &path {
-        None => outlines(on, child, Metrics::of(style), map.s),
-        Some(_) if server => shape::<NativeMath>(on, child, name, map.s),
-        Some(_) => Vec::new(),
-    };
-    if subs.is_empty() && path.as_ref().is_none_or(Vec::is_empty) {
+    // A box and a thin line with a gradient need polygons.
+    let subs = std::cell::LazyCell::new(|| shape::<NativeMath>(on, child, name, map.s));
+    if path.as_ref().is_none_or(Vec::is_empty) {
         return;
     }
+    let shaded = |out: Out<'_>, id: u32, k: f32, (segs, how): (Vec<Seg>, How)| {
+        // A line thinner than a pixel is paler: only a color can do that.
+        let can = !matches!(how, How::Thin { width } if width < 1.0);
+        if can && !segs.is_empty() && let Some(server) = on.server(id, child, map, k) {
+            out(Shape::ShadePath(&segs, how, server));
+        }
+        can
+    };
     let curved = |out: Out<'_>, c: u32, k: f32, (segs, how): (Vec<Seg>, How)| {
         if !segs.is_empty()
             && let Some(color) = fade(c, k)
@@ -402,24 +461,27 @@ fn element(on: &On<'_>, child: NodeId, style: &ComputedStyle, map: Map, opacity:
         Some(Given::Text(t)) => order(t.split_whitespace()),
         Some(Given::Css(v)) => on.styles.map_or([0, 1, 2], |s| order_of(s, v)),
     };
+    let rule = name != "text" && evenodd(on, child);
     for part in order {
         match (part, fill, stroke) {
             (0, Some(_), _) if plain => letters(out),
-            (0, Some(Ink::Color(c)), _) if let Some(path) = &path => curved(out, c, of("fill-opacity", Property::FillOpacity), curves::fill(path, name, map, evenodd(on, child))),
+            (0, Some(Ink::Color(c)), _) if let Some(path) = &path => curved(out, c, of("fill-opacity", Property::FillOpacity), crisp(on, child, curves::fill(path, name, map, rule))),
             (1, _, Some(Ink::Color(c))) if let Some(path) = &path => curved(out, c, of("stroke-opacity", Property::StrokeOpacity), curves::line(path, name, map, &Stroke::of(on, child, 1.0))),
+            (0, Some(Ink::Server(id)), _) if let Some(path) = &path && shaded(out, id, of("fill-opacity", Property::FillOpacity), curves::fill(path, name, map, rule)) => {}
+            (1, _, Some(Ink::Server(id))) if let Some(path) = &path && shaded(out, id, of("stroke-opacity", Property::StrokeOpacity), curves::line(path, name, map, &Stroke::of(on, child, 1.0))) => {}
             (0, Some(ink), _) => {
                 buf.clear();
-                for sub in &subs {
+                for sub in subs.iter() {
                     if sub.pts.len() > 1 {
                         contour(buf, sub.pts.iter().map(|&p| map.at(p)));
                     }
                 }
-                put(out, ink, of("fill-opacity", Property::FillOpacity), buf, name != "text" && evenodd(on, child));
+                put(out, ink, of("fill-opacity", Property::FillOpacity), buf, rule);
             }
             (1, _, Some(ink)) => {
                 let st = Stroke::of(on, child, map.s);
                 buf.clear();
-                for sub in &subs {
+                for sub in subs.iter() {
                     st.add(sub, map, buf);
                 }
                 put(out, ink, of("stroke-opacity", Property::StrokeOpacity), buf, false);
@@ -444,8 +506,21 @@ fn evenodd(on: &On<'_>, node: NodeId) -> bool {
 }
 
 impl Map {
-    fn new(m: [f32; 6]) -> Map {
-        Map { m, s: (m[0] * m[3] - m[1] * m[2]).abs().sqrt() }
+    fn new(own: [f32; 6]) -> Map {
+        Map::made(own.map(f64::from), [1.0, 1.0, 0.0, 0.0])
+    }
+
+    fn made(own: [f64; 6], out: [f32; 4]) -> Map {
+        let [a, b, c, d, e, f] = own.map(|v| v as f32);
+        let [kx, ky, x, y] = out;
+        let m = [kx * a, ky * b, kx * c, ky * d, kx * e + x, ky * f + y];
+        Map { m, s: (m[0] * m[3] - m[1] * m[2]).abs().sqrt(), own, out }
+    }
+
+    /// The move of this map. It is added to the points in the numbers of a raster tile, so it keeps the bits that 32 bits have no place for.
+    fn by(self) -> (f64, f64) {
+        let ([.., e, f], [kx, ky, x, y]) = (self.own, self.out);
+        (f64::from(kx * e as f32) + f64::from(x), f64::from(ky * f as f32) + f64::from(y))
     }
 
     fn at(self, (x, y): (f32, f32)) -> (f32, f32) {
@@ -455,26 +530,28 @@ impl Map {
 
     /// This map after `t`: a point goes through `t` first.
     fn then(self, t: [f32; 6]) -> Map {
-        let (a, b) = (self.m, t);
-        Map::new([
-            a[0] * b[0] + a[2] * b[1],
-            a[1] * b[0] + a[3] * b[1],
-            a[0] * b[2] + a[2] * b[3],
-            a[1] * b[2] + a[3] * b[3],
-            a[0] * b[4] + a[2] * b[5] + a[4],
-            a[1] * b[4] + a[3] * b[5] + a[5],
-        ])
+        self.after(t.map(f64::from))
+    }
+
+    fn after(self, t: [f64; 6]) -> Map {
+        Map::made(times(self.own, t), self.out)
     }
 }
 
+/// The matrix that does `t` first and `m` after it.
+fn times(m: [f64; 6], t: [f64; 6]) -> [f64; 6] {
+    let [a, b, c, d, e, f] = m;
+    [a * t[0] + c * t[1], b * t[0] + d * t[1], a * t[2] + c * t[3], b * t[2] + d * t[3], a * t[4] + c * t[5] + e, b * t[4] + d * t[5] + f]
+}
+
 /// The matrix of a `transform` attribute (SVG 1.1 grammar). A list that does not parse is no transform, as in Chrome.
-fn transform(v: &str) -> Option<[f32; 6]> {
-    let mut map = Map::new([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+fn transform(v: &str) -> Option<[f64; 6]> {
+    let mut map = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
     let mut rest = v.trim_start_matches(|c: char| c == ',' || c.is_whitespace());
     while !rest.is_empty() {
         let (name, tail) = rest.split_once('(')?;
         let (args, tail) = tail.split_once(')')?;
-        let n: Vec<f32> = args.split(|c: char| c == ',' || c.is_whitespace()).filter(|t| !t.is_empty()).map(|t| t.parse::<f32>().ok().filter(|n| n.is_finite())).collect::<Option<_>>()?;
+        let n: Vec<f64> = args.split(|c: char| c == ',' || c.is_whitespace()).filter(|t| !t.is_empty()).map(|t| bare_css::path::number(t.as_bytes()).filter(|&(n, len)| len == t.len() && n.is_finite()).map(|n| f64::from(n.0))).collect::<Option<_>>()?;
         let t = match (name.trim(), n.as_slice()) {
             ("matrix", &[a, b, c, d, e, f]) => [a, b, c, d, e, f],
             ("translate", &[x]) => [1.0, 0.0, 0.0, 1.0, x, 0.0],
@@ -493,10 +570,10 @@ fn transform(v: &str) -> Option<[f32; 6]> {
             ("skewY", &[a]) => [1.0, a.to_radians().tan(), 0.0, 1.0, 0.0, 0.0],
             _ => return None,
         };
-        map = map.then(t);
+        map = times(map, t);
         rest = tail.trim_start_matches(|c: char| c == ',' || c.is_whitespace());
     }
-    Some(map.m)
+    Some(map)
 }
 
 /// The first number of a list attribute (`x`, `y`, `dx`, `dy`), in user units: a number, `px`, `em` of the font size `em` or a percentage of `of`.
@@ -650,22 +727,14 @@ fn text(on: &On<'_>, node: NodeId, m: Metrics, color: u32, map: Map, out: Out<'_
     }
 }
 
-/// The outlines of the letters of the `text` element `node`, in user units. Each curve gets as many lines as the size in pixels needs (about
-/// 0.3 px of error). `s`: pixels for each unit.
-fn outlines(on: &On<'_>, node: NodeId, m: Metrics, s: f32) -> Vec<Sub> {
+/// The outlines of the letters of the `text` element `node`, in user units.
+fn outlines(on: &On<'_>, node: NodeId) -> Vec<Verb> {
+    let Some(style) = on.style(node) else { return Vec::new() };
+    let m = Metrics::of(style);
+    let slant = style.get(Property::FontStyle) != Value::Keyword(bare_css::values::Keyword::Normal);
     let (runs, placed) = lay(on, node, &m);
-    let steps = ((m.size * s).sqrt() / 2.0).ceil().clamp(2.0, 12.0) as usize;
-    let mut buf = Vec::new();
-    let mut subs = Vec::new();
-    for (mut pen, y, i) in placed {
-        for c in runs[i].4.chars() {
-            buf.clear();
-            crate::glyphs::flatten(m.face, c, steps, |ex, ey| (pen + ex * m.size, y + ey * m.size), &mut buf);
-            subs.extend(buf.split(|p| p.0.is_nan()).filter(|l| l.len() > 1).map(|l| Sub { pts: l.to_vec(), closed: true }));
-            pen += bare_layout::controls::text_width(&m, c.encode_utf8(&mut [0; 4]));
-        }
-    }
-    subs
+    let segs: Vec<Seg> = placed.into_iter().flat_map(|(x, y, i)| crate::run_outline(&m, &runs[i].4, (x, y), (0.0, 0.0), slant)).collect();
+    crate::stroke::path_of(&segs)
 }
 
 /// Add a contour to a polygon list.
@@ -716,6 +785,11 @@ fn shape<M: GeometryMath>(on: &On<'_>, node: NodeId, name: &str, s: f32) -> Vec<
             steps.into_iter().for_each(|v| flat.add::<M>(v, s));
             flat.subs
         }),
+        "text" => {
+            let mut flat = Flat::default();
+            outlines(on, node).into_iter().for_each(|v| flat.add::<M>(v, s));
+            flat.subs
+        }
         "circle" | "ellipse" => {
             let (cx, cy, rx, ry) = round(on, node, name);
             if rx <= 0.0 || ry <= 0.0 {
@@ -1123,13 +1197,21 @@ const MAX_SIDE: f32 = 4096.0;
 
 /// The size of the picture that an `<svg>` element gives: `width` and `height`, else the `viewBox`, else 300 by 150 (SVG 2, "sizing"). One
 /// side with a `viewBox` gives the other by its ratio.
-fn file_size(doc: &Document, root: NodeId) -> Option<(u32, u32)> {
+fn file_size(doc: &Document, root: NodeId) -> Option<((u32, u32), Own)> {
     let view = attr(doc, root, "viewBox").and_then(|v| {
         let mut n = v.split(|c: char| c == ',' || c.is_whitespace()).filter(|t| !t.is_empty()).map(|t| t.parse::<f32>().ok());
         let (_, _, c, d) = (n.next()??, n.next()??, n.next()??, n.next()??);
         (n.next().is_none() && c > 0.0 && d > 0.0).then_some((c, d))
     });
-    let (w, h) = (attr(doc, root, "width").and_then(num), attr(doc, root, "height").and_then(num));
+    // An `em` is the 16 pixels of a page with no style.
+    let side = |v: &str| num(v).or_else(|| num(v.trim().strip_suffix("em")?.trim_end_matches('r')).map(|n| n * 16.0));
+    let (w, h) = (attr(doc, root, "width").and_then(side), attr(doc, root, "height").and_then(side));
+    let own = match (w, h, view) {
+        (Some(w), Some(h), _) => Own { w, h, ratio: w / h },
+        (None, None, Some((c, d))) => Own { w: 0.0, h: 0.0, ratio: c / d },
+        (_, _, Some((c, d))) => Own { w: w.or(h.map(|h| h * c / d)).unwrap_or(0.0), h: h.or(w.map(|w| w * d / c)).unwrap_or(0.0), ratio: c / d },
+        _ => Own { w: w.unwrap_or(300.0), h: h.unwrap_or(150.0), ratio: 0.0 },
+    };
     let (w, h) = match (w, h, view) {
         (Some(w), Some(h), _) => (w, h),
         (Some(w), None, Some((c, d))) => (w, w * d / c),
@@ -1137,44 +1219,61 @@ fn file_size(doc: &Document, root: NodeId) -> Option<(u32, u32)> {
         (None, None, Some(v)) => v,
         _ => (w.unwrap_or(300.0), h.unwrap_or(150.0)),
     };
-    ((1.0..=MAX_SIDE).contains(&w) && (1.0..=MAX_SIDE).contains(&h)).then_some((w.round() as u32, h.round() as u32))
+    ((1.0..=MAX_SIDE).contains(&w) && (1.0..=MAX_SIDE).contains(&h)).then_some(((w.round() as u32, h.round() as u32), own))
 }
 
 /// An SVG file as the pixels of an `<img>`: its width, its height and `0xAARRGGBB` pixels. The shapes are drawn by the painter of an inline
 /// `<svg>` (see above), at the size of the file. The file is put in a page and painted twice, on white and on black: the difference of
 /// the two gives the alpha of each pixel. `None` for a file that is too long, has no `<svg>` or has a side over `MAX_SIDE`.
 pub fn bitmap(text: &str) -> Option<(u32, u32, Vec<u32>)> {
-    let (doc, size, _) = parse_file(text)?;
-    Some((size.0, size.1, raster(doc, size)))
+    let (_, (w, h), ..) = parse_file(text)?;
+    Some((w, h, bitmap_at(text, (w, h), (w as f32, h as f32))))
 }
 
 /// The pixels of `bitmap` at another size. A file with no `viewBox` stretches; one with a `viewBox` fits as its `preserveAspectRatio` says.
-pub fn bitmap_at(text: &str, (w, h): (u32, u32)) -> Vec<u32> {
-    let Some((mut doc, size, root)) = parse_file(text) else { return Vec::new() };
-    if (w, h) != size {
-        if view_box(&doc, root).is_none() {
-            doc.set_attr(root, "viewBox", &format!("0 0 {} {}", size.0, size.1));
-            doc.set_attr(root, "preserveAspectRatio", "none");
-        }
-        let style = format!("{};width:{w}px!important;height:{h}px!important", attr(&doc, root, "style").unwrap_or(""));
-        doc.set_attr(root, "style", &style);
-    }
+/// It fits in the `room`, and the result then stretches to the whole pixels `(w, h)`, as in Chrome.
+pub fn bitmap_at(text: &str, (w, h): (u32, u32), room: (f32, f32)) -> Vec<u32> {
+    let Some(doc) = page(text, (w, h), room) else { return Vec::new() };
     raster(doc, (w, h))
 }
 
+/// The items that draw an SVG file on the pixels `(w, h)`: see `bitmap_at`.
+pub(crate) fn picture(text: &str, size: (u32, u32), room: (f32, f32)) -> Option<crate::display::DisplayList> {
+    let mut doc = page(text, size, room)?;
+    let (styles, layout) = styled(&mut doc, size);
+    let mut list = crate::display::DisplayList::new();
+    list.build(&doc, &styles, &layout, size);
+    Some(list)
+}
+
+/// The page that shows an SVG file on the pixels `(w, h)`.
+fn page(text: &str, (w, h): (u32, u32), room: (f32, f32)) -> Option<Document> {
+    let (mut doc, size, root, _) = parse_file(text)?;
+    if (w, h) != size && view_box(&doc, root).is_none() {
+        doc.set_attr(root, "viewBox", &format!("0 0 {} {}", size.0, size.1));
+        doc.set_attr(root, "preserveAspectRatio", "none");
+    }
+    if room != (w as f32, h as f32) {
+        doc.set_attr(root, ROOM, &format!("{} {}", room.0, room.1));
+    }
+    let style = format!("{};display:block!important;position:static!important;width:{w}px!important;height:{h}px!important", attr(&doc, root, "style").unwrap_or(""));
+    doc.set_attr(root, "style", &style);
+    Some(doc)
+}
+
 /// `bitmap` without its pixels: the size, and whether the file is one that `bitmap` accepts. The pixels come from `bitmap` when they are read.
-pub fn bitmap_size(text: &str) -> Option<(u32, u32)> {
-    parse_file(text).map(|(_, size, _)| size)
+pub fn bitmap_size(text: &str) -> Option<((u32, u32), Own)> {
+    parse_file(text).map(|(_, size, _, own)| (size, own))
 }
 
 /// The page of an SVG file, the size of its picture and its `<svg>`.
-fn parse_file(text: &str) -> Option<(Document, (u32, u32), NodeId)> {
+fn parse_file(text: &str) -> Option<(Document, (u32, u32), NodeId, Own)> {
     if text.len() > MAX_FILE {
         return None;
     }
     // The XML prolog and the doctype are not HTML: the page starts at the element.
     let svg = &text[text.find("<svg")?..];
-    let doc = bare_html::tree::parse(&format!("<body style=\"margin:0;font-size:0;line-height:0\">{svg}"));
+    let doc = bare_html::tree::parse(&format!("<body style=\"margin:0\">{svg}"));
     let svg = doc.find_atom("svg")?;
     let mut stack = vec![doc.root()];
     let root = loop {
@@ -1184,23 +1283,13 @@ fn parse_file(text: &str) -> Option<(Document, (u32, u32), NodeId)> {
         }
         stack.extend(doc.children(n));
     };
-    let size = file_size(&doc, root)?;
-    Some((doc, size, root))
+    let (size, own) = file_size(&doc, root)?;
+    Some((doc, size, root, own))
 }
 
 /// The pixels of the page of an SVG file. One page for both pictures: style, layout and display list are made once. Only the color under the shapes changes.
 fn raster(mut doc: Document, size: (u32, u32)) -> Vec<u32> {
-    use bare_css::cascade::{Origin, RuleSet, Source, UA_CSS};
-    let viewport = (size.0 as f32, size.1 as f32);
-    let mut rules = RuleSet::new(viewport);
-    rules.add(&mut doc, UA_CSS, Origin::UserAgent);
-    for source in bare_css::cascade::sources(&doc, viewport) {
-        if let Source::Inline(text) = source {
-            rules.add(&mut doc, &text, Origin::Author);
-        }
-    }
-    let styles = rules.compute(&doc);
-    let layout = bare_layout::layout(&doc, &styles, viewport);
+    let (styles, layout) = styled(&mut doc, size);
     let mut painter = crate::Painter::new();
     let mut white = crate::canvas::Canvas::new(size.0, size.1);
     painter.paint(&doc, &styles, &layout, &mut white);
@@ -1223,6 +1312,21 @@ fn raster(mut doc: Document, size: (u32, u32)) -> Vec<u32> {
         .collect()
 }
 
+fn styled(doc: &mut Document, size: (u32, u32)) -> (Styles, bare_layout::fragment::Layout) {
+    use bare_css::cascade::{Origin, RuleSet, Source, UA_CSS};
+    let viewport = (size.0 as f32, size.1 as f32);
+    let mut rules = RuleSet::new(viewport);
+    rules.add(doc, UA_CSS, Origin::UserAgent);
+    for source in bare_css::cascade::sources(doc, viewport) {
+        if let Source::Inline(text) = source {
+            rules.add(doc, &text, Origin::Author);
+        }
+    }
+    let styles = rules.compute(doc);
+    let layout = bare_layout::layout(doc, &styles, viewport);
+    (styles, layout)
+}
+
 #[cfg(test)]
 mod file_tests {
     use super::bitmap;
@@ -1240,9 +1344,15 @@ mod file_tests {
     #[test]
     fn the_size_alone_agrees_with_the_bitmap() {
         for t in ["<svg viewBox=\"0 0 20 10\"><rect width=\"20\" height=\"10\"/></svg>", "<svg width=\"5000\" height=\"5\"></svg>", "<p>no</p>", "<!-- <svg --><p>x</p>", "<svg width=\"3\" height=\"2\"></svg>"] {
-            assert_eq!(super::bitmap_size(t), bitmap(t).map(|b| (b.0, b.1)), "{t}");
+            assert_eq!(super::bitmap_size(t).map(|s| s.0), bitmap(t).map(|b| (b.0, b.1)), "{t}");
         }
         assert!(super::bitmap_size(&format!("<svg>{}</svg>", " ".repeat(super::MAX_FILE))).is_none());
+    }
+
+    #[test]
+    fn an_em_is_16_pixels() {
+        let (w, h, px) = bitmap("<svg width=\"1em\" height=\"1.5rem\"><rect width=\"16\" height=\"24\" fill=\"red\"/></svg>").unwrap();
+        assert_eq!((w, h, px[0], px[383]), (16, 24, 0xffff_0000, 0xffff_0000));
     }
 
     #[test]

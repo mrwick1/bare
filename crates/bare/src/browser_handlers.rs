@@ -8,7 +8,7 @@
 //!   `Element.prototype` (`onsearch`, `onfullscreenchange`, ...), and no `Animation`, `HTMLMediaElement`
 //!   handlers (those interfaces do not exist here; `WebSocket` keeps its own, `shims/websocket.js`). `MediaQueryList.onchange` and `MessagePort.onmessage` keep their own code.
 //! - Lazy accessors: a page that never reads a handler pays nothing for the ~430 accessors. A lookup, `in` or write of an `on<name>`
-//!   string key that finds nothing reaches `EventTarget.prototype` (`Heap::set_lazy_chain`) and asks the host once per name (`lazy`).
+//!   string key that finds nothing reaches `EventTarget.prototype` (marked, not its chain) and asks the host once per name (`lazy`).
 //!   The host defines that name on every owner that has it (window, document, element, svg, body). The owners themselves are marked
 //!   too (`Heap::set_lazy_on`), so `hasOwnProperty` and `getOwnPropertyDescriptor` on them ask. `Object.keys` and the like ask once per
 //!   owner for all names. Each accessor has its own getter and setter function. All getters share one host function and all setters
@@ -50,12 +50,12 @@ use std::rc::Rc;
 
 type V<E: Eng> = R<E, E::Raw>;
 
-const WINDOW: u8 = 0;
-const DOCUMENT: u8 = 1;
-const HTML: u8 = 2;
-const SVG: u8 = 3;
+pub(crate) const WINDOW: u8 = 0;
+pub(crate) const DOCUMENT: u8 = 1;
+pub(crate) const HTML: u8 = 2;
+pub(crate) const SVG: u8 = 3;
 const SIGNAL: u8 = 4;
-const BODY: u8 = 5;
+pub(crate) const BODY: u8 = 5;
 
 // The event types of the handlers (the name without `on`). Chrome 155 `Object.getOwnPropertyNames` of the prototypes.
 const ELEMENT: &str = "\
@@ -131,7 +131,7 @@ fn has(k: u8, n: &str) -> bool {
     }
 }
 
-fn names(k: u8) -> Vec<&'static str> {
+pub(crate) fn names(k: u8) -> Vec<&'static str> {
     let lists: &[&'static str] = match k {
         HTML | SVG => &[ELEMENT],
         DOCUMENT => &[DOC_EXTRA, ELEMENT],
@@ -679,7 +679,9 @@ pub(crate) fn install<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, ()> 
         s.set_lazy(o, false)?;
     }
     let et = d.obj_local(s, p.et);
-    s.set_lazy(et, true)?;
+    // Not the chain: `Object.prototype` stays unmarked, so a miss on an ordinary object, an array or a function never asks the host.
+    // The host defines no name that such a chain could see (`lazy_key` ignores the owner, except for the handlers of an owner).
+    s.set_lazy(et, false)?;
     table!(lazy = [
         Row::both(1, "HTMLBodyElement", lazy_body),
         Row::both(1, "HTMLFrameSetElement", lazy_frameset),

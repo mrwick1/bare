@@ -9,8 +9,8 @@
 //! `referrer` "" (also in a frame, whose request does send `Referer`), `designMode` "off" (data properties: a write only stores the value, the page has no design
 //! mode); `characterSet`, `charset` and `inputEncoding` (one getter:
 //! the `<meta charset>` or `<meta http-equiv=content-type>` in `<head>` through `bare_html::encoding`'s labels, else "UTF-8"; the
-//! `Content-Type` header is not known to the document), `contentType` "text/html", `compatMode` ("CSS1Compat" with a doctype, else
-//! "BackCompat"; the tree builder keeps the doctype name only, so a legacy public id is not seen), `dir` (the `dir` of `<html>`
+//! `Content-Type` header is not known to the document), `contentType` "text/html", `compatMode` ("BackCompat" in quirks mode, else
+//! "CSS1Compat"), `dir` (the `dir` of `<html>`
 //! lower-cased when it is `ltr`, `rtl` or `auto`, else ""; the setter writes the attribute), `lastModified` (the load time in UTC as
 //! `MM/DD/YYYY hh:mm:ss`; the `Last-Modified` header is not known to the document).
 //!
@@ -37,6 +37,7 @@ use crate::browser::*;
 use crate::browser_scoped::*;
 use bare_js_api::{Args, Engine, Local, Type};
 use crate::browser_platform::arg;
+use bare_html::doctype::Mode;
 use bare_html::dom::{Document, NodeData};
 use bare_js_api::HostFn;
 use std::cell::Cell;
@@ -118,7 +119,7 @@ pub(crate) fn define<E: Eng>(d: &Dom<E>, it: &mut E::Vm, key: &str) -> R<E, ()> 
         }
         "visibilityState" => getter(d, it, doc, &[key], |d, s, _, _| d.js_str_s(s, if page_hidden(d) { "hidden" } else { "visible" }), false),
         "contentType" => getter(d, it, doc, &[key], |d, s, _, _| d.js_str_s(s, "text/html"), false),
-        "compatMode" => getter(d, it, doc, &[key], |d, s, _, _| d.js_str_s(s, if has_doctype(&d.doc.borrow()) { "CSS1Compat" } else { "BackCompat" }), false),
+        "compatMode" => getter(d, it, doc, &[key], |d, s, _, _| d.js_str_s(s, if d.doc.borrow().mode() != Mode::Quirks { "CSS1Compat" } else { "BackCompat" }), false),
         "characterSet" | "charset" | "inputEncoding" => getter(d, it, doc, &[key], |d, s, _, _| d.js_str_s(s, charset(&d.doc.borrow())), false),
         "lastModified" => getter(d, it, doc, &[key], |d, s, _, _| d.js_str_s(s, &last_modified(d.basics.loaded.get())), false),
         // There is no design mode: the setter keeps nothing.
@@ -214,10 +215,6 @@ fn open<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) ->
 
 fn html_of(doc: &Document) -> Option<bare_html::dom::NodeId> {
     doc.children(doc.root()).find(|&n| matches!(doc.data(n), NodeData::Element { .. }))
-}
-
-fn has_doctype(doc: &Document) -> bool {
-    doc.children(doc.root()).any(|n| matches!(doc.data(n), NodeData::Doctype(_)))
 }
 
 /// The encoding label of the first `<meta charset>` or `<meta http-equiv=content-type content="...charset=...">` of `<head>`, as the name
@@ -460,7 +457,7 @@ fn send_beacon<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Ar
 fn send_beacon_old<E: Eng>(d: &Dom<E>, it: &mut E::Vm, a: &[E::Raw]) -> R<E, bool> {
     let s = it.to_js_string(a[0])?;
     let url = it.h_to_string_lossy(s)?;
-    if let Some(base) = d.fetch_base() {
+    if let Some(base) = d.request_base() {
         match base.join(&url) {
             Ok(u) if matches!(u.scheme, bare_url::Scheme::Http | bare_url::Scheme::Https) => {}
             Ok(_) => return Err(it.type_error_o("Failed to execute 'sendBeacon' on 'Navigator': Beacons are only supported over HTTP(S).")),

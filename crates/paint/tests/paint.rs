@@ -26,7 +26,7 @@ struct Page {
 
 /// The default font of these tests: Noto Sans Mono. The fixtures and their hashes were made with it (the fixtures were drawn in Chrome with that
 /// font), and the initial `font-family` is `sans-serif`. Only the bars tests below and the Sans pen test use the proportional face.
-const MONO: &str = "html { font-family: monospace }";
+const MONO: &str = "html { font-family: monospace; font-size: 16px }";
 
 /// Parse, cascade (the browser sheet and the `<style>` elements) and lay out.
 fn page(html: &str) -> Page {
@@ -137,12 +137,12 @@ fn borders() {
     assert_eq!(c.pixel(17, 120), rgb(0x99, 0, 0x99));
     assert_eq!(c.pixel(18, 120), WHITE);
     assert_eq!(c.pixel(60, 102), WHITE);
-    assert_eq!(c.hash(), 0x8b7b_5de5_a307_fcb6);
+    assert_eq!(c.hash(), 0xc2af_ccc6_01a1_177b);
 }
 
 /// 50 bars at 16 px in a wide window: lay out the page, draw it, and give the layout rectangle of the run and the columns of ink of each bar.
 fn bars(family: &str) -> (bare_layout::fragment::Rect, Vec<(u32, u32)>) {
-    let mut doc = tree::parse(&format!("<!doctype html><body style='margin:0;font-family:{family}'><div style='width:2000px'>{}</div>", "|".repeat(50)));
+    let mut doc = tree::parse(&format!("<!doctype html><body style='margin:0;font-family:{family};font-size:16px'><div style='width:2000px'>{}</div>", "|".repeat(50)));
     let viewport = (2000.0, 40.0);
     let mut rules = RuleSet::new(viewport);
     rules.add(&mut doc, UA_CSS, Origin::UserAgent);
@@ -271,7 +271,7 @@ fn text_fixture() {
         }
     }
     assert!(best >= 9 * 9, "an underline and a strike-through are rows of ink: {best}");
-    assert_eq!(c.hash(), 0xd7f1_5f95_86fe_82db);
+    assert_eq!(c.hash(), 0xe719_5b38_13a2_7391);
 }
 
 #[test]
@@ -293,7 +293,7 @@ fn login_fixture() {
     assert!(ink(&c, 63, 104, 150, 116, WHITE).is_some(), "the value of the email field");
     // The error message is red: its ink has the color of the text where the coverage is full.
     assert!(c.pixels.contains(&rgb(0xb9, 0x1c, 0x1c)));
-    assert_eq!(c.hash(), 0x00b0_103c_082b_5593);
+    assert_eq!(c.hash(), 0x6b6a_e4b5_943b_fc67);
 }
 
 #[test]
@@ -399,7 +399,7 @@ fn positioned_boxes_and_floats_paint_over_block_backgrounds() {
 
 /// A page with no margin, so that a box is at (0, 0).
 fn bare(body: &str) -> Canvas<'static> {
-    render(&format!("<!doctype html><style>body{{margin:0}}</style>{body}"))
+    render(&format!("<!doctype html><style>body{{margin:0}}input,button,select{{font-family:monospace}}</style>{body}"))
 }
 
 const GRAY: u32 = 0xff76_7676;
@@ -506,10 +506,10 @@ fn dashed_and_dotted_borders_have_chromes_pattern() {
     let d = bare("<div style='width:60px;height:20px;border:2px dotted #000'></div>");
     let row: Vec<bool> = (0..12).map(|x| d.pixel(x, 0) == black).collect();
     assert_eq!(row[..3], [true, true, false]);
-    // 6 px dotted: round dots (the corner of the dot's box is white).
+    // 6 px dotted: round dots (the corner of the dot's box has a little of the color).
     let r = bare("<div style='width:60px;height:20px;border:6px dotted #000'></div>");
     assert_eq!(r.pixel(3, 3), black);
-    assert_eq!(r.pixel(0, 0), WHITE);
+    assert_eq!(r.pixel(0, 0), rgb(0xd1, 0xd1, 0xd1));
 }
 
 #[test]
@@ -525,13 +525,13 @@ fn border_width_snaps_like_chrome() {
 #[test]
 fn opacity_mixes_the_whole_box() {
     let c = bare("<div style='width:20px;height:20px;background:#000;opacity:.5'><div style='width:10px;height:10px;background:#fff'></div></div>");
-    // 50% of black over white is 127 or 128 gray, and the white child shows no more than the white page: it is in the layer.
-    assert_eq!(c.pixel(15, 15), rgb(127, 127, 127));
+    // 50% of black over white is gray 126 in a layer of Chrome, and the white child shows no more than the white page: it is in the layer.
+    assert_eq!(c.pixel(15, 15), rgb(126, 126, 126));
     assert_eq!(c.pixel(5, 5), WHITE);
     // The children do not show through each other: two overlapping children of a layer mix once.
     let g = bare("<div style='position:relative;width:30px;height:30px;opacity:.5'><div style='position:absolute;width:20px;height:20px;background:#000'></div><div style='position:absolute;left:10px;top:10px;width:20px;height:20px;background:#000'></div></div>");
-    assert_eq!(g.pixel(15, 15), rgb(127, 127, 127), "overlap: the same gray, not darker");
-    assert_eq!(g.pixel(5, 5), rgb(127, 127, 127));
+    assert_eq!(g.pixel(15, 15), rgb(126, 126, 126), "overlap: the same gray, not darker");
+    assert_eq!(g.pixel(5, 5), rgb(126, 126, 126));
     // 0 paints nothing, 1 is plain.
     assert_eq!(bare("<div style='width:20px;height:20px;background:#000;opacity:0'></div>").pixel(5, 5), WHITE);
     assert_eq!(bare("<div style='width:20px;height:20px;background:#000;opacity:1'></div>").pixel(5, 5), rgb(0, 0, 0));
@@ -750,8 +750,8 @@ fn the_svg_fixture() {
     let c = render(fixture!("svg"));
     // The first icon: a chevron of 2 px strokes in the color of the text (#123), with round ends, in a box of 24 px at (8, 8).
     assert!(ink(&c, 8, 8, 32, 32, WHITE).is_some());
-    // Against Chrome 159: 0.02% of the pixels differ, none clearly. The largest difference is at an arc that the top of its `<svg>` cuts.
-    assert_eq!(c.hash(), 0xdafd_76ba_8737_c2eb);
+    // Against Chrome 159: 5 pixels differ, none clearly. The largest difference is at an arc that the top of its `<svg>` cuts.
+    assert_eq!(c.hash(), 0xa9e26ba7413c1103);
 }
 
 #[test]
@@ -781,9 +781,8 @@ fn a_rounded_dashed_or_dotted_border_follows_the_curve_in_dashes() {
 #[test]
 fn the_round_borders_fixture() {
     let c = render(fixture!("roundborders"));
-    // Against Chrome 155 (a picture of 400 by 800): 4,694 of 320,000 pixels differ, 1,239 by more than 64 levels (the ends of the dashes). Before the
-    // dashes followed the curve: 8,042 and 5,752.
-    assert_eq!(c.hash(), 0x84b5_d476_67ed_0167);
+    // Against Chrome 159: 4,554 pixels differ, most at the ends of the dashes.
+    assert_eq!(c.hash(), 0xc412_6d62_3562_ee11);
 }
 
 #[test]

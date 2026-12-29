@@ -1,11 +1,13 @@
 //! What an SVG element takes from another one by `url(#id)`: `linearGradient` and `radialGradient`, `marker`, `clipPath` and `mask`.
 //!
-//! Not built: `pattern`, the focus point of a `radialGradient`, `spreadMethod: reflect`, the region of a mask, text in a `clipPath`, and the
+//! Not built: `pattern`, the focus point of a `radialGradient`, `spreadMethod: reflect`, text in a `clipPath`, and the
 //! cut of a marker at its own box.
 
 use super::look::On;
-use super::{Map, NativeMath, Out, Shape, Span, attr, contour, extent, num, shape, transform, walk};
-use bare_css::path::{Sub, segments};
+use super::{How, Map, NativeMath, Out, Shape, Span, attr, contour, extent, num, shape, transform, walk};
+use super::curves;
+use crate::analytic::Seg;
+use bare_css::path::{Sub, Verb, segments};
 use bare_css::values::{Property, Value};
 use bare_html::dom::{NodeData, NodeId};
 
@@ -16,7 +18,8 @@ const MAX_DEPTH: u8 = 4;
 pub struct Server {
     /// The place `(x, y)` in pixels to the place along the gradient.
     pub field: Along,
-    pub stops: Vec<(f32, u32)>,
+    /// The place, the color, and its alpha from 0 to 1 (not cut to 255 steps: Chrome keeps the `stop-opacity` as it is).
+    pub stops: Vec<(f32, u32, f32)>,
     pub repeat: bool,
 }
 
@@ -54,16 +57,16 @@ impl<'a> On<'a> {
             }
         }
         let get = |name: &str| chain.iter().find_map(|&n| attr(self.doc, n, name));
-        let mut stops: Vec<(f32, u32)> = Vec::new();
+        let mut stops: Vec<(f32, u32, f32)> = Vec::new();
         for s in chain.iter().find(|&&n| self.kids(n).next().is_some()).into_iter().flat_map(|&n| self.kids(n)).filter(|&s| self.doc.element_name(s) == "stop") {
             let at = attr(self.doc, s, "offset").and_then(super::alpha).unwrap_or(0.0).max(stops.last().map_or(0.0, |l| l.0));
             let color = match self.own(s, "stop-color", Property::StopColor) {
-                Some(super::look::Given::Css(Value::Color(c))) => crate::display::argb(c),
+                Some(super::look::Given::Css(Value::Color(c))) => crate::display::ink(c),
                 Some(super::look::Given::Text(t)) => color(t).unwrap_or(0xff00_0000),
                 _ => 0xff00_0000,
             };
             let a = self.own(s, "stop-opacity", Property::StopOpacity).and_then(|g| g.alpha()).unwrap_or(1.0) * k;
-            stops.push((at, ((color >> 24) as f32 * a).round() as u32 * 0x100_0000 | color & 0xff_ffff));
+            stops.push((at, color, (color >> 24) as f32 / 255.0 * a));
         }
         if stops.is_empty() {
             return None;
@@ -80,7 +83,7 @@ impl<'a> On<'a> {
             view = (1.0, 1.0);
         }
         if let Some(t) = get("gradientTransform").and_then(transform) {
-            map = map.then(t);
+            map = map.after(t);
         }
         let of = |name: &str, base: f32, start: f32| get(name).and_then(|v| super::look::Given::Text(v).len(base)).unwrap_or(start * base);
         let field = if self.doc.element_name(top) == "linearGradient" {
@@ -114,8 +117,8 @@ impl<'a> On<'a> {
     }
 
     /// The polygons of the `<clipPath>` `clip` for an element with the box `bounds` in the user space `map`, and whether the even-odd rule fills
-    /// them. The shapes are turned the same way, so that the non-zero rule makes their union.
-    pub fn clip(&self, clip: NodeId, bounds: impl Fn() -> [f32; 4], map: Map, buf: &mut Vec<(f32, f32)>) -> bool {
+    /// them. The shapes are turned the same way, so that the non-zero rule makes their union. One shape alone is also given as its curves.
+    pub fn clip(&self, clip: NodeId, bounds: impl Fn() -> [f32; 4], map: Map, buf: &mut Vec<(f32, f32)>) -> (bool, Option<(Vec<Seg>, How)>) {
         let mut map = map;
         if attr(self.doc, clip, "clipPathUnits").is_some_and(|v| v.trim() == "objectBoundingBox") {
             let [x0, y0, x1, y1] = bounds();
@@ -123,6 +126,7 @@ impl<'a> On<'a> {
         }
         let map = self.matrix::<NativeMath>(clip, map);
         let mut evenodd = false;
+        let (mut path, mut n) = (None, 0);
         for child in self.kids(clip) {
             let map = self.matrix::<NativeMath>(child, map);
             let subs = shape::<NativeMath>(self, child, self.doc.element_name(child), map.s);
@@ -138,8 +142,32 @@ impl<'a> On<'a> {
                 if area < 0.0 { contour(buf, pts.rev()) } else { contour(buf, pts) }
             }
             evenodd |= self.nearest(child, "clip-rule", Property::ClipRule).is_some_and(|g| g.word() == "evenodd");
+            n += 1;
+            let name = self.doc.element_name(child);
+            path = curves::outline(self, child, name).filter(|_| n == 1).map(|p| curves::clip(&p, name, map, evenodd));
         }
-        evenodd
+        (evenodd, path)
+    }
+
+    /// Chrome cuts to the box around the one shape of a `<clipPath>` too, to whole user units, and then to the shape `pts` (in pixels). Where a side of the box
+    /// is in a pixel that the shape cuts, the pixel is cut two times. `None`: the box changes nothing, or the shape is a box or a round box.
+    fn around(&self, clip: NodeId, map: Map, pts: &[(f32, f32)], bounds: impl Fn() -> [f32; 4]) -> Option<[(f32, f32); 4]> {
+        let child = self.kids(clip).next()?;
+        if map.m[1] != 0.0 || map.m[2] != 0.0 || matches!(self.doc.element_name(child), "circle" | "ellipse" | "rect") || crate::effect::upright(pts).is_some() {
+            return None;
+        }
+        let mut own = Map::new([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        if attr(self.doc, clip, "clipPathUnits").is_some_and(|v| v.trim() == "objectBoundingBox") {
+            let [x0, y0, x1, y1] = bounds();
+            own = own.then([x1 - x0, 0.0, 0.0, y1 - y0, x0, y0]);
+        }
+        let mut span: Span = None;
+        extent::<NativeMath>(self, child, self.matrix::<NativeMath>(child, self.matrix::<NativeMath>(clip, own)), &mut span);
+        let [x0, y0, x1, y1] = span?;
+        let b = [(x0.floor(), y0.floor()), (x1.ceil(), y0.floor()), (x1.ceil(), y1.ceil()), (x0.floor(), y1.ceil())].map(|p| map.at(p));
+        let sides = |p: &[(f32, f32)]| p.iter().filter(|p| !p.0.is_nan()).fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |r, p| [r[0].min(p.0), r[1].min(p.1), r[2].max(p.0), r[3].max(p.1)]);
+        let (r, p) = (sides(&b), sides(pts));
+        (p[0].floor() < r[0] || p[1].floor() < r[1] || p[2].ceil() > r[2] || p[3].ceil() > r[3]).then_some(b)
     }
 
     /// Draw the content of the `<mask>` `mask`. Gives whether its luminance counts, not only its alpha.
@@ -151,6 +179,21 @@ impl<'a> On<'a> {
         }
         walk(&On { depth: self.depth + 1, ..*self }, mask, map, 1.0, out, &mut Vec::new());
         self.own(mask, "mask-type", Property::MaskType).is_none_or(|g| g.word() != "alpha")
+    }
+
+    /// The box that the `<mask>` `mask` can show, for an element with the box `bounds` in the user space `map`. The second
+    /// one is for a region in units of the box: Chrome has it larger, to whole user units, for the edges that make a clip soft.
+    fn region(&self, mask: NodeId, bounds: impl Fn() -> [f32; 4], map: Map) -> ([(f32, f32); 4], Option<[(f32, f32); 4]>) {
+        let get = |name: &str, of: f32, other: f32| attr(self.doc, mask, name).and_then(|v| super::look::Given::Text(v).len(of)).unwrap_or(other * of);
+        let user = attr(self.doc, mask, "maskUnits").is_some_and(|v| v.trim() == "userSpaceOnUse");
+        let [x0, y0, x1, y1] = if user { [0.0, 0.0, self.view.0, self.view.1] } else { bounds() };
+        // In the units of the box, a number is a part of it.
+        let len = |name: &str, of: f32, other: f32| if user { get(name, of, other) } else { get(name, 1.0, other) * of };
+        let (w, h) = (x1 - x0, y1 - y0);
+        let (x, y) = (x0 + len("x", w, -0.1), y0 + len("y", h, -0.1));
+        let (x1, y1) = (x + len("width", w, 1.2), y + len("height", h, 1.2));
+        let corners = |x: f32, y: f32, x1: f32, y1: f32| [(x, y), (x1, y), (x1, y1), (x, y1)].map(|p| map.at(p));
+        (corners(x, y, x1, y1), (!user).then(|| corners(x.floor(), y.floor(), x1.ceil(), y1.ceil())))
     }
 
     /// Open the clip and the mask of `node`. Gives how many `Shape::End` close them, or `None` when nothing of the element shows.
@@ -165,17 +208,22 @@ impl<'a> On<'a> {
         };
         if let Some(clip) = link("clip-path", Property::ClipPath).and_then(|id| self.find(&id, &["clipPath"])) {
             let mut buf = Vec::new();
-            let evenodd = self.clip(clip, || self.bounds(node), map, &mut buf);
+            let (evenodd, path) = self.clip(clip, || self.bounds(node), map, &mut buf);
             if buf.is_empty() {
                 return None;
             }
-            out(Shape::Clip(&buf, evenodd));
+            if path.is_some() && let Some(b) = self.around(clip, map, &buf, || self.bounds(node)) {
+                let path = curves::clip(&[Verb::Move(b[0]), Verb::Line(b[1]), Verb::Line(b[2]), Verb::Line(b[3]), Verb::Close], "rect", Map::new([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]), false);
+                out(Shape::Clip(&b, false, Some(path)));
+                n += 1;
+            }
+            out(Shape::Clip(&buf, evenodd, path));
             n += 1;
         }
         if let Some(mask) = link("mask", Property::MaskImage).and_then(|id| self.find(&id, &["mask"])) {
             out(Shape::Mask);
             let luminance = self.mask(mask, || self.bounds(node), map, out);
-            out(Shape::Masked { luminance });
+            out(Shape::Masked { luminance, region: self.region(mask, || self.bounds(node), map) });
             n += 1;
         }
         Some(n)
@@ -260,7 +308,7 @@ fn color(text: &str) -> Option<u32> {
     let mut out = Vec::new();
     bare_css::values::parse_declaration("fill", text, false, &mut Default::default(), &mut out);
     match out.first()?.value {
-        Value::Color(c) => Some(crate::display::argb(c)),
+        Value::Color(c) => Some(crate::display::ink(c)),
         _ => None,
     }
 }
@@ -270,7 +318,7 @@ pub(crate) fn html_clip(doc: &bare_html::dom::Document, styles: &bare_css::casca
     let on = On::new(doc, Some(styles), styles.groups(), doc.root(), (r[2] - r[0], r[3] - r[1]));
     let clip = on.find(id, &["clipPath"])?;
     let mut buf = Vec::new();
-    let evenodd = on.clip(clip, || [0.0, 0.0, r[2] - r[0], r[3] - r[1]], Map::new([1.0, 0.0, 0.0, 1.0, r[0], r[1]]), &mut buf);
+    let (evenodd, _) = on.clip(clip, || [0.0, 0.0, r[2] - r[0], r[3] - r[1]], Map::new([1.0, 0.0, 0.0, 1.0, r[0], r[1]]), &mut buf);
     Some((buf, evenodd))
 }
 

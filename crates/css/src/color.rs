@@ -76,6 +76,36 @@ enum Arg {
 /// Read the arguments of `rgb(`, `rgba(`, `hsl(` or `hsla(`, up to and with the `)`, and make the color.
 /// Call it after the tokenizer gave the `Function` token. On an error, it gives `None`, and it reads to the `)` anyway.
 pub fn parse_function(name: &str, tokens: &mut Tokens<'_>) -> Option<Color> {
+    let ([r, g, b], a) = channels(name, tokens)?;
+    Some(Color { r: to_byte(r), g: to_byte(g), b: to_byte(b), a: to_byte(a * 255.0) })
+}
+
+/// `parse_function` for a color stop: sRGB and alpha, 0 to 1. Chrome keeps the fractions there, except the one of the alpha of `rgb()` with
+/// commas.
+pub(crate) fn parse_fine(name: &str, tokens: &mut Tokens<'_>) -> Option<[f32; 4]> {
+    let old = has_commas(tokens);
+    let (rgb, a) = channels(name, tokens)?;
+    let [r, g, b] = rgb.map(|v| v.clamp(0.0, 255.0) / 255.0);
+    Some([r, g, b, if old && is_rgb(name) { f32::from(to_byte(a * 255.0)) / 255.0 } else { a.clamp(0.0, 1.0) }])
+}
+
+/// Are the arguments that come next in the old form: `1, 2, 3, .4)`?
+pub(crate) fn has_commas(tokens: &Tokens<'_>) -> bool {
+    let mut depth = 0;
+    let end = tokens.rest().bytes().find(|&b| {
+        depth += i32::from(b == b'(') - i32::from(b == b')');
+        depth < 0 || depth == 0 && matches!(b, b',' | b'/')
+    });
+    end == Some(b',')
+}
+
+/// Is `name` the function `rgb` or `rgba`?
+pub(crate) fn is_rgb(name: &str) -> bool {
+    name.eq_ignore_ascii_case("rgb") || name.eq_ignore_ascii_case("rgba")
+}
+
+/// Red, green and blue of 0 to 255, and the alpha of 0 to 1, not rounded and not cut.
+fn channels(name: &str, tokens: &mut Tokens<'_>) -> Option<([f32; 3], f32)> {
     let mut args: [Option<Arg>; 4] = [None; 4];
     let (mut count, mut commas, mut slash, mut ok) = (0, 0, false, true);
     let mut after_arg = false;
@@ -130,19 +160,19 @@ pub fn parse_function(name: &str, tokens: &mut Tokens<'_>) -> Option<Color> {
         return None;
     }
     let alpha = match args[3] {
-        None => 255,
-        Some(Arg::Number(v)) => to_byte(v * 255.0),
-        Some(Arg::Percent(v)) => to_byte(v * 2.55),
+        None => 1.0,
+        Some(Arg::Number(v)) => v,
+        Some(Arg::Percent(v)) => v / 100.0,
         Some(Arg::Angle(_)) => return None,
     };
     let (a, b, c) = (args[0]?, args[1]?, args[2]?);
-    if name.eq_ignore_ascii_case("rgb") || name.eq_ignore_ascii_case("rgba") {
+    if is_rgb(name) {
         let channel = |arg: Arg| match arg {
-            Arg::Number(v) => Some(to_byte(v)),
-            Arg::Percent(v) => Some(to_byte(v * 2.55)),
+            Arg::Number(v) => Some(v),
+            Arg::Percent(v) => Some(v * 2.55),
             Arg::Angle(_) => None,
         };
-        Some(Color { r: channel(a)?, g: channel(b)?, b: channel(c)?, a: alpha })
+        Some(([channel(a)?, channel(b)?, channel(c)?], alpha))
     } else {
         let hue = match a {
             Arg::Number(v) | Arg::Angle(v) => v,
@@ -154,7 +184,7 @@ pub fn parse_function(name: &str, tokens: &mut Tokens<'_>) -> Option<Color> {
             Arg::Angle(_) => None,
         };
         let (r, g, b) = hsl_to_rgb(hue, percent(b)?, percent(c)?);
-        Some(Color { r: to_byte(r * 255.0), g: to_byte(g * 255.0), b: to_byte(b * 255.0), a: alpha })
+        Some(([r * 255.0, g * 255.0, b * 255.0], alpha))
     }
 }
 
@@ -339,7 +369,7 @@ mod modern_tests {
 
     #[test]
     fn modern_primary_and_neutral_colors_are_not_dropped() {
-        assert_eq!(parsed("oklch(100% 0 0)"), Some(Color { r:255, g:255, b:255, a:255 }));
+        assert_eq!(parsed("oklch(100% 0 0)").map(crate::wide::plain), Some(Color { r:255, g:255, b:255, a:255 }));
         assert_eq!(parsed("color(srgb 1 0 0 / .5)"), Some(Color { r:255, g:0, b:0, a:128 }));
         assert!(parsed("oklch(48.8% .217 264)").is_some());
     }

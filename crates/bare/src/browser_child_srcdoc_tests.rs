@@ -73,3 +73,11 @@ fn a_sandbox_without_allow_same_origin_has_an_opaque_origin() {
     let both = run("allow-scripts allow-same-origin");
     assert!(both.contains("stolen;") && both.contains("@same+source;"), "{both}");
 }
+
+#[test]
+fn the_window_of_a_frame_is_its_content_box() {
+    let run = |style: &str| log_of(Box::leak(format!("<body><script>var f = document.createElement('iframe'); f.style.cssText = '{style}'; document.body.appendChild(f); f.offsetWidth; f.srcdoc = '<script>parent.postMessage(innerWidth + \"x\" + innerHeight, \"*\")<\\/script>'</script>").into_boxed_str())).0;
+    assert_eq!(run("width: 200px; height: 100px"), "200x100@same+source;");
+    assert_eq!(run("width: 200px; height: 100px; box-sizing: border-box"), "196x96@same+source;");
+    assert_eq!(run("width: 200px; height: 100px; box-sizing: border-box; border: 0; padding: 5px"), "190x90@same+source;");
+}

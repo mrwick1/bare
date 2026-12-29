@@ -1,8 +1,6 @@
 //! A box under any matrix (a turn by any angle, a scale, a skew). `turned` in `lib.rs` does the exact case.
 //!
-//! The canvas has no alpha, so the body of the box is drawn twice into bitmaps of its own: over white, then over black. A pixel that the body
-//! covers in part shows the same in both with a difference of `255 * (1 - alpha)`. That gives the alpha, and the color times alpha is the pixel
-//! over black. Then each pixel of the canvas inside the box takes its color from the four pixels around the point that the inverse matrix gives
+//! The body of the box is drawn into a clear bitmap of its own. Then each pixel of the canvas inside the box takes its color from the four pixels around the point that the inverse matrix gives
 //! (a bilinear sample), and is put over what the canvas has. The edge of the box is smooth: a ring of clear pixels is around the bitmap.
 //! Windows draws the same pixels: no platform code.
 
@@ -35,21 +33,6 @@ pub(crate) fn take(st: &mut State, n: usize, fill: u32) -> Vec<u32> {
     v
 }
 
-/// `map` is a box drawn over white, and `black` the same box over black. Make `map` its premultiplied pixels with their alpha: the alpha comes from the
-/// difference, and the color over black is right as it is. A color is never over its alpha.
-pub(crate) fn alpha(map: &mut [u32], black: &[u32]) {
-    for (p, &k) in map.iter_mut().zip(black) {
-        let o = *p;
-        if o == k {
-            continue;
-        }
-        let d = |s: u32| ((o >> s) & 255).saturating_sub((k >> s) & 255);
-        let a = 255 - ((d(16) + d(8) + d(0)) / 3).min(255);
-        let c = |s: u32| ((k >> s) & 255).min(a) << s;
-        *p = a << 24 | c(16) | c(8) | c(0);
-    }
-}
-
 /// Draw `body`, the items of the box `r` (page pixels), on `canvas` under the matrix `m`. `clip` and `bounds` are as for `turned`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn smooth(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRect, m: bare_css::transform::Mat, off: (i32, i32), clip: IRect, bounds: IRect) {
@@ -57,17 +40,11 @@ pub(crate) fn smooth(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRec
     // The bitmap has one clear pixel all around.
     let (w, h) = ((r.x1 - r.x0) as usize + 2, (r.y1 - r.y0) as usize + 2);
     let inner = IRect { x0: 1, y0: 1, x1: w as i32 - 1, y1: h as i32 - 1 };
-    let mut both = [(0xffff_ffff, Vec::new()), (0xff00_0000, Vec::new())];
-    for (fill, px) in both.iter_mut() {
-        let mut sub = Canvas { width: w as u32, height: h as u32, pixels: canvas::Pixels::Own(take(st, w * h, *fill)) };
-        st.clips.push(inner);
-        items(st, &mut sub, body, (1 - r.x0, 1 - r.y0));
-        st.clips.pop();
-        *px = sub.pixels.into_vec();
-    }
-    let [(_, mut map), (_, black)] = both;
-    alpha(&mut map, &black);
-    st.spare.push(black);
+    let mut sub = Canvas { width: w as u32, height: h as u32, pixels: canvas::Pixels::Own(take(st, w * h, 0)), by: (0.0, 0.0), nest: crate::gradient::Nest::PAGE, soft: Vec::new(), cut: None, far: crate::hair::ALL };
+    st.clips.push(inner);
+    items(st, &mut sub, body, (1 - r.x0, 1 - r.y0));
+    st.clips.pop();
+    let mut map = sub.pixels.into_vec();
     map[..w].fill(0);
     map[(h - 1) * w..].fill(0);
     for row in map.chunks_mut(w) {

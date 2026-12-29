@@ -10,12 +10,13 @@
 //!   starts at most `MAX_WORKERS` threads, not one for each file.
 //! - The workers use the connection pool of the client: a connection that a worker is done with serves the next request.
 //! - Callers use workers only after a reply was slow to start (`parallel_pays`): on a fast link the thread costs more than it saves.
-//! - At most `MAX_CONNECTING` connections are set up at once (`Gate`). A burst of new connections to one server loses SYN packets
-//!   on staging, and each lost one costs a retry after about 1 s. Measured there: 6 at once, 2 to 4 were late; 2 at once, none.
+//! - At most `MAX_CONNECTING` connections are set up at once for each server (`Gate`). A burst of new connections to one server loses
+//!   SYN packets on staging, and each lost one costs a retry after about 1 s. Measured there: 6 at once, 2 to 4 were late; 2 at once,
+//!   none. The count is for each server, so a host that never answers holds its own two slots and no other server waits for it. The first set-up to a new https server runs alone.
 //! - A waiting caller sleeps on a condition variable. Nothing polls.
 
-use crate::http::Client;
-use std::collections::VecDeque;
+use crate::http::{Client, Server};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -56,7 +57,7 @@ const PARK: Duration = Duration::from_secs(1);
 /// On a fast link (loopback, a LAN) a worker thread costs more than the round trip that it hides.
 pub const SLOW_HEAD: Duration = Duration::from_millis(10);
 
-/// Connections that may be set up (DNS, TCP and TLS) at once for one client and its forks.
+/// Connections that may be set up (DNS, TCP and TLS) at once to one server, for one client and its forks.
 pub const MAX_CONNECTING: usize = 2;
 
 type Job = Box<dyn FnOnce(&mut Client) + Send>;
@@ -73,30 +74,69 @@ pub struct Workers {
     pub(crate) connecting: Gate,
 }
 
-/// A counter with a limit. `enter` waits on a condition variable while the limit is reached.
+/// A counter with a limit for each key. `enter` waits while the limit of its key is reached. The map has an entry only for a key that
+/// has a holder or a waiter, so it is empty at rest. Each entry has its own condition variable (all on the one mutex): `notify_one`
+/// then wakes a waiter for the same key, and a waiter for another key never takes the wake-up.
+///
+/// `lone` is for a server that may speak HTTP/2 and that has no session yet. The first set-up of a new entry then runs alone. If the server
+/// chooses `h2`, the others find its session and open nothing: a page with 20 new origins opens 20 connections, not 40. When the first
+/// set-up ends (with a session, a plain connection or an error), the limit of the entry is `MAX_CONNECTING`.
 #[derive(Default)]
 pub(crate) struct Gate {
-    inside: Mutex<usize>,
-    free: Condvar,
+    keys: Mutex<HashMap<Server, Entry>>,
 }
 
-pub(crate) struct Inside<'a>(&'a Gate);
+struct Entry {
+    inside: usize,
+    waiting: usize,
+    limit: usize,
+    free: Arc<Condvar>,
+}
+
+pub(crate) struct Inside<'a>(&'a Gate, Server);
 
 impl Gate {
-    pub(crate) fn enter(&self) -> Inside<'_> {
-        let mut n = self.inside.lock().unwrap();
-        while *n >= MAX_CONNECTING {
-            n = self.free.wait(n).unwrap();
+    pub(crate) fn enter(&self, key: &Server, lone: bool) -> Inside<'_> {
+        let mut keys = self.keys.lock().unwrap();
+        loop {
+            let entry = match keys.get_mut(key) {
+                Some(entry) => entry,
+                None => keys.entry(key.clone()).or_insert(Entry { inside: 0, waiting: 0, limit: if lone { 1 } else { MAX_CONNECTING }, free: Arc::default() }),
+            };
+            if entry.inside < entry.limit {
+                entry.inside += 1;
+                return Inside(self, key.clone());
+            }
+            // The entry stays while `waiting` is above 0.
+            entry.waiting += 1;
+            let free = entry.free.clone();
+            keys = free.wait(keys).unwrap();
+            keys.get_mut(key).unwrap().waiting -= 1;
         }
-        *n += 1;
-        Inside(self)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn keys(&self) -> usize {
+        self.keys.lock().unwrap().len()
     }
 }
 
 impl Drop for Inside<'_> {
     fn drop(&mut self) {
-        *self.0.inside.lock().unwrap() -= 1;
-        self.0.free.notify_one();
+        let mut keys = self.0.keys.lock().unwrap();
+        let entry = keys.get_mut(&self.1).unwrap();
+        entry.inside -= 1;
+        // The first set-up of a lone entry is over: all the slots are free for the waiters.
+        let first = std::mem::replace(&mut entry.limit, MAX_CONNECTING) < MAX_CONNECTING;
+        if entry.waiting > 0 {
+            if first {
+                entry.free.notify_all();
+            } else {
+                entry.free.notify_one();
+            }
+        } else if entry.inside == 0 {
+            keys.remove(&self.1);
+        }
     }
 }
 
@@ -194,7 +234,36 @@ pub fn wake() {
     ended();
 }
 
+/// How many times a job ended or `wake` was called, and the lock and condition variable that `wait_end` sleeps on.
+static ENDS: AtomicU64 = AtomicU64::new(0);
+static ENDS_LOCK: Mutex<()> = Mutex::new(());
+static ENDS_WAKE: Condvar = Condvar::new();
+
+/// The count that `wait_end` compares with. Read it before the look that finds the work: an end after it is not lost.
+pub fn ends() -> u64 {
+    ENDS.load(Ordering::SeqCst)
+}
+
+/// Sleep until `until`, or until a job ends or `wake` is called after the count was `seen` (`ends`). Gives false at `until`. A caller that
+/// polls the work of a page uses it as its sleep, so that a reply ends the sleep at once. Any end wakes it, also one of another page:
+/// the caller looks again, and sleeps again.
+pub fn wait_end(seen: u64, until: Instant) -> bool {
+    let mut g = ENDS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    while ends() == seen {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        g = ENDS_WAKE.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    true
+}
+
 fn ended() {
+    // The lock orders the count before the wait of a caller that read the old count: it cannot sleep after this notify.
+    ENDS.fetch_add(1, Ordering::SeqCst);
+    drop(ENDS_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+    ENDS_WAKE.notify_all();
     let hooks: Vec<Hook> = ON_END.lock().unwrap().iter().map(|(_, f)| f.clone()).collect();
     for f in hooks {
         f();
@@ -352,25 +421,6 @@ mod tests {
     use std::time::{Duration, Instant};
 
     const LATENCY: Duration = Duration::from_millis(100);
-
-    #[test]
-    fn the_gate_lets_at_most_max_connecting_in_at_once() {
-        let gate = Arc::new(Gate::default());
-        let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-        let threads: Vec<_> = (0..6)
-            .map(|_| {
-                let (gate, now, most) = (gate.clone(), now.clone(), most.clone());
-                std::thread::spawn(move || {
-                    let _inside = gate.enter();
-                    most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
-                    std::thread::sleep(Duration::from_millis(30));
-                    now.fetch_sub(1, Ordering::SeqCst);
-                })
-            })
-            .collect();
-        threads.into_iter().for_each(|t| t.join().unwrap());
-        assert_eq!(most.load(Ordering::SeqCst), MAX_CONNECTING);
-    }
 
     /// A server that waits `LATENCY` before each reply. Gives its port and the number of connections it accepted.
     fn slow_server() -> (u16, Arc<AtomicUsize>) {

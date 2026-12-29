@@ -5,6 +5,7 @@
 
 use crate::canvas::{Canvas, IRect, Shape};
 use crate::display::argb;
+use crate::gradient::Nest;
 use bare_layout::scroll::Bar;
 
 /// The sizes of a bar in whole device pixels, and its colors.
@@ -36,6 +37,8 @@ impl Look {
     /// The place of the thumb along a bar that is `len` long: its start and its end. `client` is what shows, `content` the whole,
     /// `offset` how far it is scrolled.
     fn thumb(&self, len: i32, client: f32, content: f32, offset: f32) -> (i32, i32) {
+        // The bar counts in whole pixels, as `scrollHeight` does.
+        let (client, content) = (client.round(), content.round());
         let from = self.button(len);
         let track = len - 2 * from;
         let t = if content > 0.0 { (track as f32 * client / content).round() as i32 } else { track };
@@ -80,7 +83,17 @@ impl Look {
         let (a, z) = self.thumb(len, client, content, offset);
         if z > a {
             let b = (self.width - self.thick) / 2;
-            canvas.fill_shape(&Shape::new(rect(a, z, b, b + self.thick), [self.thick as f32 / 2.0; 8]), self.thumb, clip);
+            // Chrome draws the shortest thumb once and stretches its middle, so each end has the numbers of that small picture.
+            let (short, half) = ((self.thick + 1).min(z - a), self.thick / 2 + 1);
+            let page = canvas.nest;
+            let ends = if short < z - a { [(a, a, a + half), (z - short, z - half, z)] } else { [(a, a, z), (a, z, z)] };
+            for (at, from, to) in ends {
+                let r = rect(at, at + short, b, b + self.thick);
+                canvas.nest = Nest::surface(r);
+                canvas.fill_shape(&Shape::new(r, [self.thick as f32 / 2.0; 8]), self.thumb, rect(from, to, b, b + self.thick).intersect(clip));
+            }
+            canvas.nest = page;
+            canvas.fill(rect(ends[0].2, ends[1].1, b, b + self.thick).intersect(clip), self.thumb);
         }
     }
 }

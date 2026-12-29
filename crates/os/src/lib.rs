@@ -22,6 +22,7 @@ pub mod dl {
     }
 }
 pub mod dns;
+pub mod fontconfig;
 pub mod fs;
 pub mod ipc;
 pub mod metrics;

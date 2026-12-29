@@ -31,7 +31,7 @@
 //!
 //! **Weak ones.** The slot holds a [`WeakTab`] (an ephemeron table keyed by address). The collector keeps a value only while its key is
 //! alive (`gc.rs`). Only an object is a key: a symbol is a leaf cell, and the collector would never release a value that waits for one.
-use crate::lazy::{Ent, m};
+use crate::lazy::{Ent, m, script};
 use crate::builtins::{NativeFn, arg};
 use crate::bi_symbol::{ITERATOR, SPECIES, TO_STRING_TAG};
 use crate::cell::Layout;
@@ -591,6 +591,24 @@ fn weakset_ctor(rt: &mut Realm, _this: Value, args: &[Value]) -> R<Value> {
 
 // ---- Map ----
 
+/// For `Map.groupBy` in `prelude.js`: a new `Map` with no arguments, else the array at a key of the `Map`, made when it is not there.
+pub(crate) fn prelude_group_of(rt: &mut Realm, _this: Value, args: &[Value]) -> R<Value> {
+    if args.is_empty() {
+        let t = Tab::new(&mut rt.heap, 3, MIN_CAP);
+        let proto = rt.colls().protos[0];
+        return Ok(rt.new_coll_at(K_MAP, t.c.value(), proto).value());
+    }
+    let (o, t) = rt.this_tab(args[0], K_MAP, "Map.groupBy")?;
+    let k = norm(arg(args, 1));
+    let h = rt.coll_hash(k);
+    if let Some(at) = rt.tab_find(t, k, h) {
+        return Ok(t.c.get(at + 1));
+    }
+    let list = rt.new_array(&[]);
+    rt.tab_set(o, t, k, list);
+    Ok(list)
+}
+
 fn map_get(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
     let (_, t) = rt.this_tab(this, K_MAP, "Map.prototype.get")?;
     let k = norm(arg(args, 0));
@@ -706,32 +724,53 @@ fn set_entries(rt: &mut Realm, this: Value, _args: &[Value]) -> R<Value> {
 
 // ---- iterators ----
 
-/// `next` of a `Map` or `Set` iterator: the cursor is the table and the packed index (`index << 2 | mode`) in the two slots.
+/// One step of a `Map` or `Set` iterator: the cursor is the table and the packed index (`index << 2 | mode`) in the two slots.
 fn iter_next(rt: &mut Realm, this: Value, kind: u32, what: &str) -> R<Value> {
     let Some(o) = Realm::obj(this).filter(|o| o.is_kind(kind)) else {
         return rt.type_error(&format!("{what} called on incompatible receiver"));
     };
-    let Some(c) = Realm::ctx(o.slot(&rt.shapes, 0)) else {
-        // Done: the iterator dropped its table.
-        return Ok(rt.iter_result(Value::UNDEFINED, true));
-    };
-    let packed = o.slot(&rt.shapes, 1).as_int().expect("a cursor") as usize;
-    let mut cur = Cur { t: Tab { c, w: if kind == K_MITER { 3 } else { 2 } }, i: packed >> 2 };
-    match cur.next() {
-        None => {
-            o.set_slot(&rt.shapes, 0, Value::UNDEFINED);
-            Ok(rt.iter_result(Value::UNDEFINED, true))
+    Ok(match rt.coll_next(o, kind) {
+        Some(v) => rt.iter_result(v, false),
+        None => rt.iter_result(Value::UNDEFINED, true),
+    })
+}
+
+impl Realm {
+    fn coll_next(&mut self, o: Obj, kind: u32) -> Option<Value> {
+        let c = Realm::ctx(o.slot(&self.shapes, 0))?;
+        let packed = o.slot(&self.shapes, 1).as_int().expect("a cursor") as usize;
+        let mut cur = Cur { t: Tab { c, w: if kind == K_MITER { 3 } else { 2 } }, i: packed >> 2 };
+        let Some((k, v)) = cur.next() else {
+            o.set_slot(&self.shapes, 0, Value::UNDEFINED);
+            return None;
+        };
+        o.set_slot(&self.shapes, 0, cur.t.c.value());
+        o.set_slot(&self.shapes, 1, Value::int((cur.i << 2 | packed & 3) as i32));
+        Some(match packed & 3 {
+            0 => k,
+            1 => v,
+            _ => self.new_array(&[k, v]),
+        })
+    }
+}
+
+/// The step of `iter_step` for the built-in iterators: `Some` when `next` is the original `next` of the iterator, which then runs with no result object.
+impl Realm {
+    pub(crate) fn coll_step(&mut self, it: Value, next: Value) -> Option<Option<Value>> {
+        let o = Realm::obj(it)?;
+        let kind = o.kind();
+        if kind != K_MITER && kind != K_SITER {
+            return None;
         }
-        Some((k, v)) => {
-            o.set_slot(&rt.shapes, 0, cur.t.c.value());
-            o.set_slot(&rt.shapes, 1, Value::int((cur.i << 2 | packed & 3) as i32));
-            let r = match packed & 3 {
-                0 => k,
-                1 => v,
-                _ => rt.new_array(&[k, v]),
-            };
-            Ok(rt.iter_result(r, false))
+        let f = self.natives[self.native_id(next)?].f as usize;
+        if f != if kind == K_MITER { map_iter_next as NativeFn as usize } else { set_iter_next as NativeFn as usize } {
+            return None;
         }
+        // The `next` of another realm makes its entries with the `Array` of that realm.
+        if self.home_realm(next) != self.active_realm() {
+            return None;
+        }
+        Some(self.coll_next(o, kind))
     }
 }
 
@@ -851,6 +890,8 @@ impl Realm {
             self.method(o, n, len, f);
             cells.push(self.get_named(o.value(), n).expect("method"));
         }
+        static MAP_STATICS: &[Ent] = &[script("groupBy", "map_groupBy")];
+        self.lazy_table(mc, MAP_STATICS);
         static MAP_PROTO: &[Ent] =
             &[m("get", 1, map_get), m("has", 1, map_has), m("delete", 1, map_delete), m("clear", 0, map_clear), m("forEach", 1, map_for_each), m("keys", 0, map_keys), m("values", 0, map_values)];
         static SET_PROTO: &[Ent] = &[m("has", 1, set_has), m("delete", 1, set_delete), m("clear", 0, set_clear), m("forEach", 1, set_for_each), m("entries", 0, set_entries)];

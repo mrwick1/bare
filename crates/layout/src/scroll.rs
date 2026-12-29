@@ -160,6 +160,95 @@ pub fn page_overflow(doc: &Document, styles: &Styles) -> (Keyword, Keyword) {
     body.map_or(r, get)
 }
 
+/// A scroll container that the walk of `areas` is in.
+struct Open {
+    /// Where its fragments end, and its place in `Areas::list`.
+    end: u32,
+    area: usize,
+    /// The corner that everything inside it reaches.
+    right: f32,
+    bottom: f32,
+    /// The corner that the margins of its own children reach. Its end padding comes after them, and only after them (Blink `InflowBounds`).
+    flow: (f32, f32),
+    pad: (f32, f32),
+    /// The next fragment that is its own child. 0: it only clips.
+    next: u32,
+    /// Flex, grid or a table: no margin inside collapses. Else layout has found the end of the content (`Layout::bars`).
+    items: bool,
+}
+
+/// What the style of a child adds to its border box in the inflow bounds: its margins, without the move of `position: relative`.
+#[derive(Clone, Copy)]
+struct Grown {
+    by: (f32, f32),
+    kind: crate::boxes::Kind,
+    /// It is out of the flow.
+    out: bool,
+}
+
+impl Grown {
+    #[inline(never)]
+    fn of(tree: &Tree, node: NodeId, style: &ComputedStyle) -> Grown {
+        let (kind, position) = (tree.kind(node), tree.position(node));
+        let mut by = if kind == crate::boxes::Kind::Inline { (0.0, 0.0) } else { (style.px(Property::MarginRight), style.px(Property::MarginBottom)) };
+        if position == Keyword::Relative {
+            let auto = |p| style.get(p) == bare_css::values::Value::Keyword(Keyword::Auto);
+            let moved = |a, b| if auto(a) { -style.px(b) } else { style.px(a) };
+            by = (by.0 - moved(Property::Left, Property::Right), by.1 - moved(Property::Top, Property::Bottom));
+        }
+        Grown { by, kind, out: matches!(position, Keyword::Absolute | Keyword::Fixed) }
+    }
+}
+
+impl Open {
+    fn new(end: u32, area: usize) -> Open {
+        Open { end, area, right: 0.0, bottom: 0.0, flow: (0.0, 0.0), pad: (0.0, 0.0), next: 0, items: false }
+    }
+
+    /// `last`: the style of the last child, and what it adds. The rows of a long list share one.
+    fn child<'a>(&mut self, tree: &Tree<'a>, i: usize, f: &crate::Fragment, last: &mut Option<(&'a ComputedStyle, Grown)>) {
+        self.next = f.end;
+        let (mut right, mut bottom, mut float) = (f.rect.x + f.rect.w, f.rect.y + f.rect.h, false);
+        if f.kind == Kind::Box {
+            let style = tree.style(f.node);
+            let g = match *last {
+                // An `<img>` and a `<span>` can share a style, and are not the same kind.
+                Some((s, g)) if std::ptr::eq(s, style) && !matches!(g.kind, crate::boxes::Kind::Inline | crate::boxes::Kind::Atomic) => g,
+                _ => last.insert((style, Grown::of(tree, f.node, style))).1,
+            };
+            if g.out {
+                return;
+            }
+            if g.kind == crate::boxes::Kind::Inline {
+                // The boxes on its lines are on the lines of the container.
+                self.next = i as u32 + 1;
+            }
+            (right, bottom, float) = (right + g.by.0, bottom + g.by.1, g.kind == crate::boxes::Kind::Float);
+        }
+        self.flow.0 = self.flow.0.max(right);
+        if self.items || float {
+            self.flow.1 = self.flow.1.max(bottom);
+        }
+    }
+}
+
+/// How far the boxes inside the fragment `at` reach: `scrollWidth` and `scrollHeight` of a box that is no scroll container.
+pub fn reach(doc: &Document, styles: &Styles, layout: &Layout, at: usize) -> (f32, f32) {
+    let tree = Tree::new(doc, styles);
+    let (mut right, mut bottom, mut i) = (0.0f32, 0.0f32, at + 1);
+    while i < layout.fragments[at].end as usize {
+        let f = &layout.fragments[i];
+        let boxed = f.kind == Kind::Box;
+        if boxed && tree.position(f.node) == Keyword::Fixed {
+            i = f.end as usize;
+            continue;
+        }
+        (right, bottom) = (right.max(f.rect.x + f.rect.w), bottom.max(f.rect.y + f.rect.h));
+        i = if boxed && tree.overflow(f.node) != (Keyword::Visible, Keyword::Visible) { f.end as usize } else { i + 1 };
+    }
+    (right, bottom)
+}
+
 /// Find the scroll containers of `layout`, and the size of its page. One pass over the fragments.
 pub fn areas(doc: &Document, styles: &Styles, layout: &Layout) -> Areas {
     let tree = Tree::new(doc, styles);
@@ -167,21 +256,19 @@ pub fn areas(doc: &Document, styles: &Styles, layout: &Layout) -> Areas {
     let mut out = Areas { list: Vec::new(), index: HashMap::new(), page: (layout.width, layout.height), page_overflow: page_overflow(doc, styles), page_bar: Bar::page(doc, styles), sticky: Vec::new(), fixed: Vec::new(), sticky_index: HashMap::new() };
     // The sticky boxes that are open: (their end, their place in `out.sticky`).
     let mut sticks: Vec<(u32, u32)> = Vec::new();
-    // The open containers: where they end, their place in `out.list`, the corner that their content reaches, and the padding
-    // at the right and at the bottom. The end padding counts in the overflow, as in Chrome.
-    type Open = (u32, usize, f32, f32, f32, f32);
     let mut open: Vec<Open> = Vec::new();
-    let finish = |out: &mut Areas, (_, k, r, b, pr, pb): Open| {
-        if k == FIXED {
+    let mut last = None;
+    let finish = |out: &mut Areas, o: Open| {
+        if o.area == FIXED {
             return;
         }
-        let a = &mut out.list[k];
+        let a = &mut out.list[o.area];
         let c = a.client();
-        a.content = ((r + pr - a.pad.x).max(c.0), (b + pb - a.pad.y).max(c.1));
+        a.content = ((o.right.max(o.flow.0 + o.pad.0) - a.pad.x).max(c.0), (o.bottom.max(o.flow.1 + o.pad.1) - a.pad.y).max(c.1));
     };
     let mut i = 0;
     while i < frags.len() {
-        while open.last().is_some_and(|o| o.0 as usize <= i) {
+        while open.last().is_some_and(|o| o.end as usize <= i) {
             let o = open.pop().expect("checked");
             finish(&mut out, o);
         }
@@ -191,10 +278,10 @@ pub fn areas(doc: &Document, styles: &Styles, layout: &Layout) -> Areas {
             match tree.position(f.node) {
                 Keyword::Fixed if tree.kind(f.node) != crate::boxes::Kind::Inline => {
                     // Its content counts for no box around it, but a container inside it scrolls: walk it with a stand-in that takes the extents.
-                    if !open.iter().any(|o| o.1 == FIXED) {
+                    if !open.iter().any(|o| o.area == FIXED) {
                         out.fixed.push(i as u32);
                     }
-                    open.push((f.end, FIXED, 0.0, 0.0, 0.0, 0.0));
+                    open.push(Open::new(f.end, FIXED));
                 }
                 // The pieces of an inline box on the other lines move with the first one (`sticky::finish` reads them all).
                 Keyword::Sticky if tree.kind(f.node) != crate::boxes::Kind::Inline || !out.sticky_index.contains_key(&(f.node.index() as u32)) => {
@@ -203,7 +290,10 @@ pub fn areas(doc: &Document, styles: &Styles, layout: &Layout) -> Areas {
                     }
                     let k = out.sticky.len() as u32;
                     let rect = Rect::default();
-                    out.sticky.push(Sticky { node: f.node, frag: i as u32, parent: sticks.last().map_or(sticky::NONE, |s| s.1), scroller: open.last().filter(|o| o.1 != FIXED).map_or(sticky::NONE, |o| o.1 as u32), view: rect, rect, cb: rect, margin: [0.0; 4], inset: [None; 4] });
+                    // A box with `overflow: clip` or `contain: paint` cuts, but it does not scroll.
+                    let scrolls = |o: &&Open| o.area == FIXED || tree.scrolls(out.list[o.area].node);
+                    let scroller = open.iter().rev().find(scrolls).filter(|o| o.area != FIXED).map_or(sticky::NONE, |o| o.area as u32);
+                    out.sticky.push(Sticky { node: f.node, frag: i as u32, parent: sticks.last().map_or(sticky::NONE, |s| s.1), scroller, view: rect, rect, cb: rect, margin: [0.0; 4], inset: [None; 4] });
                     out.sticky_index.insert(f.node.index() as u32, k);
                     sticks.push((f.end, k));
                 }
@@ -212,8 +302,11 @@ pub fn areas(doc: &Document, styles: &Styles, layout: &Layout) -> Areas {
         }
         match open.last_mut() {
             Some(top) => {
-                top.2 = top.2.max(right);
-                top.3 = top.3.max(bottom);
+                top.right = top.right.max(right);
+                top.bottom = top.bottom.max(bottom);
+                if top.next == i as u32 {
+                    top.child(&tree, i, &f, &mut last);
+                }
             }
             None => {
                 out.page.0 = out.page.0.max(right);
@@ -235,12 +328,19 @@ pub fn areas(doc: &Document, styles: &Styles, layout: &Layout) -> Areas {
                     Keyword::Auto => at,
                     _ => false,
                 };
-                let found = layout.bars.get(&(f.node.index() as u32)).copied().unwrap_or((false, false));
+                let found = layout.bars.get(&(f.node.index() as u32)).copied().unwrap_or_default();
                 let bars = (auto(oy, found.0), auto(ox, found.1));
                 let k = out.list.len();
                 out.index.insert(f.node.index() as u32, k as u32);
                 out.list.push(Area { node: f.node, frag: i as u32, pad, bars, bar, content: (pad.w, pad.h) });
-                open.push((f.end, k, pad.x, pad.y, w(Property::PaddingRight), w(Property::PaddingBottom)));
+                let mut o = Open { right: pad.x, bottom: pad.y, ..Open::new(f.end, k) };
+                if tree.scrolls(f.node) {
+                    o.next = i as u32 + 1;
+                    o.pad = (w(Property::PaddingRight), w(Property::PaddingBottom));
+                    o.items = crate::block::context_of(style) != crate::block::Context::Flow;
+                    o.flow = (pad.x, f.rect.y + found.2);
+                }
+                open.push(o);
             }
         }
         i += 1;
@@ -258,6 +358,15 @@ pub fn areas(doc: &Document, styles: &Styles, layout: &Layout) -> Areas {
 mod tests {
     use super::*;
     use bare_css::cascade::{Origin, RuleSet, Source, UA_CSS};
+
+    #[test]
+    fn a_box_that_only_clips_is_no_scroll_container_for_a_sticky_box() {
+        for css in ["contain:paint", "overflow:clip"] {
+            let (_, a) = run(&format!("<body style='margin:0'><div style='height:100px'></div><div style='{css}'><p style='margin:0;position:sticky;top:24px'>x</p></div>"), (400.0, 300.0));
+            assert_eq!(a.sticky[0].scroller, sticky::NONE, "{css}");
+            assert_eq!(a.sticky[0].view.h, 300.0, "{css}");
+        }
+    }
 
     fn run(html: &str, vp: (f32, f32)) -> (Document, Areas) {
         let mut doc = bare_html::tree::parse(html);
@@ -310,7 +419,7 @@ mod tests {
         let (_, a) = run("<style>body{margin:0} #t{height:900px} #f{position:fixed;top:2000px;height:50px;width:50px}</style><div id=t></div><div id=f></div>", (300.0, 300.0));
         assert_eq!(a.page, (300.0, 900.0));
         let (_, b) = run("<style>body{margin:0} pre{margin:0}</style><pre>0123456789012345678901234567890123456789012345678901234567890123456789</pre>", (300.0, 300.0));
-        assert_eq!(b.page.0, 70.0 * 9.6_f32.max(9.0), "a long line is wider than the window: the page scrolls sideways");
+        assert_eq!(b.page.0, 70.0 * 7.8, "a `pre` has 13 px letters, and a long line is wider than the window: the page scrolls sideways");
     }
 
     #[test]

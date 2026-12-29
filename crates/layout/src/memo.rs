@@ -33,7 +33,7 @@ use std::ops::Range;
 #[derive(Clone, Copy)]
 pub(crate) enum Effect {
     Rel(u32, (f32, f32)),
-    Bars(u32, (bool, bool)),
+    Bars(u32, crate::fragment::Bars),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -45,6 +45,12 @@ pub(crate) struct Key {
     tall: Option<u32>,
     depth: u32,
     number: i32,
+}
+
+impl Key {
+    pub(crate) fn node(&self) -> u32 {
+        self.node
+    }
 }
 
 /// The result of one layout of a box, as `lay_item` made it.
@@ -97,7 +103,7 @@ impl Cx<'_> {
     }
 
     #[inline(always)]
-    pub(crate) fn set_bars(&mut self, node: NodeId, need: (bool, bool)) {
+    pub(crate) fn set_bars(&mut self, node: NodeId, need: crate::fragment::Bars) {
         self.bars.insert(node.index() as u32, need);
         self.sets += 1;
         if self.open > 0 {
@@ -105,7 +111,7 @@ impl Cx<'_> {
         }
     }
 
-    fn key(&self, node: NodeId, space: Space, forced: (f32, f32, f32), tall: Option<f32>) -> Key {
+    pub(crate) fn key(&self, node: NodeId, space: Space, forced: (f32, f32, f32), tall: Option<f32>) -> Key {
         Key {
             node: node.index() as u32,
             width: space.width.to_bits(),
@@ -124,6 +130,15 @@ impl Cx<'_> {
     /// Until `start`, and for an item with no element inside (it cannot hold another item), this is `block::sized`.
     #[inline(always)]
     pub(crate) fn lay_item(&mut self, node: NodeId, space: Space, forced: (f32, f32, f32), tall: Option<f32>, laid: &mut Option<Box<Laid>>) -> Done {
+        if self.keep.is_some() {
+            return self.lay_kept(node, space, forced, tall, laid);
+        }
+        self.lay_new(node, space, forced, tall, laid)
+    }
+
+    /// `lay_item` with no result of the last layout.
+    #[inline(always)]
+    pub(crate) fn lay_new(&mut self, node: NodeId, space: Space, forced: (f32, f32, f32), tall: Option<f32>, laid: &mut Option<Box<Laid>>) -> Done {
         if self.work < self.memo_from || self.subs.is_for(node) {
             *laid = None;
             return crate::block::sized(self, node, space, Some(forced), tall, crate::block::Pos::default());
@@ -167,6 +182,11 @@ impl Cx<'_> {
         let (frags, laid) = self.memo.0.get(&self.key(node, space, forced, tall))?;
         if !(laid.pure || self.again == 0) {
             return None;
+        }
+        // These fragments can come from another run than the last one: no block inside may be taken from them (`keep_items.rs`).
+        if let Some(k) = &mut self.keep {
+            k.set_item(node, crate::keep::Item::Put);
+            self.next = crate::keep::Next::No;
         }
         let from = self.out.len();
         self.out.extend(frags.iter().map(|f| Fragment { end: f.end + from as u32, ..*f }));
