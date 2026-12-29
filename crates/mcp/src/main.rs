@@ -917,10 +917,15 @@ impl Server {
                 return Err(format!("free memory is low: {free} KiB available, and a shared browser opens no page under {LOW_MEMORY_KIB} KiB: close sessions, or try again later"));
             }
         }
+        let (opt, red, vars) = self.options(args)?;
+        let (mut emu, _) = emulation::from_args(args, Default::default(), opt.size)?;
+        if let Some(v) = args.get("microphone") {
+            let path = v.as_str().ok_or("microphone must be a WAV path")?;
+            emu.microphone = Some(bare_drive::FakeMicrophone::read(url, std::path::Path::new(path))?);
+        }
         // A saved state replaces the tokens of a named profile: the old page must not write to it after that.
         let fills = saved && args.get("profile").is_some();
         let _ = self.close(&json!({"session": name}), !fills);
-        let (opt, red, vars) = self.options(args)?;
         lock(&self.shared.lost).remove(&name);
         // The old session of this name ended above, so its profile is free again.
         let named = args.get("profile").and_then(Value::as_str);
@@ -954,7 +959,6 @@ impl Server {
         let net = if args.get("fresh").and_then(Value::as_bool) == Some(true) { bare_net::http::Client::new() } else { lock(&self.shared.host.net).fork() };
         let mut session = Session::with_client(&opt, net);
         session.ready_wait = true;
-        let (emu, _) = emulation::from_args(args, Default::default(), opt.size)?;
         session.set_emulation(Some(emu))?;
         self.wake_on_done(&mut session);
         let dir = args.get("downloads_dir").and_then(Value::as_str).map_or_else(|| self.shared.tmp("downloads"), std::path::PathBuf::from);
@@ -2516,7 +2520,7 @@ fn tools() -> Value {
         {
             "name": "open",
             "description": "Start a live session: load URL: http(s), about:blank, data: (write %23 for #) or file: (needs --file-root or BARE_FILE_ROOT on the server). A new open starts a new session with only its own options; the old one ends. state= with no profile: memory. Emulation options (device, color_scheme, reduced_motion, user_agent, device_scale_factor, is_mobile, has_touch, locale, timezone, geolocation, geolocation_permission, vitals). Returns a receipt: ok or the failure, time, script errors, failed requests.",
-            "inputSchema": with(extend(emulation::schema(), json!({"url": {"type": "string", "description": "http(s), about:blank, data: or file: (needs BARE_FILE_ROOT)."}, "profile": {"type": "string", "description": "Name or path. Default: default."}, "profile_mode": {"type": "string", "enum": ["disk", "memory"], "description": "memory: nothing read or saved."}, "state": {"type": "string", "description": "Saved session to start from."}, "file": {"type": "string", "description": "With state: read it from this file."}, "snapshot": {"type": "boolean", "description": "Add the snapshot."}, "on_nav": {"type": "string", "enum": ["card", "outline"], "description": "On a new document: card (default) or outline."}, "report": {"type": "boolean", "description": "Full JSON report, not a receipt."}, "fresh": {"type": "boolean", "description": "No cache or connections from earlier opens."}})), &["url"]),
+            "inputSchema": with(extend(emulation::schema(), json!({"url": {"type": "string", "description": "http(s), about:blank, data: or file: (needs BARE_FILE_ROOT)."}, "microphone": {"type": "string", "description": "Local mono or stereo 16-bit PCM WAV, up to 32 MiB. Loops as the microphone for the secure origin of url. Uses no audio device."}, "profile": {"type": "string", "description": "Name or path. Default: default."}, "profile_mode": {"type": "string", "enum": ["disk", "memory"], "description": "memory: nothing read or saved."}, "state": {"type": "string", "description": "Saved session to start from."}, "file": {"type": "string", "description": "With state: read it from this file."}, "snapshot": {"type": "boolean", "description": "Add the snapshot."}, "on_nav": {"type": "string", "enum": ["card", "outline"], "description": "On a new document: card (default) or outline."}, "report": {"type": "boolean", "description": "Full JSON report, not a receipt."}, "fresh": {"type": "boolean", "description": "No cache or connections from earlier opens."}})), &["url"]),
         },
         {
             "name": "step",

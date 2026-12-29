@@ -704,11 +704,8 @@ fn state<E: Eng>(d: &Dom<E>, name: &str) -> &'static str {
         };
     }
     let origin = crate::browser_basics::doc_origin(d);
-    // With WebRTC on, `getUserMedia` grants the microphone when the origin has no decision (`browser_webrtc::mic`). Teams starts a
-    // call muted when this state is not "granted". The camera follows when the machine has one (`browser_webrtc::camera`).
-    if crate::browser_webrtc::on() && (name == "microphone" || name == "camera" && bare_rtc::camera::find().is_some()) {
-        let denied = d.nav.s.borrow().store.permission(&origin, name).is_some_and(|p| p != crate::browser_navigation::Permission::Granted);
-        return if denied || !crate::browser_basics::secure(d) { "denied" } else { "granted" };
+    if matches!(name, "microphone" | "camera") && crate::browser_webrtc::on() {
+        return if crate::browser_webrtc::granted(d, name) { "granted" } else { "denied" };
     }
     if name != "notifications" {
         return "prompt";
@@ -945,6 +942,9 @@ impl<E: Eng> crate::browser::Browser<E> {
         let dom = self.dom.clone();
         if !dom.nav.s.borrow().store.set_permission(origin, name, to) {
             return Ok(0);
+        }
+        if matches!(name, "microphone" | "camera") {
+            crate::browser_webrtc::refresh_permissions(&dom);
         }
         self.fire_permission_changes()
     }

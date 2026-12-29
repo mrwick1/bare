@@ -3,6 +3,7 @@
 //!
 //! ```text
 //! open URL                    a new session (a new profile: empty storage), as a new window
+//! open URL microphone="WAV"   use a looping PCM WAV on the secure origin of URL
 //! open URL state="FILE"       the same, but the session starts from a file that `save-state` (or Playwright's `storageState`) made:
 //!                             its cookies, `localStorage` and `sessionStorage`. A missing or bad file fails the step
 //! save-state "FILE"           write the cookies, `localStorage` and `sessionStorage` of the session to FILE (mode 0600; it holds live
@@ -91,8 +92,8 @@ pub enum CookieState {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
-    /// The URL, and the session file to start from.
-    Open(String, Option<String>),
+    /// The URL, an optional state file and an optional microphone WAV.
+    Open(String, Option<String>, Option<String>),
     SaveState(String),
     Goto(String),
     Reload,
@@ -248,20 +249,30 @@ fn parse_line(line: &str, vars: &HashMap<String, String>) -> Result<Action, Stri
         };
         expand(&arg, vars)
     };
-    if verb == "open" {
-        // `open URL state="FILE"`: the URL is the first word; a URL can hold `=` and `~`, so only a last `state=` word is cut.
-        if let Some(i) = raw.rfind(" state=") {
-            let (url, f) = (raw[..i].trim(), raw[i + 7..].trim());
-            let mut it = f.chars().peekable();
-            let file = if f.starts_with('"') { quoted(&mut it).ok().filter(|_| it.next().is_none()) } else { Some(f.to_string()).filter(|f| !f.is_empty() && !f.contains(char::is_whitespace)) };
-            let (Some(file), false) = (file, url.is_empty() || url.contains(char::is_whitespace)) else { return Err("open URL state=\"FILE\"".into()) };
-            return Ok(Action::Open(expand(url, vars)?, Some(expand(&file, vars)?)));
+    if verb == "open" && !raw.starts_with('"') {
+        // The URL may itself contain '=' and '~': split it before reading the options.
+        if let Some(i) = raw.find(char::is_whitespace) {
+            let mut state = None;
+            let mut microphone = None;
+            for word in words(&raw[i..])? {
+                let Word::Pair(key, false, value) = word else { return Err("open URL [state=FILE] [microphone=WAV]".into()) };
+                let field = match key.as_str() {
+                    "state" => &mut state,
+                    "microphone" => &mut microphone,
+                    _ => return Err(format!("open: unknown option {key}")),
+                };
+                if value.is_empty() || field.is_some() {
+                    return Err(format!("open: give {key} one nonempty path"));
+                }
+                *field = Some(expand(&value, vars)?);
+            }
+            return Ok(Action::Open(expand(&raw[..i], vars)?, state, microphone));
         }
     }
     let w = if matches!(verb, "open" | "goto" | "press" | "shot" | "timeout" | "save-state" | "route") { Vec::new() } else { words(raw)? };
     let rest = &w[..];
     Ok(match verb {
-        "open" => Action::Open(one()?, None),
+        "open" => Action::Open(one()?, None, None),
         "save-state" => Action::SaveState(one()?),
         "goto" => Action::Goto(one()?),
         "reload" if raw.is_empty() => Action::Reload,
@@ -597,9 +608,9 @@ mod tests {
         assert_eq!(p("expect cookie sid"), Ok(Action::Expect(Check::Cookie("sid".into(), CookieState::Present))));
         assert_eq!(p("expect cookie sid absent"), Ok(Action::Expect(Check::Cookie("sid".into(), CookieState::Absent))));
         assert_eq!(p("expect cookie sid value~\"ab\""), Ok(Action::Expect(Check::Cookie("sid".into(), CookieState::Value(Text::Has("ab".into()))))));
-        assert_eq!(p("open http://a.test/x?q=1"), Ok(Action::Open("http://a.test/x?q=1".into(), None)));
-        assert_eq!(p("open http://a.test/x?q=1 state=\"s/${PASS}.json\""), Ok(Action::Open("http://a.test/x?q=1".into(), Some("s/p\"w.json".into()))));
-        assert_eq!(p("open http://a.test state=f.json"), Ok(Action::Open("http://a.test".into(), Some("f.json".into()))));
+        assert_eq!(p("open http://a.test/x?q=1"), Ok(Action::Open("http://a.test/x?q=1".into(), None, None)));
+        assert_eq!(p("open http://a.test/x?q=1 state=\"s/${PASS}.json\""), Ok(Action::Open("http://a.test/x?q=1".into(), Some("s/p\"w.json".into()), None)));
+        assert_eq!(p("open http://a.test state=f.json"), Ok(Action::Open("http://a.test".into(), Some("f.json".into()), None)));
         assert_eq!(p("save-state \"out/s.json\""), Ok(Action::SaveState("out/s.json".into())));
         assert_eq!(p("save-state s.json"), Ok(Action::SaveState("s.json".into())));
         for bad in ["open http://a.test state=", "open http://a.test state=\"f\" x", "save-state", "save-state a b"] {

@@ -13,6 +13,7 @@ fn ask(calls: &Calls, id: u32, req: u32, op: Op) -> Option<String> {
             Event::Reply { req: r, result, .. } if r == req => match result.expect("the reply") {
                 Answer::Sdp(_, sdp) => return Some(sdp),
                 Answer::Done => return None,
+                Answer::Stats(_) => panic!("unexpected stats reply"),
             },
             _ => {}
         }
