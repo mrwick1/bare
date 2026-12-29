@@ -307,9 +307,10 @@ fn a_frame_with_size_attributes_lays_out_at_that_size_and_takes_a_click() {
     let mut s = Server::start();
     open(&mut s, &format!("{a}/attrs"));
     let size = |s: &mut Server, id: &str| s.tool("eval", json!({"session": "t", "js": format!("var r=document.getElementById('{id}').getBoundingClientRect();r.width+'x'+r.height")}));
-    assert_eq!(size(&mut s, "fr"), "300x200");
+    // With the border of 2 pixels that an iframe has in the UA style sheet.
+    assert_eq!(size(&mut s, "fr"), "304x204");
     // No attribute: the default of the HTML standard.
-    assert_eq!(size(&mut s, "bare"), "300x150");
+    assert_eq!(size(&mut s, "bare"), "304x154");
     let (text, err) = click_pay(&mut s, "f1");
     assert!(!err, "{text}");
     let read = s.tool("read", json!({"session": "t", "frame": "f1"}));
