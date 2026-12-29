@@ -93,3 +93,11 @@ fn a_link_for_a_module_that_ran_downloads_nothing() {
     let (log, n) = load_until(body, "log.includes('link') && log.includes('load')");
     assert_eq!((log.matches("link").count(), n), (1, [1, 1, 0]), "{log}");
 }
+
+#[test]
+fn a_page_sees_that_modulepreload_links_work() {
+    // The fallback of Vite downloads each link with `fetch` when the browser does not know them.
+    let vite = "<link rel=modulepreload href=/m.js><script type=module>const l = document.createElement('link').relList;
+        if (!l.supports('modulepreload')) for (const e of document.querySelectorAll('link')) fetch(e.href); log.push([l.supports('ModulePreload'), document.createElement('a').relList.supports('modulepreload')])</script><script type=module src=/m.js></script>";
+    assert_eq!(load(vite), ("true,false,m1,load".into(), [1, 1, 0]));
+}
