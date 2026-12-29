@@ -68,7 +68,6 @@ fn lists_with_a_sheet_twice_or_in_another_order() {
 }
 
 #[test]
-#[ignore = "Chrome ignores @property in a shadow sheet; Bare registers it for the page. Not part of the sharing design."]
 fn property_in_a_shadow_sheet_is_not_registered() {
     assert_eq!(case("property"), "9px,,9px,");
 }
