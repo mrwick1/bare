@@ -226,3 +226,24 @@ fn a_setter_is_found_from_an_entry_and_follows_each_change() {
     let all: Vec<(&str, &str)> = srcs.iter().map(|s| s.as_str()).zip(cases.iter().map(|c| c.1)).chain([(own, "50"), (far, "50")]).collect();
     check(&all);
 }
+
+#[test]
+fn a_property_that_no_object_has_is_undefined_until_one_gets_it() {
+    let warm = "function rd(x) { return x.g; } var r = ''; function t(x) { for (var i = 0; i < 4; i++) rd(x); r += rd(x) + ' '; } ";
+    let far = "class A {} class B extends A {} var o = new B(); var r = 0; for (var i = 0; i < 50; i++) if (o.g === undefined) r++;";
+    assert!(entries(far) > 0);
+    // The texts are those of Chrome.
+    let cases = [
+        // The name comes: on the end of the chain, on a link, on the receiver, by another prototype. It goes again.
+        ("class A {} class B extends A {} var o = new B(); t(o); Object.prototype.g = 1; t(o); delete Object.prototype.g; t(o); A.prototype.g = 2; t(o); delete A.prototype.g; t(o); o.g = 3; t(o); delete o.g; t(o); Object.setPrototypeOf(A.prototype, {g: 4}); t(o); Object.setPrototypeOf(o, {}); t(o); Object.defineProperty(Object.prototype, 'g', {get() { return typeof this; }, configurable: true}); t(o); delete Object.prototype.g; t(o)", "undefined 1 undefined 2 undefined 3 undefined 4 undefined object undefined "),
+        // Primitives, arrays, functions, a chain with no Object.prototype, a proxy in the chain.
+        ("t('s'); t(5); t(true); t([1]); t(function () {}); t(Math.max); t(Math); t(/x/); var n = Object.create(null), m = Object.create(n); t(n); t(m); n.g = 1; t(m); String.prototype.g = 6; t('s'); t(5); Number.prototype.g = 7; t(5); var c = 0, q = Object.create(new Proxy({}, {get(o, k) { return ++c; }})); t(q); t(q)", "undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined 1 6 undefined 7 5 10 "),
+        // Names that an object has outside its shape.
+        ("function ln(x) { return x.length + ',' + x.name + ',' + typeof x.prototype + ' '; } var fs = [{}, [1, 2], 'abc', function f(a) {}, (a, b) => 1, Math.max, class K { static name = 'z'; }, new String('xy'), {length: 9}, new Uint8Array(3), (function () { return arguments; })(1, 2, 3), Object.create([1])]; for (var j = 0; j < 4; j++) for (var f of fs) ln(f); for (var f of fs) { r += ln(f); for (var j = 0; j < 4; j++) (function (x) { return x.length; })(f); }", "undefined,undefined,undefined 2,undefined,undefined 3,undefined,undefined 1,f,object 2,,undefined 2,max,undefined 0,z,object 2,undefined,undefined 9,undefined,undefined 3,undefined,undefined 3,undefined,undefined 1,undefined,undefined "),
+        // A class whose parent gets a static later, a built-in that makes its members late, a miss in a loop with changes.
+        ("class F {} class G extends F {} t(G); F.g = 1; t(G); function k(x) { return x.keys; } for (var j = 0; j < 4; j++) k({}); r += typeof k(Object) + ' '; for (var j = 0; j < 4; j++) k([]); r += typeof k([]) + ' '; var P = {}, o = Object.create(P); for (var j = 0; j < 40; j++) { P['z' + j] = 1; r += rd(o) === undefined ? '.' : '!'; } P.g = 5; t(o)", "undefined 1 function function ........................................5 "),
+    ];
+    let srcs: Vec<String> = cases.iter().map(|c| format!("{warm}{}", c.0)).collect();
+    let all: Vec<(&str, &str)> = srcs.iter().map(|s| s.as_str()).zip(cases.iter().map(|c| c.1)).chain([(far, "50")]).collect();
+    check(&all);
+}

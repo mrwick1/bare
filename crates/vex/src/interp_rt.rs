@@ -282,8 +282,12 @@ impl Feedback {
         p.e[..p.n as usize].iter().find(|e| e.0 == key && e.2 & PROTO != 0).map(|e| (e.2 & !PROTO) as usize)
     }
 
-    /// Record a prototype entry for the receiver key `key` of a read site (the site is `SEEN` or has entries).
+    /// Record a prototype entry for the receiver key `key` of a site (the site is `SEEN` or has entries). A stale one is made again.
     fn add_proto(&mut self, site: usize, key: u32, hit: ProtoHit) {
+        if let Some(i) = self.proto_idx(site, key) {
+            self.protos[i] = ProtoHit { refills: self.protos[i].refills + 1, ..hit };
+            return;
+        }
         let i = self.protos.len() as u32;
         if i < PROTO >> 1 {
             self.protos.push(hit);
@@ -408,6 +412,8 @@ pub struct Realm {
     tnames: [Str; 8],
     /// Every value that the realm keeps and the collector must mark.
     pub(crate) consts: Vec<Value>,
+    /// The index in `consts` of [`Realm::nothing`] (0: not made yet).
+    nothing: usize,
     /// Shapes that no object may have yet.
     pub(crate) pins: Vec<ShapeId>,
     /// The top frame when a collection runs: code index, frame pointer, `pc` of the safepoint.
@@ -795,6 +801,7 @@ impl Realm {
             rng: 0,
             tnames,
             consts,
+            nothing: 0,
             pins,
             cur: (0, 0, 0),
             es: Default::default(),
@@ -2062,7 +2069,15 @@ impl Realm {
                 }
                 break (o, e.slot() + set as u32, if acc { ACC } else { 0 });
             }
-            o = self.proto_of(o)?;
+            match self.proto_of(o) {
+                Some(p) => o = p,
+                None if !set && self.none_has(start, name) => {
+                    // No object has it: the entry reads a slot that is always `undefined`.
+                    let nothing = self.nothing();
+                    break (nothing, 0, 0);
+                }
+                None => return None,
+            }
         };
         let mut p = start;
         loop {
@@ -2072,9 +2087,35 @@ impl Realm {
             if p == holder {
                 break;
             }
-            p = self.proto_of(p)?;
+            let Some(next) = self.proto_of(p) else { break };
+            p = next;
         }
         Some(ProtoHit { holder, loc: holder.loc_now(&self.shapes, slot), epoch: self.shapes.proto_epoch() | acc, refills: 0 })
+    }
+
+    /// Is a read of `name` that no shape of the chain from `start` has `undefined`, now and until the next change of the epoch? Not for the
+    /// names that an object can have outside its shape, for a host-filled object, and when the host may still define a lazy member.
+    fn none_has(&self, start: Obj, name: Str) -> bool {
+        let mut o = Some(start);
+        while let Some(x) = o {
+            if x.has_flag(F_HOST | F_LAZY) || x.has_flag(F_LAZYM) && !self.hs_asked(x, name) {
+                return false;
+            }
+            o = self.proto_of(x);
+        }
+        name != self.k_length && name != self.k_name && name != self.k_prototype
+    }
+
+    /// The object that a prototype entry of an absent property reads: its slot 0 is always `undefined`.
+    fn nothing(&mut self) -> Obj {
+        if self.nothing == 0 {
+            let root = self.shapes.root(Layout::Object, None, 1);
+            let shape = self.shapes.add(root, self.k_prim, 0).expect("shape");
+            let o = Obj::new(&mut self.heap, &self.shapes, shape).expect("memory");
+            self.keep(o.value());
+            self.nothing = self.consts.len() - 1;
+        }
+        Realm::obj(self.consts[self.nothing]).expect("an object")
     }
 
     /// What the prototype entry of the site for the receiver key `key` gives, made again if its epoch is stale. `recv` is the receiver, or the
@@ -2099,6 +2140,11 @@ impl Realm {
             fb.protos[i] = ProtoHit { refills: h.refills + 1, ..hit };
             // SAFETY: as above, for the entry just made.
             return Some(hit.got(unsafe { hit.holder.read_loc(hit.loc) }));
+        }
+        if h.refills < PROTO_REFILLS && !set {
+            // The host must say again that it has no lazy member of this name (`none_has`). The full read asks it, and then the entry is made again.
+            fb.protos[i].refills += 1;
+            return None;
         }
         fb.caches[site] = Cache { state: MEGA, ..Cache::default() };
         None
@@ -2127,7 +2173,9 @@ impl Realm {
         if name == self.k_length && self.shapes.get(id).layout == Layout::Indexed {
             return;
         }
-        if let Some(hit) = self.proto_target(self.proto_of(o), name, set) {
+        if let Some(hit) = self.proto_target(self.proto_of(o), name, set)
+            && !(o.has_flag(F_HOST | F_LAZYM) && self.nothing != 0 && hit.holder == self.nothing())
+        {
             fb.add_proto(site, id.raw(), hit);
         }
     }

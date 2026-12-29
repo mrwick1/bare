@@ -227,6 +227,8 @@ impl Realm {
     /// `set_lazy`: mark `o`, and its prototype chain when `chain`.
     pub(crate) fn hs_set_lazy(&mut self, o: Obj, chain: bool) {
         self.api.hs.active = true;
+        // A cached read may say that no object of the chain has a name.
+        self.shapes.bump_proto_epoch();
         let mut c = Some(o);
         while let Some(x) = c {
             x.set_flag(F_LAZYM);
@@ -354,14 +356,25 @@ impl Realm {
         }
     }
 
-    /// Ask `Host::lazy_member` for `what` on `c`, once for each (object, name) until the next collection. True when the host was asked.
-    pub(crate) fn hs_lazy(&mut self, c: Obj, key: Option<Key>) -> R<bool> {
-        let (kind, tag) = match key {
+    /// What `HostState::asked` holds for an ask of `key`.
+    fn hs_ask_tag(key: Option<Key>) -> (u8, u64) {
+        match key {
             None => ASK_ALL,
             Some(Key::Idx(i)) => (1, i as u64),
             Some(Key::Name(k)) if k.is_symbol() => (2, 0),
             Some(Key::Name(k)) => (3, k.value().as_pointer().map_or(0, |p| p.1.as_ptr().addr() as u64)),
-        };
+        }
+    }
+
+    /// Did the host get the ask for the lazy member `name` of `o` since the last collection?
+    pub(crate) fn hs_asked(&self, o: Obj, name: Str) -> bool {
+        let (kind, tag) = Self::hs_ask_tag(Some(Key::Name(name)));
+        self.api.hs.asked.contains(&(o.cell().as_ptr().addr(), kind, tag))
+    }
+
+    /// Ask `Host::lazy_member` for `what` on `c`, once for each (object, name) until the next collection. True when the host was asked.
+    pub(crate) fn hs_lazy(&mut self, c: Obj, key: Option<Key>) -> R<bool> {
+        let (kind, tag) = Self::hs_ask_tag(key);
         if !self.api.hs.asked.insert((c.cell().as_ptr().addr(), kind, tag)) {
             return Ok(false);
         }
