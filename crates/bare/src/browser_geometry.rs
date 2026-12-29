@@ -53,7 +53,6 @@ use bare_css::cascade::Styles;
 use bare_css::values::{Keyword, Property, Value as Cv};
 use bare_html::dom::{Document, FlatChildren, Mark, NodeData, NodeId};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::rc::Rc;
 
 /// Bounds of the geometry module (see the header). Each is checked before native layout starts.
@@ -202,7 +201,9 @@ struct Sum {
 #[derive(Default)]
 pub(crate) struct Sums {
     walk: u64,
-    map: HashMap<u32, Sum, std::hash::BuildHasherDefault<bare_html::dom::Fnv>>,
+    /// By `NodeId::index`: the place in `list` plus one, 0 for none.
+    at: Vec<u32>,
+    list: Vec<Sum>,
     /// The subtrees that were not walked, for tests.
     used: u64,
 }
@@ -227,7 +228,8 @@ fn walk<const KEEP: bool>(doc: &Document, styles: &Styles, l: &GeometryLimits, s
     if let Some(s) = sums.as_deref_mut() {
         s.walk += 1;
         if dirty.is_none() {
-            s.map.clear();
+            s.at.clear();
+            s.list.clear();
         }
     }
     let mut next = Some(root);
@@ -258,7 +260,17 @@ fn walk<const KEEP: bool>(doc: &Document, styles: &Styles, l: &GeometryLimits, s
                             }
                             if keep && let Some(s) = sums.as_deref_mut() {
                                 let walk = s.walk;
-                                s.map.insert(el.index() as u32, Sum { walk, nodes: nodes - n0, text: text - t0, frags: frags - f0, units, depth: deep - d0 });
+                                let sum = Sum { walk, nodes: nodes - n0, text: text - t0, frags: frags - f0, units, depth: deep - d0 };
+                                if s.at.len() <= el.index() {
+                                    s.at.resize(doc.len(), 0);
+                                }
+                                match s.at[el.index()] {
+                                    0 => {
+                                        s.list.push(sum);
+                                        s.at[el.index()] = s.list.len() as u32;
+                                    }
+                                    i => s.list[i as usize - 1] = sum,
+                                }
                             }
                         }
                         continue;
@@ -276,7 +288,7 @@ fn walk<const KEEP: bool>(doc: &Document, styles: &Styles, l: &GeometryLimits, s
                 if KEEP
                     && let (Some(d), Some(s)) = (dirty, sums.as_deref_mut())
                     && !d.get(node.index()).copied().unwrap_or(true)
-                    && let Some(sum) = s.map.get_mut(&(node.index() as u32)).filter(|c| c.walk + 1 == s.walk)
+                    && let Some(sum) = s.at.get(node.index()).and_then(|&i| s.list.get_mut((i as usize).wrapping_sub(1))).filter(|c| c.walk + 1 == s.walk)
                 {
                     sum.walk = s.walk;
                     s.used += 1;
@@ -559,5 +571,29 @@ mod tests {
             }
         }
         assert!(skipped > steps / 5, "the kept counts were used in {skipped} of {steps} walks");
+    }
+
+    /// A change of one row of a long list: the other rows are not walked again, though each is small.
+    #[test]
+    fn the_rows_of_a_long_list_are_not_walked_again() {
+        let mut doc = bare_html::tree::parse(&format!("<!doctype html><body>{}</body>", "<p>row <b>x</b></p>".repeat(300)));
+        let mut rules = RuleSet::new((800.0, 600.0));
+        rules.add(&mut doc, UA_CSS, Origin::UserAgent);
+        let styles = rules.compute(&doc);
+        let l = GeometryLimits::default();
+        let mut sums = Sums::default();
+        walk::<true>(&doc, &styles, &l, Some(&mut sums), None).ok().expect("a walk");
+        let body = doc.children(doc.children(doc.root()).last().expect("html")).last().expect("body");
+        let row = doc.children(body).nth(100).expect("a row");
+        for _ in 0..3 {
+            let mut dirty = vec![false; doc.len()];
+            for n in std::iter::successors(Some(row), |&n| doc.parent(n)) {
+                dirty[n.index()] = true;
+            }
+            let before = sums.used;
+            let kept = walk::<true>(&doc, &styles, &l, Some(&mut sums), Some(&dirty)).ok().expect("a walk");
+            assert_eq!(kept, walk::<false>(&doc, &styles, &l, None, None).ok().expect("a walk"));
+            assert_eq!(sums.used - before, 300 - MANY as u64 - 1, "all rows but the first ones and the changed one");
+        }
     }
 }
