@@ -121,7 +121,8 @@ fn connection(mut s: TcpStream) {
                 ("text/css", "#css { color: rgb(255, 0, 0) }")
             }
             "/js" => {
-                std::thread::sleep(SLOW);
+                // `ORDER` names one order. An async script runs when it is in, so its reply comes last.
+                std::thread::sleep(if path.ends_with("?a") { SLOW * 2 } else { SLOW });
                 js = format!("log.push('{}')", path.split('?').nth(1).unwrap_or(""));
                 ("text/javascript", js.as_str())
             }
