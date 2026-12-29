@@ -481,6 +481,10 @@ pub(crate) fn num(n: f32) -> String {
     if v == 0.0 {
         return "0".into();
     }
+    // Most sizes are whole: all digits of 6 or less are written.
+    if v.abs() < 1e6 && v.fract() == 0.0 {
+        return (v as i32).to_string();
+    }
     // The exponent after rounding to 6 digits (`log10` would link libm, and cost startup).
     let exp: i32 = format!("{v:.5e}").rsplit_once('e').and_then(|(_, e)| e.parse().ok()).unwrap_or(0);
     let s = format!("{v:.*}", (5 - exp).clamp(0, 30) as usize);
