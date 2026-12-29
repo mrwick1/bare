@@ -26,7 +26,7 @@ fn rules(doc: &mut Document, css: &str) -> RuleSet {
     rules
 }
 
-/// Does the change `edit` of the page keep the restyle to a part of it?
+/// Does no `:has()` of the rules read the change `edit` of the page?
 pub(crate) fn partial(css: &str, edit: impl FnOnce(&mut Document, NodeId)) -> bool {
     let mut doc = parse("<!doctype html><body><main><p id=t class='a x'>text</p><i class=x></i></main></body>");
     let rules = rules(&mut doc, css);
@@ -35,7 +35,7 @@ pub(crate) fn partial(css: &str, edit: impl FnOnce(&mut Document, NodeId)) -> bo
     edit(&mut doc, t);
     let marks = doc.take_damage(DAMAGE_FRAME).unwrap();
     assert!(!marks.is_empty());
-    marks.into_iter().all(|m| rules.roots(&doc, m, &mut Vec::new()))
+    !marks.into_iter().any(|m| rules.has_reads(&doc, m))
 }
 
 #[test]
@@ -195,8 +195,8 @@ fn a_partial_restyle_with_has_rules_equals_a_full_cascade() {
             };
             let new = [chain(&doc, doc.user().hover), Vec::new(), chain(&doc, doc.user().focus)];
             let mut ok = marks.iter().all(|&m| rules.roots(&doc, m, &mut roots));
-            for (k, uses) in [USES_HOVER, USES_ACTIVE, USES_FOCUS].into_iter().enumerate() {
-                ok = ok && rules.has_user_roots(uses, &chains[k], &new[k], &mut roots);
+            ok = ok && rules.has_roots(&doc, &mut st, &marks, &[(USES_HOVER, &chains[0], &new[0]), (USES_ACTIVE, &chains[1], &new[1]), (USES_FOCUS, &chains[2], &new[2])], &mut roots);
+            for k in 0..3 {
                 Scopes::user_roots([sc.hover, sc.active, sc.focus][k], &chains[k], &new[k], &doc, &mut roots);
             }
             chains = new;
@@ -213,5 +213,5 @@ fn a_partial_restyle_with_has_rules_equals_a_full_cascade() {
         }
     }
     println!("restyled {restyled}, full {full_runs}");
-    assert!(restyled > 4000, "restyled {restyled}, full {full_runs}");
+    assert!(restyled > 9000, "restyled {restyled}, full {full_runs}");
 }

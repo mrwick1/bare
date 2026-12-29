@@ -1,5 +1,5 @@
 //! What the arguments of `:has()` read (`HasNames`). A change of the tree that touches none of it cannot move the answer of a `:has()`, so
-//! `RuleSet::roots` restyles only what the change reaches in the other ways.
+//! `RuleSet::has_roots` asks nothing again.
 //!
 //! A name that is missing here gives a stale style and no error. So what this file does not know counts as "reads everything", and a random
 //! test (`has_names_tests.rs`) compares each partial restyle with a full cascade.
@@ -87,6 +87,11 @@ fn after(compounds: &[Compound], i: usize) -> u8 {
 }
 
 impl HasNames {
+    /// Does each change matter?
+    pub fn reads_all(&self) -> bool {
+        self.all
+    }
+
     pub fn add(&mut self, h: &Has) {
         for a in &h.args {
             self.complex(a, true);
@@ -135,7 +140,7 @@ impl HasNames {
                 Simple::Complex(c) => c.args.iter().for_each(|a| self.complex(a, false)),
                 Simple::Has(_) | Simple::Host(_) | Simple::Container(_) => self.all = true,
                 // `place` reads those of the place. A tag, the root and the anchor do not change. A user state has roots of its own
-                // (`RuleSet::has_user_roots`), and a change of `:defined` or `:state()` restyles the whole page.
+                // (`RuleSet::has_roots`), and a change of `:defined` or `:state()` restyles the whole page.
                 Simple::FirstChild | Simple::LastChild | Simple::OnlyChild | Simple::Nth(_) | Simple::Empty => {}
                 Simple::Tag(_) | Simple::Root | Simple::Scope(_) | Simple::User(_) | Simple::Defined | Simple::State(_) | Simple::Never | Simple::Gen(_) => {}
             }

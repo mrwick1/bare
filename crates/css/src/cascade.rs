@@ -642,6 +642,8 @@ struct Reach {
     link: Scope,
     /// What the arguments of `:has()` read.
     has: crate::has_names::HasNames,
+    /// The same for each `:has()`.
+    each_has: Vec<crate::has_answers::OneHas>,
 }
 
 impl Reach {
@@ -655,6 +657,7 @@ impl Reach {
                     Simple::Link => &mut me.link,
                     Simple::Has(h) => {
                         me.has.add(h);
+                        me.each_has.push(crate::has_answers::OneHas::new(h, at));
                         continue;
                     }
                     Simple::Not(args) | Simple::Is(args) => {
@@ -816,9 +819,9 @@ pub struct Scopes {
     pub structure: Scope,
     /// `:empty`: the children of the element.
     pub empty: Scope,
-    /// `:has()`: the elements below the element (`Siblings`: also after it or above it). A change there restyles the ancestors of the change.
+    /// `:has()`: what reads its answer. `RuleSet::has_roots` finds the answers that a change moves.
     pub has: Scope,
-    /// The user states that an argument of `:has()` reads (`selector::USES_*`). See `RuleSet::has_user_roots`.
+    /// The user states that an argument of `:has()` reads (`selector::USES_*`). See `RuleSet::has_roots`.
     pub has_user: u8,
 }
 
@@ -860,9 +863,9 @@ impl Scopes {
                     Simple::Id(_) | Simple::Class(_) | Simple::Attr { .. } | Simple::Link => &mut me.attr,
                     Simple::FirstChild | Simple::LastChild | Simple::OnlyChild | Simple::Nth(_) => &mut me.structure,
                     Simple::Empty => &mut me.empty,
-                    // `roots` restyles the ancestors of a change that the arguments read (`Reach::has`), so it needs no scope of its own.
+                    // `has_roots` follows what the arguments read (`Reach::has`), so they need no scope of their own.
                     Simple::Has(h) => {
-                        me.has = me.has.max(if h.sibling || crate::has_names::reads_above(h) { Scope::Siblings } else { at });
+                        me.has = me.has.max(at);
                         me.has_user |= h.args.iter().flatten().fold(0, |f, c| f | crate::selector::flags_of(&c.simples));
                         continue;
                     }
@@ -1029,30 +1032,6 @@ impl RuleSet {
             Scopes::at(sc.empty, parent, doc, out);
         };
         out.extend(slot_host(doc, mark).map(|h| (h, true)));
-        // An unlinked element can have changed after the unlink: the mark of that change does not lead to the ancestors that it had. So with `Own`
-        // each unlink counts.
-        if sc.has != Scope::None && (sc.has == Scope::Own && matches!(mark, Mark::Unlink { .. }) || self.reach().has.read(doc, mark)) {
-            // `:has()` reads the elements below the element: a change can move each ancestor of it in or out. Only a subject compound with
-            // `:has()` (`Own`) keeps the restyle to the ancestors themselves.
-            if sc.has != Scope::Own {
-                return false;
-            }
-            // The state of a form element that is not below the ancestors of the change can move too (a `fieldset` above, the radio group).
-            if sc.has_user & (crate::selector::USES_FORM | crate::selector::USES_DISABLED) != 0 {
-                match mark {
-                    Mark::Attr { el, name, .. } if matches!(form_reach(doc, el, doc.atom_str(name)), None | Some(Scope::Subtree)) => return !Self::connected(doc, el),
-                    Mark::Ui { el } if radio(doc, el) => return !Self::connected(doc, el),
-                    _ => {}
-                }
-            }
-            let at = match mark {
-                Mark::Link { parent, .. } | Mark::Unlink { parent, .. } => Some(parent),
-                Mark::Text { node } => doc.parent(node),
-                Mark::Attr { el, .. } | Mark::Ui { el } => doc.parent(el),
-                Mark::Image { .. } | Mark::Pixels { .. } | Mark::Container { .. } => None,
-            };
-            out.extend(std::iter::successors(at, |&n| doc.parent_or_host(n)).filter(|&n| matches!(*doc.data(n), NodeData::Element { .. })).map(|n| (n, false)));
-        }
         match mark {
             Mark::Link { parent, node } => {
                 out.push((node, true));
@@ -1134,14 +1113,33 @@ impl RuleSet {
         })
     }
 
-    /// The roots for the `:has()` arguments that read the user state `uses` (`selector::USES_*`), which moved from the chain `old` to `new`
-    /// (`Scopes::user_roots`). `false`: restyle the whole page.
-    pub fn has_user_roots(&self, uses: u8, old: &[NodeId], new: &[NodeId], out: &mut Vec<(NodeId, bool)>) -> bool {
-        if self.scopes.has_user & uses == 0 || old == new {
+    /// The roots for the `:has()` rules, from `styles` of `compute_kept` (or `restyle`): what reads a `:has()` whose answer moved with the changes
+    /// `marks`, or with the user states `user` (`USES_*`, the element with the state and its ancestors, before and now). `false`: restyle the whole page.
+    /// Call it once for all the changes since `styles`, and then `restyle`: it writes the new answers down.
+    pub fn has_roots(&self, doc: &Document, styles: &mut Styles, marks: &[Mark], user: &[(u8, &[NodeId], &[NodeId])], out: &mut Vec<(NodeId, bool)>) -> bool {
+        if self.scopes.has == Scope::None {
             return true;
         }
-        out.extend(old.iter().chain(new).map(|&n| (n, false)));
-        self.scopes.has == Scope::Own
+        let reach = self.reach();
+        let Some(k) = styles.kept.as_deref_mut().filter(|k| k.has.complete()) else { return false };
+        for m in marks {
+            if let Mark::Link { node, .. } = *m {
+                k.has.moved(doc, &reach.each_has, node);
+            }
+        }
+        let user = || user.iter().filter(|(uses, old, new)| self.scopes.has_user & uses != 0 && old != new);
+        let moved = user().fold(0, |f, u| f | u.0);
+        if moved == 0 && !marks.iter().any(|&m| reach.has.read(doc, m)) {
+            return true;
+        }
+        k.has.update(doc, &reach.each_has, marks, moved, user().flat_map(|u| u.1.iter().chain(u.2)).copied(), |at, el| Scopes::at(at, el, doc, out));
+        true
+    }
+
+    /// Can the change move the answer of a `:has()`, as far as the names tell?
+    #[cfg(test)]
+    pub(crate) fn has_reads(&self, doc: &Document, mark: Mark) -> bool {
+        self.reach().has.read(doc, mark)
     }
 
     /// Is `el` in the document (also through a shadow root)?
@@ -1176,7 +1174,7 @@ impl RuleSet {
                 + b.other.as_ref().map_or(0, one)
         });
         let side = self.side.borrow();
-        let reach = self.reach.get().map_or(0, |r| slots(&r.class) + slots(&r.id) + slots(&r.attr) + r.id.keys().map(|k| k.len()).sum::<usize>() + r.has.heap_bytes());
+        let reach = self.reach.get().map_or(0, |r| slots(&r.class) + slots(&r.id) + slots(&r.attr) + r.id.keys().map(|k| k.len()).sum::<usize>() + r.has.heap_bytes() + r.each_has.capacity() * size_of::<crate::has_answers::OneHas>() + r.each_has.iter().map(|h| h.heap_bytes()).sum::<usize>());
         self.entries.capacity() * size_of::<Entry>()
             + self.entries.iter().map(|e| e.selector.heap_bytes()).sum::<usize>()
             + self.bodies.capacity() * size_of::<Body>()
@@ -1671,6 +1669,11 @@ impl RuleSet {
         }
     }
 
+    /// Keep the answers of `:has()` while a cascade runs, from the ones that the styles have.
+    fn open_has(&self, known: crate::has_answers::Answers) -> Option<crate::has_answers::Open> {
+        (self.scopes.has != Scope::None).then(|| crate::has_answers::Open::new(known))
+    }
+
     /// `walk` with the flags that the rule set decides: retained inputs, and the path of the ancestor filter (only when a list has a split).
     #[inline(always)]
     fn walk_any<const WANT: bool>(&self, doc: &Document, want: Option<NodeId>, keep: bool) -> Styles {
@@ -1695,6 +1698,7 @@ impl RuleSet {
         let mut filter = AncestorFilter::new(TRACK);
         let mut memo = Memo::default();
         let (mut candidates, mut matched): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
+        let open = self.open_has(Default::default());
         let mut stack = vec![(doc.root(), false, 0u32)];
         // The walk is a loop with a stack, and not a function that calls itself: a deep tree cannot overflow the call stack.
         // `true` means that we leave the node, and we take its hashes out of the filter.
@@ -1774,8 +1778,9 @@ impl RuleSet {
         styles.calcs = computed.list;
         styles.grids = std::mem::take(&mut grids.list);
         styles.customs = customs;
+        let has = open.map(crate::has_answers::Open::close).unwrap_or_default();
         if keep {
-            styles.kept = Some(Box::new(StyleKeep { memo, calcs: computed.index, grids, rem: cx.root_font_size, base: styles.styles.len() }));
+            styles.kept = Some(Box::new(StyleKeep { memo, calcs: computed.index, grids, rem: cx.root_font_size, base: styles.styles.len(), has }));
         }
         styles
     }
@@ -1783,7 +1788,8 @@ impl RuleSet {
     /// Compute again the styles of a part of the page, in `styles` from `compute_kept` of this set and this `doc` (the tree may
     /// have changed since). For each root: `(el, false)` styles `el`, and its subtree only if its style changes; `(el, true)`
     /// styles its whole subtree. The elements whose style number changed go to `changed`, with the old number (`Styles::changed`).
-    /// A new node gets its style here, as a part of the subtree of a root. Gives `false` when it cannot (the styles keep no
+    /// A new node gets its style here, as a part of the subtree of a root. `has_roots` must know each change first: the answers of `:has()` in
+    /// `styles` count here. Gives `false` when it cannot (the styles keep no
     /// cache, the font size of the root element changes, or the styles grew too much): then the caller runs
     /// `compute_kept`; no node has a new style then. Equal style numbers mean equal values, so a style that did not change keeps its number.
     pub fn restyle(&self, doc: &Document, styles: &mut Styles, roots: &[(NodeId, bool)], changed: &mut Vec<(NodeId, u32)>) -> bool {
@@ -1841,6 +1847,7 @@ impl RuleSet {
             true
         });
         let (mut candidates, mut matched): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
+        let open = self.open_has(std::mem::take(&mut k.has));
         // As in `walk`: the tree of the cascade (the flat tree with the slots in it), and in a shadow tree the browser's rules and the rules
         // of the tree. The third value is the tree of the node (`scope_of`).
         let mut stack: Vec<(NodeId, bool, u32)> = Vec::new();
@@ -1938,6 +1945,7 @@ impl RuleSet {
                 }
             }
         }
+        k.has = open.map(crate::has_answers::Open::close).unwrap_or_default();
         Self::put_back(cx, styles, k);
         ok
     }
@@ -3275,6 +3283,8 @@ struct StyleKeep {
     rem: f32,
     /// How many styles the full cascade made.
     base: usize,
+    /// What the `:has()` of the rules answered for the styles.
+    has: crate::has_answers::Answers,
 }
 
 /// The styles that `getComputedStyle` asked for, and the styles of their ancestors, in one document at one revision (`RuleSet::style_chain`). The
@@ -3295,7 +3305,7 @@ pub struct StyleChain {
 impl StyleChain {
     /// No element has a style yet. It is the size of `doc`: the document must not change while the chain is used.
     pub fn new(rules: &RuleSet, doc: &Document) -> StyleChain {
-        let kept = StyleKeep { memo: Memo::default(), calcs: HashMap::default(), grids: grid::Kept::default(), rem: 16.0, base: 1 };
+        let kept = StyleKeep { memo: Memo::default(), calcs: HashMap::default(), grids: grid::Kept::default(), rem: 16.0, base: 1, has: crate::has_answers::Answers::lost() };
         let styles = Styles { styles: vec![ComputedStyle::initial()], of_node: vec![NONE; doc.len()], calcs: Vec::new(), grids: Vec::new(), customs: rules.sets(), spaced: false, wrapping: false, contents: false, used: 0, kept: Some(Box::new(kept)), partial: true, generated: HashMap::default(), pseudo_nodes: RefCell::default(), letters: RefCell::default() };
         StyleChain {
             styles: Rc::new(styles),

@@ -61,6 +61,9 @@ pub mod source_size;
 mod source_size_tests;
 mod system;
 mod scan;
+mod has_answers;
+#[cfg(test)]
+mod has_answers_tests;
 mod has_names;
 #[cfg(test)]
 mod has_names_tests;
