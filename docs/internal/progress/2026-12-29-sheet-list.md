@@ -20,7 +20,7 @@ Machine: archMachine (Ryzen 9 5900HX), shared with other builds. Base 0869ca07a,
 | The same page, an attribute that no rule reads | 205 to 216 M | 205 to 219 M |
 | Small page | 79 to 83 M | 79 to 83 M |
 
-@@C@@
+Cost rows: 210 rows (computed styles, CSSOM, sheets, browser load, DOM, bare-stress), base bb6899bb7, glibc. Mean change -0.001%, no row over the rule.
 
 ## Checks
 
