@@ -75,6 +75,8 @@ mod has_nested_tests;
 #[cfg(test)]
 mod rare_class_tests;
 #[cfg(test)]
+mod parent_key_tests;
+#[cfg(test)]
 mod is_key_tests;
 pub mod selector;
 #[cfg(test)]
