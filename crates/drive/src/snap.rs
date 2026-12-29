@@ -21,6 +21,7 @@ use bare_html::dom::{NodeData, NodeId};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 /// The next ref number and the next document id of this process: they never repeat, so a ref or a document id of one session is not
@@ -1405,11 +1406,11 @@ struct Cand {
     features: [f64; 3],
     role: &'static str,
     name: String,
-    context: String,
+    context: Rc<str>,
     score: f64,
     tie: f64,
     /// For `BARE_FIND_DUMP` and the model only: the `data-fr` mark, the enclosing place and the flags.
-    dump: Option<(String, String, Vec<String>)>,
+    dump: Option<(String, Rc<str>, Vec<String>)>,
     /// The chance of the learned ranker, unless `BARE_FIND_RANKER=off`.
     model: Option<f64>,
 }
@@ -1434,7 +1435,7 @@ fn dump_candidates(path: &std::path::Path, query: &str, boxes: &[[f32; 4]], cand
         .zip(candidates)
         .map(|(rect, c)| {
             let (fr, place, flags) = c.dump.clone().unwrap_or_default();
-            let mut one = serde_json::json!({"fr": fr, "role": c.role, "name": c.name, "context": c.context, "place": place, "flags": flags,
+            let mut one = serde_json::json!({"fr": fr, "role": c.role, "name": c.name, "context": &*c.context, "place": &*place, "flags": flags,
                 "features": c.features, "score": c.score, "rect": rect});
             if let Some(model) = c.model {
                 one["model"] = model.into();
@@ -1449,21 +1450,25 @@ fn dump_candidates(path: &std::path::Path, query: &str, boxes: &[[f32; 4]], cand
 }
 
 /// The nearest row, form, dialog, landmark or group around a node, with its name.
-fn place(cx: &Cx, node: NodeId) -> String {
+/// `known`: what this gave for each ancestor in the same find (empty when it has no name). The controls of a page share their ancestors.
+fn place(cx: &Cx, node: NodeId, known: &mut HashMap<NodeId, Rc<str>>) -> Rc<str> {
     for a in std::iter::successors(cx.doc.flat_parent(node), |&n| cx.doc.flat_parent(n)).take(12) {
         let role = cx.role(a).or((cx.tag(a) == "article").then_some("article"));
         let Some(role) = role.filter(|r| matches!(*r, "row" | "form" | "dialog" | "alertdialog" | "region" | "group" | "listitem" | "navigation" | "main" | "banner" | "contentinfo" | "complementary" | "search" | "article")) else {
             continue;
         };
-        let name = match cx.name(a) {
-            n if n.is_empty() => short(&norm(&cx.text(a)), 60),
-            n => short(&n, 60),
-        };
-        if !name.is_empty() {
-            return format!("{role} {name:?}");
+        let said = known.entry(a).or_insert_with(|| {
+            let name = match cx.name(a) {
+                n if n.is_empty() => short(&norm(&cx.text(a)), 60),
+                n => short(&n, 60),
+            };
+            if name.is_empty() { "".into() } else { format!("{role} {name:?}").into() }
+        });
+        if !said.is_empty() {
+            return said.clone();
         }
     }
-    String::new()
+    "".into()
 }
 
 /// The verdict on the sorted candidates: `best` is the top score, `total` the candidates before the cut to five.
@@ -1472,7 +1477,7 @@ fn match_info(p: &mut Page, refs: &mut Refs, q: &Query, sorted: &[Cand], total: 
     let margin = sorted.get(1).map(|c| best - c.score);
     let top = sorted.first();
     let scores: Vec<f64> = sorted.iter().map(|c| c.score).collect();
-    let features = Features::new(q, &scores, top.map(|c| (c.features, c.role, c.name.as_str(), c.context.as_str())), total);
+    let features = Features::new(q, &scores, top.map(|c| (c.features, c.role, c.name.as_str(), &*c.context)), total);
     let model_ran = top.is_some_and(|c| c.model.is_some());
     let status = if model_ran {
         findrank::status(best, sorted.get(1).map(|c| c.score))
@@ -1487,9 +1492,10 @@ fn match_info(p: &mut Page, refs: &mut Refs, q: &Query, sorted: &[Cand], total: 
             let leading: Vec<(u32, &Cand)> = sorted.iter().enumerate().filter(|(i, c)| *i < 2 || best - c.score < lead).map(|(_, c)| (refs.mint(p, c.node), c)).collect();
             let places = p.inspect(|d, frame| {
                 let cx = Cx::new(d, &frame.styles);
-                leading.iter().map(|(_, c)| place(&cx, c.node)).collect::<Vec<_>>()
+                let mut known = HashMap::new();
+                leading.iter().map(|(_, c)| place(&cx, c.node, &mut known)).collect::<Vec<_>>()
             });
-            candidates = leading.iter().zip(places.unwrap_or_default().into_iter().chain(std::iter::repeat(String::new()))).map(|((r, c), place)| (*r, short(&c.name, 60), place)).collect();
+            candidates = leading.iter().zip(places.unwrap_or_default().into_iter().chain(std::iter::repeat("".into()))).map(|((r, c), place)| (*r, short(&c.name, 60), place.to_string())).collect();
         }
     }
     MatchInfo { status, top_score: if sorted.is_empty() { 0.0 } else { best }, candidates, features, model }
@@ -1536,16 +1542,18 @@ pub fn find(p: &mut Page, refs: &mut Refs, loc: &crate::locate::Locator, css_sco
     let mut candidates = Vec::new();
     p.inspect(|d, frame| {
         let cx = Cx::new(d, &frame.styles);
-        let mut contexts = HashMap::new();
+        // The candidates of a page share their roles, their contexts and their ancestors: each is read and compared once.
+        let mut contexts: HashMap<NodeId, Rc<str>> = HashMap::new();
+        let (mut places, mut roles, mut compared) = (HashMap::new(), HashMap::new(), HashMap::new());
         for h in &found.shown {
             let role = role_of(&cx, h.node, &clicks).unwrap_or("generic");
             let name = match cx.name(h.node) {
                 n if n.is_empty() => norm(&cx.text(h.node)),
                 n => n,
             };
-            let mut flags = flags(&cx, h.node, role, true);
+            let flags = flags(&cx, h.node, role, true);
             let mut features = [0.0; 3];
-            let mut context = String::new();
+            let mut context: Rc<str> = "".into();
             if let Some(q) = &query {
                 let ancestors = std::iter::successors(d.flat_parent(h.node), |&node| d.flat_parent(node)).take(8);
                 let mut near = None;
@@ -1553,27 +1561,29 @@ pub fn find(p: &mut Page, refs: &mut Refs, loc: &crate::locate::Locator, css_sco
                     if !matches!(cx.role(node), Some("row" | "listitem" | "group" | "region" | "form")) && cx.tag(node) != "article" {
                         continue;
                     }
-                    let text = contexts.entry(node).or_insert_with(|| short(&norm(&cx.text(node)), 240));
-                    if text.is_empty() || text == &name {
+                    let text = contexts.entry(node).or_insert_with(|| short(&norm(&cx.text(node)), 240).into());
+                    if text.is_empty() || **text == *name {
                         continue;
                     }
                     near = Some(node);
                     break;
                 }
                 let title = cx.attr(h.node, "title").map(norm).filter(|title| !title.is_empty() && title != &name);
-                let nearby = near.and_then(|node| contexts.get(&node)).map(String::as_str);
+                let nearby = near.and_then(|node| contexts.get(&node));
                 context = match (title.as_deref(), nearby) {
-                    (Some(title), Some(nearby)) => short(&format!("{title} | {nearby}"), 240),
-                    (Some(text), None) | (None, Some(text)) => short(text, 240),
-                    (None, None) => String::new(),
+                    (Some(title), Some(nearby)) => short(&format!("{title} | {nearby}"), 240).into(),
+                    (Some(title), None) => short(title, 240).into(),
+                    (None, Some(nearby)) => nearby.clone(),
+                    (None, None) => "".into(),
                 };
                 let button = role == "button";
-                features = [q.overlap(role, false), q.overlap(&name, button), q.overlap(&context, button)];
-                if !context.is_empty() {
-                    flags.push(format!("context={context:?}"));
-                }
+                features = [
+                    *roles.entry(role).or_insert_with(|| q.overlap(role, false)),
+                    q.overlap(&name, button),
+                    *compared.entry((context.clone(), button)).or_insert_with(|| q.overlap(&context, button)),
+                ];
             }
-            let dump = (dump.is_some() || model).then(|| (cx.attr(h.node, "data-fr").unwrap_or_default().to_string(), place(&cx, h.node), flags.iter().filter(|f| !f.starts_with("context=")).cloned().collect()));
+            let dump = (dump.is_some() || model).then(|| (cx.attr(h.node, "data-fr").unwrap_or_default().to_string(), place(&cx, h.node, &mut places), flags.clone()));
             let item = Item::El(Line { depth: 0, node: h.node, role, name: short(&name, 200), flags, cells: Vec::new() });
             candidates.push(Cand { item, node: h.node, features, role, name, context, score: 0.0, tie: 0.0, dump, model: None });
         }
@@ -1591,7 +1601,7 @@ pub fn find(p: &mut Page, refs: &mut Refs, loc: &crate::locate::Locator, css_sco
                 .iter()
                 .zip(&boxes)
                 .map(|(c, &rect)| {
-                    let (place, flags) = c.dump.as_ref().map_or(("", &[][..]), |(_, p, l)| (p.as_str(), l.as_slice()));
+                    let (place, flags) = c.dump.as_ref().map_or(("", &[][..]), |(_, p, l)| (&**p, l.as_slice()));
                     findrank::Input { role: c.role, name: &c.name, context: &c.context, place, flags, rect, bare: c.features }
                 })
                 .collect();
@@ -1619,7 +1629,15 @@ pub fn find(p: &mut Page, refs: &mut Refs, loc: &crate::locate::Locator, css_sco
     } else {
         Vec::new()
     };
-    let items: Vec<_> = candidates.into_iter().map(|c| c.item).collect();
+    let items: Vec<_> = candidates
+        .into_iter()
+        .map(|mut c| {
+            if let (Item::El(line), false) = (&mut c.item, c.context.is_empty()) {
+                line.flags.push(format!("context={:?}", c.context));
+            }
+            c.item
+        })
+        .collect();
     let what = if matches!(loc, crate::locate::Locator::Css(s) if s == ANY_CONTROL) { "controls".to_string() } else { loc.to_string() };
     let mut out = format!("{total} match(es) for {what}");
     if rank.is_some() && total > items.len() {
