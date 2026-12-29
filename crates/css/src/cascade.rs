@@ -144,8 +144,6 @@ struct Sheet {
     placed: bool,
     /// It has a `@property`, or a name for a letter shape: every element can read it.
     registers: bool,
-    /// It is of a shadow tree.
-    scoped: bool,
 }
 
 /// The block of a rule: its declarations, read when an element first needs them (`RuleSet::ensure`). `a, b { ... }` makes two entries and one body.
@@ -546,6 +544,32 @@ struct Shadowed {
     len: usize,
 }
 
+/// The sheets of a shadow tree.
+#[derive(Default)]
+struct SheetList {
+    /// The rules of the sheets that are not in `units`.
+    own: Shadowed,
+    /// The other ones: keys of `RuleSet::units`.
+    units: Vec<u32>,
+    /// All the sheets in their order: places in `RuleSet::sources`.
+    sheets: Vec<u32>,
+    /// How many trees have this list.
+    users: usize,
+}
+
+/// The rules of one big sheet of the shadow trees.
+#[derive(Default)]
+struct Unit {
+    rules: Shadowed,
+    /// `text_key` of the sheet. `None`: the sheet has a `@layer`, so its rules are for one list only.
+    key: Option<u64>,
+    /// How many lists have it.
+    users: usize,
+}
+
+/// A sheet of a shadow tree with this many bytes has its own `Unit`: to read it again costs more than one more index for each element.
+const UNIT_FROM: usize = 4096;
+
 /// The rules for each class, found by the class number: one bounds check and one load, no hash. `slot[class - base]` is the place of the
 /// list in `lists` plus one, or 0. The table covers the atoms from the smallest to the largest class number of the rules.
 #[derive(Default)]
@@ -638,10 +662,19 @@ pub struct RuleSet {
     /// The layer for a tree, a parent and a name, to find a layer without a scan of all of them. Each shadow tree has its own names: two
     /// trees may order the same names in other ways.
     layer_by_name: HashMap<(u32, u32, Box<str>), u32>,
-    /// The tree whose sheet `add_rules` reads (the key of `layer_by_name`): 0 for the document.
+    /// The list of sheets that `add_rules` adds to (in the key of `layer_by_name`): 0 for the document, else a key of `lists`.
     layer_scope: u32,
-    /// The trees that use the rules of another tree: the same list of sheets. `scope` -> the tree that holds the rules (`share_scope`).
-    shared: HashMap<u32, u32, BuildHasherDefault<Fnv>>,
+    /// The sheet that `add_rules` reads has its own `Unit`.
+    unit: bool,
+    /// The list of sheets of each shadow tree that has any: `NodeId::index` of its root -> a key of `lists`. Trees with equal lists have one.
+    tree_list: HashMap<u32, u32, BuildHasherDefault<Fnv>>,
+    lists: HashMap<u32, SheetList, BuildHasherDefault<Fnv>>,
+    /// The number of the last list. 0 is the document.
+    last_list: u32,
+    /// The rules of each big sheet of the trees, by its place in `sources`. Lists that are not equal use the same one.
+    units: HashMap<u32, Unit, BuildHasherDefault<Fnv>>,
+    /// The sheets of the trees, as `page`. In each list, the sheets are in this order.
+    inner: Vec<u32>,
     /// The custom properties of all rules (`--gap: 8px`), one after the other.
     customs: RefCell<Vec<CustomDecl>>,
     /// `@property` and `CSS.registerProperty`: name, initial value, inherits. Not rules: `var::Sets` reads it at lookup.
@@ -652,8 +685,6 @@ pub struct RuleSet {
     shapes: Vec<crate::font_set::Shapes>,
     /// The rules of the document (and the browser's), found by what the last compound reads.
     index: Index,
-    /// The rules of each shadow tree that has any, by `NodeId::index` of its root.
-    shadows: HashMap<u32, Shadowed, BuildHasherDefault<Fnv>>,
     /// The `::part()` rules of the document.
     parts: Vec<u32>,
     /// The `::before` and `::after` rules of the document, by `selector::BEFORE` and `AFTER`, without their `Simple::Gen`. `None` when the
@@ -978,7 +1009,7 @@ impl RuleSet {
     }
 
     pub fn new(viewport: (f32, f32)) -> RuleSet {
-        RuleSet { viewport, prefs: at_rules::prefs().key(), entries: Vec::new(), bodies: Vec::new(), sources: Vec::new(), source: 0, sheets: Vec::new(), page: Vec::new(), dead: 0, decls: RefCell::default(), side: RefCell::default(), layers: vec![Layer { parent: 0 }], layer_by_name: HashMap::new(), layer_scope: 0, shared: HashMap::default(), customs: RefCell::default(), registered: HashMap::new(), fonts: Vec::new(), shapes: Vec::new(), index: Index::default(), shadows: HashMap::default(), parts: Vec::new(), generated: Vec::new(), user: 0, scopes: Scopes::default(), reach: std::cell::OnceCell::new(), tested: std::cell::Cell::new(0), styled: std::cell::Cell::new(0), logical: Cell::new(false), motion: Cell::new(false), pending: None, keyframes: HashMap::new(), within: Vec::new(), queries: false }
+        RuleSet { viewport, prefs: at_rules::prefs().key(), entries: Vec::new(), bodies: Vec::new(), sources: Vec::new(), source: 0, sheets: Vec::new(), page: Vec::new(), dead: 0, decls: RefCell::default(), side: RefCell::default(), layers: vec![Layer { parent: 0 }], layer_by_name: HashMap::new(), layer_scope: 0, tree_list: HashMap::default(), lists: HashMap::default(), last_list: 0, units: HashMap::default(), inner: Vec::new(), unit: false, customs: RefCell::default(), registered: HashMap::new(), fonts: Vec::new(), shapes: Vec::new(), index: Index::default(), parts: Vec::new(), generated: Vec::new(), user: 0, scopes: Scopes::default(), reach: std::cell::OnceCell::new(), tested: std::cell::Cell::new(0), styled: std::cell::Cell::new(0), logical: Cell::new(false), motion: Cell::new(false), pending: None, keyframes: HashMap::new(), within: Vec::new(), queries: false }
     }
 
     /// Does a rule style `::first-line`? Layout then reads the color of a text too: a text with a color of its own gets no first-line style.
@@ -1015,7 +1046,7 @@ impl RuleSet {
 
     /// The steps of the `@keyframes` rule `name` in the order of their places: the place, from 0 to 1, and the text of the declarations.
     pub fn frames(&self, name: &str) -> Vec<(f32, &str)> {
-        let place = |sheet: u32| self.page.iter().position(|&s| s == sheet);
+        let place = |sheet: u32| self.page.iter().chain(&self.inner).position(|&s| s == sheet);
         let Some((source, steps)) = self.keyframes.get(name).and_then(|all| all.iter().max_by_key(|k| place(k.0))) else { return Vec::new() };
         let mut out: Vec<(f32, &str)> = steps.iter().map(|(at, text)| (*at, &self.sources[*source as usize][text.start as usize..text.end as usize])).collect();
         out.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -1238,7 +1269,6 @@ impl RuleSet {
             + self.layers.capacity() * size_of::<Layer>()
             + slots(&self.layer_by_name)
             + self.layer_by_name.keys().map(|(_, _, n)| n.len()).sum::<usize>()
-            + slots(&self.shared)
             + lists(&index.by_id, |k| k.len())
             + index.by_class.heap_bytes()
             + lists(&index.by_tag, |_| 0)
@@ -1246,7 +1276,6 @@ impl RuleSet {
             + index.other.capacity() * 4
             + (index.focus.capacity() + index.root.capacity()) * 4
             + bigs
-            + slots(&self.shadows)
             + self.parts.capacity() * 4
             + self.sheets.capacity() * size_of::<Sheet>()
             + self.page.capacity() * 4
@@ -1265,12 +1294,12 @@ impl RuleSet {
 
     /// The number of rules that the sheets of the shadow tree `scope` hold.
     pub fn len_in(&self, scope: NodeId) -> usize {
-        self.tree(scope.index() as u32).map_or(0, |t| t.len)
+        self.tree(scope.index() as u32).map(|t| t.len).sum()
     }
 
     /// The number of rules that no shadow tree holds: those of the document and of the browser.
     pub fn len_outside(&self) -> usize {
-        self.len() - self.shadows.values().map(|t| t.len).sum::<usize>()
+        self.len() - self.trees().map(|t| t.len).sum::<usize>()
     }
 
     /// Replace retained inline CSSOM state. An empty map disables the extra source lookup.
@@ -1280,15 +1309,22 @@ impl RuleSet {
         changed
     }
 
+    /// Does the set have retained inline CSSOM state (`set_inline_inputs`)?
+    pub fn has_inputs(&self) -> bool {
+        self.pending.is_some()
+    }
+
     /// Add a published CSSOM sheet with retained blocks for its top-level style rules.
     pub fn add_inputs(&mut self, doc: &mut Document, text: &str, origin: Origin, layer: Option<&str>, scope: NodeId, blocks: &[Option<Vec<InputDeclaration>>]) {
-        self.layer_scope = if scope == doc.root() { 0 } else { scope.index() as u32 };
+        if scope != doc.root() {
+            self.add_to_tree(doc, text, origin, layer, scope, Some(blocks), None);
+            return self.arrange();
+        }
+        self.layer_scope = 0;
         let layer = layer.map_or(Some(0), |path| self.layer_path(0, path));
         if let Some(layer) = layer {
-            let scope = if scope == doc.root() { 0 } else { scope.index() as u32 };
-            self.layer_scope = scope;
             let rules = self.parse_sheet(text);
-            self.add_rules(doc, rules, origin, layer, scope, 0, Some(blocks));
+            self.add_rules(doc, rules, origin, layer, 0, 0, Some(blocks));
         }
     }
 
@@ -1298,12 +1334,11 @@ impl RuleSet {
         self.add_in_layer(doc, text, origin, None);
     }
 
-    /// The shadow tree `scope` has the same list of sheets as `with`, which holds the rules: add no sheet for `scope`. A tree that has
-    /// rules of its own cannot share. The order between trees that share is the order of the tree that holds the rules.
+    /// The shadow tree `scope`, which has no sheets here, has the same list of sheets as `with`.
     pub fn share_scope(&mut self, scope: NodeId, with: NodeId) {
-        let (scope, with) = (scope.index() as u32, with.index() as u32);
-        if scope != with && !self.shadows.contains_key(&scope) {
-            self.shared.insert(scope, with);
+        if let Some(&id) = self.tree_list.get(&(with.index() as u32)) {
+            self.lists.get_mut(&id).expect("a list of a tree").users += 1;
+            self.tree_list.insert(scope.index() as u32, id);
         }
     }
 
@@ -1317,20 +1352,142 @@ impl RuleSet {
         &self.fonts
     }
 
-    /// The rules of the shadow tree `scope` (the root of the tree), if it has any.
+    /// The rules of the shadow tree `scope` (the root of the tree).
     #[inline]
-    fn tree(&self, scope: u32) -> Option<&Shadowed> {
-        self.shadows.get(self.shared.get(&scope).unwrap_or(&scope))
+    fn tree(&self, scope: u32) -> impl Iterator<Item = &Shadowed> {
+        let list = self.tree_list.get(&scope).and_then(|id| self.lists.get(id));
+        list.into_iter().flat_map(|l| std::iter::once(&l.own).chain(l.units.iter().map(|u| &self.units[u].rules)))
     }
 
-    /// The same, for a style sheet of the shadow tree `scope` (a shadow root).
+    /// The rules of all the shadow trees, each one once.
+    fn trees(&self) -> impl Iterator<Item = &Shadowed> {
+        self.lists.values().map(|l| &l.own).chain(self.units.values().map(|u| &u.rules))
+    }
+
+    /// The same, for a style sheet of the shadow tree `scope` (a shadow root). The sheet comes after the other ones of the tree.
     pub fn add_scoped(&mut self, doc: &mut Document, text: &str, origin: Origin, layer: Option<&str>, scope: NodeId) {
-        self.layer_scope = scope.index() as u32;
-        let layer = layer.map_or(Some(0), |path| self.layer_path(0, path));
-        if let Some(layer) = layer {
-            let rules = self.parse_sheet(text);
-            self.add_rules(doc, rules, origin, layer, scope.index() as u32, 0, None);
+        self.add_to_tree(doc, text, origin, layer, scope, None, None);
+        self.arrange();
+    }
+
+    /// Add the author sheets of the shadow tree `scope`, which has none here: the layer and the text of each. A big sheet that another tree has too is not
+    /// read again. Call `arrange` after the last tree.
+    pub fn add_tree(&mut self, doc: &mut Document, scope: NodeId, sheets: &[(Option<&str>, &str)]) {
+        // The big sheets that are here, in the order of `inner`: the sheets before one of them go before it.
+        let (mut had, mut from) = (vec![None; sheets.len()], 0);
+        for (i, (_, text)) in sheets.iter().enumerate().filter(|(_, s)| s.0.is_none() && s.1.len() >= UNIT_FROM) {
+            let key = Some(text_key(text));
+            let found = self.inner[from..].iter().position(|s| self.units.get(s).is_some_and(|u| u.key == key) && *self.sources[*s as usize] == **text);
+            if let Some(at) = found {
+                had[i] = Some(self.inner[from + at]);
+                from += at + 1;
+            }
         }
+        for (i, (layer, text)) in sheets.iter().enumerate() {
+            match had[i] {
+                Some(sheet) => {
+                    let id = self.list_of(scope);
+                    let list = self.lists.get_mut(&id).expect("made above");
+                    list.units.push(sheet);
+                    list.sheets.push(sheet);
+                    self.units.get_mut(&sheet).expect("found above").users += 1;
+                }
+                None => self.add_to_tree(doc, text, Origin::Author, *layer, scope, None, had[i..].iter().flatten().next().copied()),
+            }
+        }
+    }
+
+    /// The key of the list of `scope`: a new one when the tree has none.
+    fn list_of(&mut self, scope: NodeId) -> u32 {
+        *self.tree_list.entry(scope.index() as u32).or_insert_with(|| {
+            self.last_list += 1;
+            self.lists.insert(self.last_list, SheetList { users: 1, ..SheetList::default() });
+            self.last_list
+        })
+    }
+
+    /// Read a sheet of the shadow tree `scope`. Its place in `inner` is before the sheet `before`, else at the end.
+    #[allow(clippy::too_many_arguments)]
+    fn add_to_tree(&mut self, doc: &mut Document, text: &str, origin: Origin, layer: Option<&str>, scope: NodeId, blocks: Option<&[Option<Vec<InputDeclaration>>]>, before: Option<u32>) {
+        let id = self.list_of(scope);
+        self.layer_scope = id;
+        let top = layer.is_none();
+        let Some(layer) = layer.map_or(Some(0), |path| self.layer_path(0, path)) else { return };
+        let rules = self.parse_sheet(text);
+        let sheet = self.source;
+        self.page.pop();
+        let at = before.and_then(|b| self.inner.iter().position(|&s| s == b)).unwrap_or(self.inner.len());
+        self.inner.insert(at, sheet);
+        self.unit = text.len() >= UNIT_FROM;
+        let list = self.lists.get_mut(&id).expect("made above");
+        list.sheets.push(sheet);
+        if self.unit {
+            list.units.push(sheet);
+            self.units.insert(sheet, Unit { users: 1, ..Unit::default() });
+        }
+        self.add_rules(doc, rules, origin, layer, scope.index() as u32, 0, blocks);
+        if self.unit && top && blocks.is_none() && !self.sheets[sheet as usize].placed {
+            self.units.get_mut(&sheet).expect("made above").key = Some(text_key(text));
+        }
+        self.unit = false;
+    }
+
+    /// Give each rule its place in the page again, after `add_tree` and `drop_tree`.
+    pub fn arrange(&mut self) {
+        let mut order = 0;
+        for &s in self.page.iter().chain(&self.inner) {
+            for e in &mut self.entries[self.sheets[s as usize].entries.start as usize..self.sheets[s as usize].entries.end as usize] {
+                e.order = order;
+                order += 1;
+            }
+        }
+    }
+
+    /// Take the sheets of the shadow tree `scope` away. The rules that stay keep their numbers. `false`: build the set again.
+    pub fn drop_tree(&mut self, scope: NodeId) -> bool {
+        let Some(id) = self.tree_list.remove(&(scope.index() as u32)) else { return true };
+        let list = self.lists.get_mut(&id).expect("a list of a tree");
+        list.users -= 1;
+        if list.users > 0 {
+            return true;
+        }
+        let list = self.lists.remove(&id).expect("a list of a tree");
+        for sheet in list.sheets {
+            if let Some(unit) = self.units.get_mut(&sheet) {
+                unit.users -= 1;
+                if unit.users > 0 {
+                    continue;
+                }
+                self.units.remove(&sheet);
+            }
+            if self.sheets[sheet as usize].registers {
+                return false;
+            }
+            self.inner.retain(|&s| s != sheet);
+            self.clear_sheet(sheet);
+        }
+        !self.wasteful()
+    }
+
+    /// Are most rules, or most places, of sheets that are out?
+    fn wasteful(&self) -> bool {
+        self.dead * 2 > self.entries.len() || self.sources.len() > (self.page.len() + self.inner.len()) * 2 + 64
+    }
+
+    /// The sheet `s` is out: nobody reads its blocks now, and its text goes.
+    fn clear_sheet(&mut self, s: u32) {
+        let gone = self.sheets[s as usize].entries.clone();
+        self.dead += gone.len();
+        for i in gone {
+            let body = &mut self.bodies[self.entries[i as usize].body as usize];
+            (body.unread, body.decls, body.motion) = (Cell::new(false), Cell::default(), false);
+        }
+        self.sources[s as usize] = Box::default();
+        self.fonts.retain(|f| f.sheet != s);
+        self.keyframes.retain(|_, all| {
+            all.retain(|k| k.0 != s);
+            !all.is_empty()
+        });
     }
 
     /// The same, for a style sheet that is in a layer: `@import url(a.css) layer(x)`. `layer` is the name (`x`, or `x.y`).
@@ -1355,7 +1512,7 @@ impl RuleSet {
         self.source = self.sources.len() as u32;
         self.sources.push(text.into());
         let at = self.entries.len() as u32;
-        self.sheets.push(Sheet { entries: at..at, scoped: self.layer_scope != 0, ..Sheet::default() });
+        self.sheets.push(Sheet { entries: at..at, ..Sheet::default() });
         self.page.push(self.source);
         parse_stylesheet_lazy(text)
     }
@@ -1364,20 +1521,14 @@ impl RuleSet {
     /// The rules that stay keep their numbers, so styles of `compute_kept` are good for `restyle` with the roots of `sheet_roots` for the sheets that
     /// go in `changed`. `None`: build the set again. Then a sheet needs what is before it (`@layer`), or half of the rules would be of sheets that are out.
     pub fn edit(mut self, doc: &mut Document, out: std::ops::Range<usize>, texts: &[&str], changed: &mut Vec<u32>) -> Option<RuleSet> {
-        let fixed = |s: &Sheet| s.placed || s.registers || s.scoped;
+        let fixed = |s: &Sheet| s.placed || s.registers;
         // The browser sheet is the first one.
         let mut at = out.start + 1;
         let out: Vec<u32> = self.page.drain(at..out.end + 1).collect();
         for &s in &out {
-            let sheet = &self.sheets[s as usize];
-            if fixed(sheet) {
+            if fixed(&self.sheets[s as usize]) {
                 return None;
             }
-            self.dead += sheet.entries.len();
-        }
-        // Also a sheet with no rules leaves a place behind.
-        if self.dead * 2 > self.entries.len() || self.sources.len() > self.page.len() * 2 + 64 {
-            return None;
         }
         for &s in &out {
             let gone = self.sheets[s as usize].entries.clone();
@@ -1385,17 +1536,11 @@ impl RuleSet {
             for (_, index) in &mut self.generated {
                 index.remove(&gone);
             }
-            for i in gone {
-                // Nobody reads the block now, and its text goes.
-                let body = &mut self.bodies[self.entries[i as usize].body as usize];
-                (body.unread, body.decls, body.motion) = (Cell::new(false), Cell::default(), false);
-            }
-            self.sources[s as usize] = Box::default();
-            self.fonts.retain(|f| f.sheet != s);
-            self.keyframes.retain(|_, all| {
-                all.retain(|k| k.0 != s);
-                !all.is_empty()
-            });
+            self.clear_sheet(s);
+        }
+        // Also a sheet with no rules leaves a place behind.
+        if self.wasteful() {
+            return None;
         }
         changed.extend(&out);
         for text in texts {
@@ -1408,13 +1553,7 @@ impl RuleSet {
             self.page.insert(at, self.source);
             at += 1;
         }
-        let mut order = 0;
-        for &s in &self.page {
-            for e in &mut self.entries[self.sheets[s as usize].entries.start as usize..self.sheets[s as usize].entries.end as usize] {
-                e.order = order;
-                order += 1;
-            }
-        }
+        self.arrange();
         let mut place = vec![0; self.sources.len()];
         for (i, &s) in self.page.iter().enumerate() {
             place[s as usize] = i;
@@ -1446,7 +1585,7 @@ impl RuleSet {
     pub fn sheet_roots(&self, doc: &Document, styles: &mut Styles, changed: &[u32], out: &mut Vec<(NodeId, bool)>) -> bool {
         let mut index = Index::default();
         for sheet in changed.iter().map(|&s| &self.sheets[s as usize]) {
-            if sheet.registers || sheet.scoped {
+            if sheet.registers {
                 return false;
             }
             for i in sheet.entries.clone() {
@@ -1732,7 +1871,7 @@ impl RuleSet {
             if scope == 0 {
                 self.generated[at].1.push(index, &selector);
             } else {
-                let tree = self.shadows.entry(scope).or_default();
+                let tree = self.adding();
                 tree.len += 1;
                 if selector.compounds[0].simples.iter().any(|s| matches!(s, Simple::Host(_))) {
                     ctx = INNER;
@@ -1761,7 +1900,7 @@ impl RuleSet {
                 self.index.push(index, &selector);
             }
         } else {
-            let tree = self.shadows.entry(scope).or_default();
+            let tree = self.adding();
             tree.len += 1;
             match (selector.pseudo.as_deref(), host) {
                 (Some(ShadowPseudo::Part { .. }), _) => tree.parts.push(index),
@@ -1772,6 +1911,14 @@ impl RuleSet {
         }
         let ancestors = ancestor_hashes(&selector);
         self.add_entry(Entry { selector, body, layer, origin, ancestors, ctx, order: index });
+    }
+
+    /// Where the rules of the sheet of a shadow tree go that `add_rules` reads.
+    fn adding(&mut self) -> &mut Shadowed {
+        if self.unit {
+            return &mut self.units.get_mut(&self.source).expect("`add_to_tree` made it").rules;
+        }
+        &mut self.lists.get_mut(&self.layer_scope).expect("`add_to_tree` made it").own
     }
 
     #[inline]
@@ -2214,7 +2361,7 @@ impl RuleSet {
     /// Does the cascade of `doc` use the rules of a shadow tree, or slots? `style_hidden` cannot follow them: a change reaches through the host, a slot
     /// and a part, and it gives up (the caller runs the whole cascade).
     fn scoped(&self, doc: &Document) -> bool {
-        doc.has_shadow_roots() && (!self.shadows.is_empty() || !self.parts.is_empty() || doc.has_slots())
+        doc.has_shadow_roots() && (!self.lists.is_empty() || !self.parts.is_empty() || doc.has_slots())
     }
 
     /// A `Cx` that adds to the value lists of `styles` and to the indexes of `k`, so that equal values keep their numbers.
@@ -2407,7 +2554,7 @@ impl RuleSet {
         self.candidates(doc, node, candidates, filter);
         if scope != 0 {
             candidates.retain(|&i| self.entries[i as usize].origin == Origin::UserAgent);
-            if let Some(tree) = self.tree(scope) {
+            for tree in self.tree(scope) {
                 tree.index.collect(doc, node, candidates, &self.entries, filter);
             }
         }
@@ -2419,18 +2566,14 @@ impl RuleSet {
                 matched.push(i);
             }
         }
-        if self.shadows.is_empty() && self.parts.is_empty() {
+        if self.lists.is_empty() && self.parts.is_empty() {
             return;
         }
-        if let Some(root) = doc.shadow_root(node)
-            && let Some(tree) = self.tree(root.index() as u32)
-        {
+        for tree in doc.shadow_root(node).into_iter().flat_map(|root| self.tree(root.index() as u32)) {
             matched.extend(tree.host.iter().copied().filter(|&i| matches(doc, node, &self.entries[i as usize].selector)));
         }
-        if let Some(slot) = doc.assigned_slot(node)
-            && let Some(tree) = self.tree(doc.tree_root(slot).index() as u32)
-        {
-            for &i in &tree.slotted {
+        if let Some(slot) = doc.assigned_slot(node) {
+            for &i in self.tree(doc.tree_root(slot).index() as u32).flat_map(|t| &t.slotted) {
                 let e = &self.entries[i as usize];
                 if let Some(ShadowPseudo::Slotted(arg)) = e.selector.pseudo.as_deref()
                     && compound_match(doc, node, arg)
@@ -2454,7 +2597,7 @@ impl RuleSet {
     /// and each `exportparts` on the way, so this matches the rules of each part again. There are few: only an element with a `part` is in the list.
     fn part_roots(&self, doc: &Document, styles: &Styles, parts: &mut Parts) -> Vec<(NodeId, bool)> {
         let (mut roots, mut now) = (Vec::new(), Vec::new());
-        if self.parts.is_empty() && self.shadows.values().all(|t| t.parts.is_empty()) {
+        if self.parts.is_empty() && self.trees().all(|t| t.parts.is_empty()) {
             return roots;
         }
         parts.retain(|&node, had| {
@@ -2485,8 +2628,8 @@ impl RuleSet {
             && let Some(host) = doc.shadow_host(root)
         {
             let outer = doc.tree_root(host);
-            let rules = if outer == doc.root() { Some(&self.parts) } else { self.tree(outer.index() as u32).map(|t| &t.parts) };
-            for &i in rules.into_iter().flatten() {
+            let of_page = (outer == doc.root()).then_some(&self.parts);
+            for &i in of_page.into_iter().chain(self.tree(outer.index() as u32).map(|t| &t.parts)).flatten() {
                 let e = &self.entries[i as usize];
                 if let Some(ShadowPseudo::Part { names: want, then }) = e.selector.pseudo.as_deref()
                     && want.iter().all(|w| names.iter().any(|n| n == &**w))
@@ -2512,7 +2655,7 @@ impl RuleSet {
 
     /// Does a list of the index of the document or of a shadow tree have a split? Then the ancestor filter keeps the hashes of its path.
     fn tracks(&self) -> bool {
-        self.index.bigs(&self.entries).is_some() || self.shadows.values().any(|s| s.index.bigs(&self.entries).is_some())
+        self.index.bigs(&self.entries).is_some() || self.trees().any(|s| s.index.bigs(&self.entries).is_some())
     }
 
     /// The rules of the document that may match the element (`Index::collect`).
@@ -2566,11 +2709,11 @@ impl RuleSet {
             let scope = scope_of(doc, node);
             if scope != 0 {
                 candidates.retain(|&i| self.entries[i as usize].origin == Origin::UserAgent);
-                if let Some((_, own)) = self.tree(scope).and_then(|t| t.generated.iter().find(|l| l.0 == which)) {
+                for (_, own) in self.tree(scope).flat_map(|t| &t.generated).filter(|l| l.0 == which) {
                     own.collect(doc, node, &mut candidates, &self.entries, filter);
                 }
             }
-            if let Some(tree) = doc.shadow_root(node).and_then(|root| self.tree(root.index() as u32)) {
+            for tree in doc.shadow_root(node).into_iter().flat_map(|root| self.tree(root.index() as u32)) {
                 out.extend(tree.host_generated.iter().filter(|r| r.0 == which && matches(doc, node, &self.entries[r.1 as usize].selector)).map(|r| r.1));
             }
         }

@@ -139,7 +139,7 @@ fn all(doc: &Document) -> Vec<NodeId> {
 
 /// Make the lists over `from` split, in the document and in every shadow tree.
 fn split_from(rules: &mut RuleSet, from: usize) {
-    for index in std::iter::once(&mut rules.index).chain(rules.shadows.values_mut().map(|t| &mut t.index)) {
+    for index in std::iter::once(&mut rules.index).chain(rules.lists.values_mut().map(|l| &mut l.own.index).chain(rules.units.values_mut().map(|u| &mut u.rules.index))) {
         index.split_from = from;
         index.big.take();
     }
