@@ -196,18 +196,20 @@ struct Sum {
     depth: usize,
 }
 
-/// The counts of the big subtrees (`BIG` nodes or more) of the last window walk, by `NodeId::index`. The next window walk is told
+/// The counts of the big subtrees (`BIG` nodes or more), and of the children past the first `MANY` of one parent, of the last window walk, by `NodeId::index`. The next window walk is told
 /// which nodes changed (the changed nodes and their ancestors): it takes the counts of a big subtree that did not change from
 /// here, and does not walk it. A count is good for the next walk only, so a subtree that was hidden or out of the tree is walked again.
 #[derive(Default)]
 pub(crate) struct Sums {
     walk: u64,
-    map: HashMap<u32, Sum>,
+    map: HashMap<u32, Sum, std::hash::BuildHasherDefault<bare_html::dom::Fnv>>,
     /// The subtrees that were not walked, for tests.
     used: u64,
 }
 
 const BIG: usize = 64;
+/// The rows of a long list are small, but there are many: with no counts of their own, a change of one row walks all of them.
+const MANY: usize = 32;
 
 /// One walk of the visible tree from the root element, without recursion. Layout reaches the same nodes and no others.
 /// `KEEP`: a window walk, that keeps the counts of the big subtrees in `sums`, and uses them where `dirty` (if any) says no node changed.
@@ -218,8 +220,9 @@ fn walk<const KEEP: bool>(doc: &Document, styles: &Styles, l: &GeometryLimits, s
     let (mut nodes, mut text, mut frags) = (0usize, 0usize, 0u64);
     let br = doc.find_atom("br");
     let mut stack: Vec<Frame> = Vec::new();
-    // With `KEEP`, beside `stack`: the element, the totals before it, and the depth of the stack before it and deepest under it.
-    let mut opens: Vec<(NodeId, usize, usize, u64, usize, usize)> = Vec::new();
+    // With `KEEP`, beside `stack`: the element, the totals before it, the depth of the stack before it and deepest under it, and its child
+    // elements so far.
+    let mut opens: Vec<(NodeId, usize, usize, u64, usize, usize, usize)> = Vec::new();
     let mut sums = sums.filter(|_| KEEP);
     if let Some(s) = sums.as_deref_mut() {
         s.walk += 1;
@@ -246,11 +249,14 @@ fn walk<const KEEP: bool>(doc: &Document, styles: &Styles, l: &GeometryLimits, s
                         if frags > l.max_fragments {
                             return Err(Refuse::Limit("geometry-fragments"));
                         }
-                        if KEEP && let Some((el, n0, t0, f0, d0, deep)) = opens.pop() {
+                        if KEEP && let Some((el, n0, t0, f0, d0, deep, _)) = opens.pop() {
+                            let mut keep = nodes - n0 >= BIG;
                             if let Some(up) = opens.last_mut() {
                                 up.5 = up.5.max(deep);
+                                up.6 += 1;
+                                keep |= up.6 > MANY;
                             }
-                            if nodes - n0 >= BIG && let Some(s) = sums.as_deref_mut() {
+                            if keep && let Some(s) = sums.as_deref_mut() {
                                 let walk = s.walk;
                                 s.map.insert(el.index() as u32, Sum { walk, nodes: nodes - n0, text: text - t0, frags: frags - f0, units, depth: deep - d0 });
                             }
@@ -280,6 +286,7 @@ fn walk<const KEEP: bool>(doc: &Document, styles: &Styles, l: &GeometryLimits, s
                     }
                     if let Some(up) = opens.last_mut() {
                         up.5 = up.5.max(stack.len() + sum.depth);
+                        up.6 += 1;
                     }
                     if stack.len() + sum.depth > l.max_depth {
                         return Err(Refuse::Limit("geometry-depth"));
@@ -309,7 +316,7 @@ fn walk<const KEEP: bool>(doc: &Document, styles: &Styles, l: &GeometryLimits, s
                 if KEEP {
                     // The counts before this element: its own node and list marker are in its subtree.
                     let marker = (style.get(Property::Display) == Cv::Keyword(Keyword::ListItem)) as u64;
-                    opens.push((node, nodes - 1, text, frags - marker, stack.len(), stack.len() + 1));
+                    opens.push((node, nodes - 1, text, frags - marker, stack.len(), stack.len() + 1, 0));
                 }
                 stack.push(Frame { kids: doc.flat_children(node), units: 0, inline });
             }
