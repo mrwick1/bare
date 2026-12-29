@@ -41,6 +41,7 @@ use std::time::Duration;
 fn main() {
     let monitor = bare_observe::process::Process::from_env(std::env::args().any(|a| a == "--suite-worker")).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) });
     bare_net::parallel::limit_malloc_arenas(std::env::args().any(|a| a == "--window"));
+    bare_os::fs::raise_open_files();
     bare::sysfonts::start();
     let stack = if cfg!(debug_assertions) { 64 << 20 } else { 8 << 20 };
     let code = std::thread::Builder::new().stack_size(stack).spawn(drive).expect("a thread").join().unwrap_or(1);
@@ -201,7 +202,7 @@ fn drive() -> i32 {
             only,
             args: pass,
             cores: std::thread::available_parallelism().map_or(1, |n| n.get()),
-            avail_kib: mem_available_kib(),
+            avail_kib: bare_os::metrics::available_kib(),
             quiet: !opt.progress,
             retries,
             exe: None,
@@ -264,16 +265,14 @@ fn drive() -> i32 {
     if report.ok { 0 } else { 1 }
 }
 
-/// A `/proc/self/status` field in KiB (`VmRSS:`, `VmHWM:`), or 0.
+/// The memory of this process in KiB: `VmRSS:` (now) or `VmHWM:` (the peak), or 0. Linux reads it from `/proc/self/status`, because
+/// `metrics::snapshot` also walks the heap there.
 fn status_kib(field: &str) -> u64 {
-    let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let Ok(s) = std::fs::read_to_string("/proc/self/status") else {
+        let m = bare_os::metrics::snapshot();
+        return if field == "VmHWM:" { m.peak_rss_bytes } else { m.rss_bytes }.unwrap_or(0) >> 10;
+    };
     s.lines().find_map(|l| l.strip_prefix(field)?.trim().strip_suffix("kB")?.trim().parse().ok()).unwrap_or(0)
-}
-
-/// `MemAvailable` in KiB (the memory that a program can take without swapping), or 0.
-fn mem_available_kib() -> u64 {
-    let s = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    s.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.trim().strip_suffix("kB")?.trim().parse().ok()).unwrap_or(0)
 }
 
 /// The bytes in use in the glibc heap (all arenas and the mmap blocks), in KiB.

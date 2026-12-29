@@ -35,8 +35,40 @@ pub fn create_private_dir(path: &Path) -> io::Result<()> {
     builder.create(path)
 }
 
+/// Let this process open more files. macOS starts a process with a limit of 256, which one page with many connections reaches. A program calls it
+/// first in `main`. Other systems start with enough.
+pub fn raise_open_files() {
+    #[cfg(target_os = "macos")]
+    {
+        const RLIMIT_NOFILE: i32 = 8;
+        /// `OPEN_MAX`: the most that the system takes when the hard limit is "no limit".
+        const OPEN_MAX: u64 = 10240;
+        unsafe extern "C" {
+            fn getrlimit(what: i32, limit: *mut [u64; 2]) -> i32;
+            fn setrlimit(what: i32, limit: *const [u64; 2]) -> i32;
+        }
+        let mut limit = [0; 2];
+        // SAFETY: both calls take a `struct rlimit`: the soft and the hard limit. A failure leaves the old limit.
+        unsafe {
+            if getrlimit(RLIMIT_NOFILE, &mut limit) == 0 && limit[0] < OPEN_MAX {
+                limit[0] = OPEN_MAX.min(limit[1]);
+                setrlimit(RLIMIT_NOFILE, &limit);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_process_can_open_1000_files() {
+        super::raise_open_files();
+        let exe = std::env::current_exe().unwrap();
+        let files: Vec<_> = (0..1000).map_while(|_| std::fs::File::open(&exe).ok()).collect();
+        assert_eq!(files.len(), 1000);
+    }
+
     #[test]
     fn a_private_file_is_new_and_owner_only() {
         let path = std::env::temp_dir().join(format!("bare-os-private-{}", std::process::id()));

@@ -4,10 +4,10 @@
 //! with one implementation per OS behind `cfg`.
 
 pub mod cold;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod dl;
-/// Run-time libraries: see the Linux `dl.rs`. Other systems open none yet, so media is not supported there.
-#[cfg(not(target_os = "linux"))]
+/// Run-time libraries: see `dl.rs`. Other systems open none yet, so media is not supported there.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub mod dl {
     pub struct Lib;
 
@@ -22,7 +22,9 @@ pub mod dl {
     }
 }
 pub mod dns;
-pub mod fontconfig;
+pub mod fonts;
+#[cfg(target_os = "macos")]
+mod framework;
 pub mod fs;
 pub mod ipc;
 pub mod metrics;

@@ -17,8 +17,14 @@ unsafe impl Send for Lib {}
 unsafe impl Sync for Lib {}
 
 impl Lib {
-    /// Open a library by its file name, for example `libavcodec.so.63`.
+    /// Open a library by its file name, for example `libavcodec.so.63`. On macOS that is `libavcodec.63.dylib`, in the folders of the system or of
+    /// Homebrew. A name with no `.so.` is a path.
     pub fn open(name: &str) -> Option<Lib> {
+        if cfg!(target_os = "macos")
+            && let Some((stem, version)) = name.split_once(".so.")
+        {
+            return ["", "/opt/homebrew/lib/"].into_iter().find_map(|dir| Lib::open(&format!("{dir}{stem}.{version}.dylib")));
+        }
         let name = CString::new(name).ok()?;
         // SAFETY: `name` is a C string.
         let h = unsafe { dlopen(name.as_ptr(), RTLD_NOW) };

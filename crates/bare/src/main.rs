@@ -40,6 +40,7 @@ fn main() {
 fn run_main() -> i32 {
     // The program starts here.
     bare_net::parallel::limit_malloc_arenas(std::env::args().any(|a| a == "--window"));
+    bare_os::fs::raise_open_files();
     bare::sysfonts::start();
 
     let args: Vec<String> = std::env::args().skip(1).collect();

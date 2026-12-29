@@ -226,6 +226,7 @@ fn main() {
         let _monitor = bare_observe::process::Process::from_env(false).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) });
         return metrics::stats(std::env::args().nth(2));
     }
+    bare_os::fs::raise_open_files();
     bare::sysfonts::start();
     // `--file-root DIR` turns on `file:` pages for the files under DIR. Only the user sets it, in the configuration of the server: no tool argument does.
     let mut args = std::env::args().skip(1);
@@ -855,7 +856,7 @@ impl Server {
             only: args.get("filter").and_then(Value::as_str).map(str::to_string),
             args: pass,
             cores: std::thread::available_parallelism().map_or(1, |n| n.get()),
-            avail_kib: mem_available_kib(),
+            avail_kib: bare_os::metrics::available_kib(),
             quiet: true,
             retries: num("retries").unwrap_or(1) as usize,
             exe: Some(exe.ok_or("bare-drive was not found next to bare-mcp: build it (cargo build -p bare-drive) or set BARE_DRIVE")?),
@@ -2308,18 +2309,12 @@ fn ref_arg(args: &Value, k: &str) -> Result<Option<u32>, String> {
 }
 
 /// A short receipt of step lines for an agent: ok or the failure with a hint, then new console errors and failed requests.
-/// `MemAvailable` in KiB, or 0 when `/proc/meminfo` is not there (the worker rule then has no memory limit).
 /// Below this much free memory a host refuses `open` (section 8.5 of `design-shared-profiles.md`).
 const LOW_MEMORY_KIB: u64 = 512 << 10;
 
 /// The free memory of the host. `BARE_MCP_HOST_MEM_KIB` gives a number in its place, for tests.
 fn host_mem_kib() -> u64 {
-    std::env::var("BARE_MCP_HOST_MEM_KIB").ok().and_then(|v| v.parse().ok()).unwrap_or_else(mem_available_kib)
-}
-
-fn mem_available_kib() -> u64 {
-    let s = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    s.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.trim().strip_suffix("kB")?.trim().parse().ok()).unwrap_or(0)
+    std::env::var("BARE_MCP_HOST_MEM_KIB").ok().and_then(|v| v.parse().ok()).unwrap_or_else(bare_os::metrics::available_kib)
 }
 
 /// The suite report as a few lines: counts, time, logins, each failure with its step and message, the peak RSS of each worker.

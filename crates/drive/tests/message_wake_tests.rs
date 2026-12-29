@@ -59,11 +59,10 @@ fn big<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     std::thread::Builder::new().stack_size(64 << 20).spawn(f).unwrap().join().unwrap()
 }
 
-/// CPU time of the whole process in seconds (`/proc/self/stat`, 100 ticks a second).
+/// CPU time of the whole process (user + system) in seconds.
 fn cpu() -> f64 {
-    let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
-    let f: Vec<&str> = stat[stat.rfind(')').unwrap() + 2..].split(' ').collect();
-    (f[11].parse::<f64>().unwrap() + f[12].parse::<f64>().unwrap()) / 100.0
+    let m = bare_os::metrics::snapshot();
+    (m.cpu_user_us.unwrap() + m.cpu_system_us.unwrap()) as f64 / 1e6
 }
 
 fn count(p: &mut Page) -> i64 {

@@ -1,4 +1,5 @@
 //! Sections 11.3 and 11.4 of `design-shared-profiles.md` through real processes: the host dies (`kill -9`), or one client dies in a call.
+#![cfg(target_os = "linux")] // The shared host is Linux only.
 #[path = "host_common/mod.rs"]
 mod common;
 use common::{Client, Env, alive, kill9, site};
