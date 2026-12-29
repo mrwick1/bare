@@ -49,7 +49,7 @@ use bare_layout::fragment::Rect;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 
-const MAX_OBSERVERS: usize = 1024;
+const MAX_OBSERVERS: usize = 1 << 16;
 const MAX_OBSERVATIONS: usize = 1 << 14;
 const CTOR: &str = "Failed to construct 'IntersectionObserver'";
 const INIT: &str = "Failed to read the '{}' property from 'IntersectionObserverInit'";
