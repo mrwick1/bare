@@ -1,6 +1,6 @@
 //! The tokenizer of the learned ranker gives the ids of the Python `tokenizers` library (potion-base-8M, `add_special_tokens=False`).
 
-use crate::findrank::{embed, token_ids};
+use crate::findrank::{token_ids, Encoder};
 
 #[test]
 fn the_ids_are_those_of_python_tokenizers() {
@@ -25,6 +25,8 @@ fn the_ids_are_those_of_python_tokenizers() {
 
 #[test]
 fn a_text_without_tokens_is_the_zero_vector_and_any_other_has_length_1_before_the_projection() {
+    let mut encoder = Encoder::default();
+    let mut embed = |text| encoder.embed(text);
     assert!(embed("").iter().all(|&x| x == 0.0));
     assert!(embed("\u{200b}").iter().all(|&x| x == 0.0));
     assert!(embed("sign in").iter().any(|&x| x != 0.0));

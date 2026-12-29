@@ -2,7 +2,7 @@
 //! applied to each row) and a logistic regression over about 65 features per candidate. It runs by default; `BARE_FIND_RANKER=off` turns it off. The data files come from
 //! `tools/bench/ranking/export_ranker.py`; the features come from `tools/bench/ranking/ranker_lab.py`.
 use bare_unicode::{find, nfd, props};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 /// The width of a word vector.
@@ -50,6 +50,11 @@ fn category(c: char) -> &'static str {
     find(props::GC, c as u32).map_or("Cn", |i| props::GC_CODES[i as usize])
 }
 
+/// The letters and the numbers of a text, by Unicode category. Most text of a page is ASCII: the table is for the rest.
+fn alphanumeric(c: char) -> bool {
+    if c.is_ascii() { c.is_ascii_alphanumeric() } else { category(c).starts_with(['L', 'N']) }
+}
+
 fn is_chinese(c: char) -> bool {
     matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x20000..=0x2A6DF | 0x2A700..=0x2B73F | 0x2B740..=0x2B81F | 0x2B820..=0x2CEAF | 0xF900..=0xFAFF | 0x2F800..=0x2FA1F)
 }
@@ -58,7 +63,7 @@ fn is_chinese(c: char) -> bool {
 fn normalize(text: &str) -> String {
     let mut clean = String::with_capacity(text.len());
     for c in text.chars() {
-        let control = !matches!(c, '\t' | '\n' | '\r') && matches!(category(c), "Cc" | "Cf" | "Cn" | "Co" | "Cs");
+        let control = !matches!(c, '\t' | '\n' | '\r') && if c.is_ascii() { c.is_ascii_control() } else { matches!(category(c), "Cc" | "Cf" | "Cn" | "Co" | "Cs") };
         if c == '\0' || c == '\u{fffd}' || control {
             continue;
         }
@@ -70,6 +75,10 @@ fn normalize(text: &str) -> String {
             clean.push(c);
         }
     }
+    if clean.is_ascii() {
+        clean.make_ascii_lowercase();
+        return clean;
+    }
     nfd(&clean).chars().filter(|&c| category(c) != "Mn").flat_map(char::to_lowercase).collect()
 }
 
@@ -78,7 +87,7 @@ fn pretokenize(text: &str) -> Vec<&str> {
     let mut words = Vec::new();
     let mut start = None;
     for (i, c) in text.char_indices() {
-        let punct = c.is_ascii_punctuation() || category(c).starts_with('P');
+        let punct = if c.is_ascii() { c.is_ascii_punctuation() } else { category(c).starts_with('P') };
         if c.is_whitespace() || punct {
             if let Some(s) = start.take() {
                 words.push(&text[s..i]);
@@ -96,52 +105,74 @@ fn pretokenize(text: &str) -> Vec<&str> {
     words
 }
 
-/// The token ids of a text, with `[UNK]` kept. WordPiece: the longest piece that is in the vocabulary, `##` before each piece but the first.
-pub fn token_ids(text: &str) -> Vec<u32> {
+/// The token ids of a word. WordPiece: the longest piece that is in the vocabulary, `##` before each piece but the first. A word with a
+/// part that is in no piece is one `[UNK]`.
+fn word_ids(word: &str) -> Vec<u32> {
     let vocab = &model().vocab;
-    let text = normalize(text);
-    let mut ids = Vec::new();
-    let mut piece = String::new();
-    for word in pretokenize(&text) {
-        let ends: Vec<usize> = word.char_indices().map(|(i, _)| i).chain([word.len()]).collect();
-        let chars = ends.len() - 1;
-        let mark = ids.len();
-        let mut start = 0;
-        while chars <= MAX_WORD && start < chars {
-            let found = (start + 1..=chars).rev().find_map(|end| {
-                piece.clear();
-                if start > 0 {
-                    piece.push_str("##");
-                }
-                piece.push_str(&word[ends[start]..ends[end]]);
-                vocab.get(piece.as_str()).map(|&id| (id, end))
-            });
-            let Some((id, end)) = found else { break };
-            ids.push(id);
-            start = end;
-        }
-        if chars > MAX_WORD || start < chars {
-            ids.truncate(mark);
-            ids.push(UNK);
-        }
+    let (mut ids, mut piece) = (Vec::new(), String::new());
+    let ends: Vec<usize> = word.char_indices().map(|(i, _)| i).chain([word.len()]).collect();
+    let chars = ends.len() - 1;
+    let mut start = 0;
+    while chars <= MAX_WORD && start < chars {
+        let found = (start + 1..=chars).rev().find_map(|end| {
+            piece.clear();
+            if start > 0 {
+                piece.push_str("##");
+            }
+            piece.push_str(&word[ends[start]..ends[end]]);
+            vocab.get(piece.as_str()).map(|&id| (id, end))
+        });
+        let Some((id, end)) = found else { break };
+        ids.push(id);
+        start = end;
     }
-    ids
+    if chars > MAX_WORD || start < chars { vec![UNK] } else { ids }
 }
 
-/// The projected vector of a text, with length 1: the mean of the projected rows of its tokens. A text without tokens is the zero vector.
-pub fn embed(text: &str) -> [f32; DIM] {
-    let mut ids = token_ids(text);
-    ids.truncate(MAX_TOKENS);
-    ids.retain(|&id| id != UNK);
-    let mut mean = [0f32; DIM];
-    for &id in &ids {
-        let row = &TABLE[id as usize * DIM * 2..][..DIM * 2];
-        for (m, b) in mean.iter_mut().zip(row.chunks_exact(2)) {
-            *m += half(u16::from_le_bytes([b[0], b[1]]));
+/// The token ids of a text, with `[UNK]` kept.
+#[cfg(test)]
+pub fn token_ids(text: &str) -> Vec<u32> {
+    pretokenize(&normalize(text)).into_iter().flat_map(word_ids).collect()
+}
+
+/// Makes the vectors of the texts of one find. The texts of a page share most of their words: each word is cut into tokens once, and the
+/// row of each token is read once.
+#[derive(Default)]
+pub struct Encoder {
+    /// The tokens of a word, as places in `rows` (`None`: `[UNK]`).
+    words: HashMap<String, Vec<Option<usize>>>,
+    places: HashMap<u32, usize>,
+    rows: Vec<[f32; DIM]>,
+}
+
+impl Encoder {
+    /// The projected vector of a text, with length 1: the mean of the projected rows of its tokens. A text without tokens is the zero vector.
+    pub fn embed(&mut self, text: &str) -> [f32; DIM] {
+        let mut mean = [0f32; DIM];
+        let mut left = MAX_TOKENS;
+        for word in pretokenize(&normalize(text)) {
+            if !self.words.contains_key(word) {
+                let ids = word_ids(word).into_iter().map(|id| (id != UNK).then(|| self.place(id))).collect();
+                self.words.insert(word.to_string(), ids);
+            }
+            for token in self.words[word].iter().take(left) {
+                left -= 1;
+                if let Some(i) = token {
+                    mean.iter_mut().zip(&self.rows[*i]).for_each(|(m, x)| *m += x);
+                }
+            }
         }
+        unit(&mut mean);
+        mean
     }
-    unit(&mut mean);
-    mean
+
+    fn place(&mut self, id: u32) -> usize {
+        *self.places.entry(id).or_insert_with(|| {
+            let row = &TABLE[id as usize * DIM * 2..][..DIM * 2];
+            self.rows.push(std::array::from_fn(|i| half(u16::from_le_bytes([row[2 * i], row[2 * i + 1]]))));
+            self.rows.len() - 1
+        })
+    }
 }
 
 /// Scale a vector to length 1. The zero vector stays zero.
@@ -196,22 +227,19 @@ pub struct Input<'a> {
     pub bare: [f64; 3],
 }
 
-/// The lower case words of a text, as Python `re.findall(r"\w+", s.lower())` finds them.
-fn toks(text: &str) -> Vec<String> {
-    let word = |c: char| c == '_' || category(c).starts_with(['L', 'N']);
-    text.to_lowercase().split(|c| !word(c)).filter(|w| !w.is_empty()).map(String::from).collect()
+/// The words of a text in lower case, as Python `re.findall(r"\w+", s.lower())` finds them.
+fn toks(lower: &str) -> impl Iterator<Item = &str> {
+    lower.split(|c| c != '_' && !alphanumeric(c)).filter(|w| !w.is_empty())
 }
 
-fn words(text: &str) -> Vec<String> {
-    toks(text)
-        .into_iter()
-        .map(|w| if w.chars().count() > 3 && w.ends_with('s') && !w.ends_with("ss") { w[..w.len() - 1].to_string() } else { w })
-        .collect()
+/// The words without the `s` of a plural.
+fn words(lower: &str) -> Vec<&str> {
+    toks(lower).map(|w| if w.ends_with('s') && !w.ends_with("ss") && w.chars().count() > 3 { &w[..w.len() - 1] } else { w }).collect()
 }
 
 /// The words without the filler words. A text of filler words only keeps them.
-fn content(ws: Vec<String>) -> Vec<String> {
-    let kept: Vec<String> = ws.iter().filter(|w| !FILL.contains(&w.as_str())).cloned().collect();
+fn content(ws: Vec<&str>) -> Vec<&str> {
+    let kept: Vec<&str> = ws.iter().filter(|w| !FILL.contains(w)).copied().collect();
     if kept.is_empty() { ws } else { kept }
 }
 
@@ -234,30 +262,49 @@ fn dot(a: &[f32; DIM], b: &[f32; DIM]) -> f64 {
 
 /// The feature rows of the candidates of one find, in order.
 pub fn features(query: &str, cands: &[Input]) -> Vec<[f64; FEATURES]> {
-    let qc: std::collections::HashSet<String> = content(words(query)).into_iter().collect();
-    // Names, names with context and paths repeat among the candidates of a find: each text is encoded once.
-    let mut seen: HashMap<String, [f32; DIM]> = HashMap::new();
-    let mut vector = |text: &str| *seen.entry(text.to_string()).or_insert_with(|| embed(text));
-    let qv = vector(&content(toks(query)).join(" "));
-    let qroles: Vec<&str> = toks(query).iter().flat_map(|w| role_words(w)).copied().collect();
-    let share = |set: &std::collections::HashSet<String>| qc.intersection(set).count() as f64 / qc.len().max(1) as f64;
+    let lower = query.to_lowercase();
+    let qc: HashSet<&str> = content(words(&lower)).into_iter().collect();
+    let mut encoder = Encoder::default();
+    let qv = encoder.embed(&content(toks(&lower).collect()).join(" "));
+    // Names, names with context and paths repeat among the candidates of a find: each text is compared with the query once.
+    let mut seen: HashMap<String, f64> = HashMap::new();
+    let mut near = |text: &str| match seen.get(text) {
+        Some(&x) => x,
+        None => {
+            let x = dot(&encoder.embed(text), &qv);
+            seen.insert(text.to_string(), x);
+            x
+        }
+    };
+    let qroles: Vec<&str> = toks(&lower).flat_map(role_words).copied().collect();
+    // How many words a text has, each once, and how many of them are in the query.
+    let shared = |mut ws: Vec<&str>| {
+        ws.sort_unstable();
+        ws.dedup();
+        (ws.len(), ws.iter().filter(|w| qc.contains(*w)).count())
+    };
+    let share = |both: usize| both as f64 / qc.len().max(1) as f64;
+    // The candidates of a row have one context.
+    let mut contexts: HashMap<&str, f64> = HashMap::new();
     let mut rows: Vec<[f64; FEATURES]> = Vec::with_capacity(cands.len());
     for c in cands {
-        let n = words(c.name);
-        let ns: std::collections::HashSet<String> = n.iter().cloned().collect();
-        let cx: std::collections::HashSet<String> = words(c.context).into_iter().collect();
+        let lower = c.name.to_lowercase();
+        let n = words(&lower);
+        let count = n.len();
+        let (ns, both) = shared(n);
         let link = href(c.flags);
-        let hs: std::collections::HashSet<String> = words(&link).into_iter().collect();
-        let (cov, prec) = (share(&ns), if ns.is_empty() { 0.0 } else { qc.intersection(&ns).count() as f64 / ns.len() as f64 });
+        let hs = share(shared(words(&link)).1);
+        let cx = *contexts.entry(c.context).or_insert_with(|| share(shared(words(&c.context.to_lowercase())).1));
+        let (cov, prec) = (share(both), if ns == 0 { 0.0 } else { both as f64 / ns as f64 });
         let name = head(c.name, 200);
-        let s1 = dot(&vector(name), &qv);
-        let s2 = dot(&vector(head(&format!("{name} {}", c.context), 300)), &qv);
-        let s3 = if link.is_empty() { 0.0 } else { dot(&vector(&link), &qv) };
+        let s1 = near(name);
+        let s2 = near(head(&format!("{name} {}", c.context), 300));
+        let s3 = if link.is_empty() { 0.0 } else { near(&link) };
         let [_, y, w, h] = c.rect.map(f64::from);
         let place = c.place.split(' ').next().unwrap_or_default();
         let mut f = [0.0; FEATURES];
         let head = [
-            cov, prec, cov * prec, (ns == qc) as u8 as f64, share(&cx), share(&hs), ns.is_empty() as u8 as f64, (n.len() as f64).ln_1p(), s1, s2, s3,
+            cov, prec, cov * prec, (ns == qc.len() && both == ns) as u8 as f64, cx, hs, (ns == 0) as u8 as f64, (count as f64).ln_1p(), s1, s2, s3,
             CONTROL.contains(&c.role) as u8 as f64, (!qroles.is_empty() && qroles.contains(&c.role)) as u8 as f64, (y < 0.0) as u8 as f64,
             (w * h).max(0.0).ln_1p(), y.clamp(0.0, 20000.0) / 20000.0, c.bare[0], c.bare[1], c.bare[2],
         ];
