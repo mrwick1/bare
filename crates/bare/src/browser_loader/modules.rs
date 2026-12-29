@@ -9,7 +9,8 @@
 //!
 //! Graph: the module of a script and its static imports are fetched at the turn of the script, once for each URL in a document (the
 //! result is kept in `Modules::ids`; a failure is not tried again). `gather` downloads the whole graph first: the imports of a file start as
-//! soon as that file is here, so the wait is the longest chain of the graph, not the sum of its branches. A fetch is `Expect::Script` (2xx, JavaScript MIME type, size caps) and counts in the fetch and byte budgets. A text
+//! soon as that file is here, so the wait is the longest chain of the graph, not the sum of its branches.
+//! A fetch is `Expect::Script` (2xx, JavaScript MIME type, size caps) and counts in the fetch and byte budgets. A text
 //! that `<link rel=modulepreload>` fetched is used first. Fetching blocks the page thread, as it does for a classic script, so no
 //! module fetch is ever pending outside a task: the page cannot settle while one runs.
 //!
