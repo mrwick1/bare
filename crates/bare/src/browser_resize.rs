@@ -56,7 +56,7 @@ pub struct ResizeLimits {
 
 impl Default for ResizeLimits {
     fn default() -> Self {
-        ResizeLimits { max_observers: 1024, max_observations: 4096 }
+        ResizeLimits { max_observers: 1 << 16, max_observations: 1 << 16 }
     }
 }
 
