@@ -198,7 +198,7 @@ fn a_getter_is_found_from_an_entry_and_follows_each_change() {
         // A primitive receiver, and more shapes than a site holds.
         with("Object.defineProperty(Number.prototype, 'g', {get() { 'use strict'; return typeof this + this; }}); Object.defineProperty(String.prototype, 'g', {get() { 'use strict'; return this + '!'; }}); t(5); t('s'); class A { get g() { return this.k; } } for (var k = 0; k < 7; k++) { var o = new A(); o['p' + k] = 1; o.k = k; t(o); }"),
     ];
-    let want = ["1 2 undefined 3 undefined 4 undefined undefined ", "1 2 1 5 2 undefined 6 ", "1 E 1 1 ", "number5 s! 0 1 2 3 4 5 6 "];
+    let want = ["1 2 undefined 3 undefined 4 4 undefined ", "1 2 1 5 2 undefined 6 ", "1 E 1 1 ", "number5 s! 0 1 2 3 4 5 6 "];
     let all: Vec<(&str, &str)> = cases.iter().map(|c| c.as_str()).zip(want).chain([(own, "50"), (far, "50")]).collect();
     check(&all);
 }

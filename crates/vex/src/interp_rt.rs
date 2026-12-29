@@ -2119,7 +2119,7 @@ impl Realm {
             }
             return;
         }
-        if (name == self.k_length && self.shapes.get(id).layout == Layout::Indexed) {
+        if name == self.k_length && self.shapes.get(id).layout == Layout::Indexed {
             return;
         }
         if let Some(hit) = self.proto_target(self.proto_of(o), name) {
