@@ -548,6 +548,29 @@ impl FaceTables {
         self.units(w)
     }
 
+    /// `unit_width` of the word at the start of `text`, `len` bytes long, when it is printable ASCII and the tables answer. `None`: ask
+    /// `unit_width`.
+    pub fn ascii_width(&self, text: &str, len: usize) -> Option<Units> {
+        let after = usize::from(self.space_kern && text.as_bytes().get(len) == Some(&b' '));
+        let unit = &text[..len + after];
+        let (mut width, mut prev, mut check) = (0, None, false);
+        let mut rows = lock(&self.rows);
+        for b in unit.bytes() {
+            let i = matches!(b, b' '..=b'~').then(|| self.ascii[b as usize]).filter(|&i| i != 0)? as usize - 1;
+            width += self.adv[i] as i32 * self.fine;
+            if let Some(p) = prev {
+                width += self.pair(&mut rows, p, i);
+            }
+            check |= self.starts[i];
+            prev = Some(i);
+        }
+        drop(rows);
+        if check && self.has_forbidden(unit) {
+            return None;
+        }
+        Some(self.units(width - after as i32 * self.space_adv))
+    }
+
     /// Shaper units to 1/1000 em, rounded, never below 0.
     pub fn units(&self, w: i32) -> Units {
         ((w as i64 * i64::from(1000 * FINE) + self.upem as i64 / 2) / self.upem as i64).max(0) as Units

@@ -901,6 +901,16 @@ pub fn kerning(chain: u16, a: char, b: char) -> i32 {
     width(chain, &both) as i32 - width_of(chain, a) as i32 - width_of(chain, b) as i32
 }
 
+/// The tables of the face that draws all of printable ASCII, when one face does and `size-adjust` leaves its widths as they are.
+pub fn ascii_tables(chain: u16) -> Option<Arc<FaceTables>> {
+    with(|r| {
+        let n = r.chains.borrow().get(chain as usize).and_then(|ch| r.ascii(ch))?;
+        let i = &r.insts.borrow()[n as usize];
+        (i.adjust == 1.0).then(|| i.tables.clone())
+    })
+    .flatten()
+}
+
 /// `kerning` of a space and the letter `c` after it.
 pub fn after_space(chain: u16, c: char) -> i32 {
     with(|r| match r.pick(chain, ' ') {
