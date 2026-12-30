@@ -52,3 +52,30 @@ fn blocks_below_a_float_are_kept() {
     let up = page("<div style='float:left;width:50px;height:90px'></div>", "<div style='height:95px'></div><div><div style='height:1px'></div><p style='margin-top:-80px'>text</p></div>");
     assert!(up < 5, "{up}");
 }
+
+#[test]
+fn a_block_that_reaches_up_to_a_new_float_is_laid_out_again() {
+    use crate::block::tests::find;
+    for (up, tall) in [("", 95), ("margin-top:-80px", 95), ("margin-top:-3px", 91), ("position:relative;top:-80px", 95), ("margin-bottom:-80px", 95)] {
+        let mut doc = bare_html::tree::parse(&format!(
+            "<style></style><body style='margin:0'><div id=f>f</div><div style='height:{tall}px'></div><div id=w><div style='height:1px'></div><div style='{up}'><p style='margin:0'>text</p>more</div><p>last</p></div>"
+        ));
+        let styles = |doc: &mut bare_html::dom::Document, css: &str| {
+            let mut rules = bare_css::cascade::RuleSet::new((800.0, 600.0));
+            rules.add(doc, bare_css::cascade::UA_CSS, bare_css::cascade::Origin::UserAgent);
+            rules.add(doc, css, bare_css::cascade::Origin::Author);
+            rules.compute(doc)
+        };
+        let before = styles(&mut doc, "#f { height: 0; overflow: hidden }");
+        let after = styles(&mut doc, "#f { height: 92px; width: 50px; float: left; overflow: hidden }");
+        let kept = crate::layout_kept(&doc, &before, (800.0, 600.0), u64::MAX, None, None).kept.take();
+        let mut dirty = vec![false; doc.len()];
+        let mut at = Some(find(&doc, "f"));
+        while let Some(n) = at {
+            dirty[n.index()] = true;
+            at = doc.flat_parent(n);
+        }
+        let again = crate::layout_kept(&doc, &after, (800.0, 600.0), u64::MAX, kept, Some(&dirty));
+        assert_eq!(again.fragments, crate::layout(&doc, &after, (800.0, 600.0)).fragments, "{up}");
+    }
+}
