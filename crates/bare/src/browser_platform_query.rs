@@ -16,7 +16,7 @@
 
 use crate::eng::Eng;
 use crate::browser::*;
-use crate::browser_dom::next_in;
+use crate::browser_dom::{NEAR, next_in, pick};
 use crate::browser_scoped::*;
 use bare_html::dom::{NodeData, NodeId};
 use bare_js_api::{Args, Local};
@@ -206,6 +206,21 @@ fn html_with_attr<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, ta
     wrap_coll_s(d, s, &ids)
 }
 
+/// The elements under `root` with all the classes `want`, from the class index. `None`: walk the tree.
+fn by_class_index<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, root: NodeId, want: &[&str]) -> Res<'s, Option<Vec<NodeId>>> {
+    let doc = d.doc.borrow();
+    let (mut cur, mut depth) = (root, 0);
+    for _ in 0..NEAR {
+        let Some(next) = next_in(&doc, root, cur, depth) else { return Ok(None) };
+        (cur, depth) = next;
+    }
+    let mut work = 0;
+    let found = want.iter().take(4).find_map(|w| doc.class_candidates(w, &mut work));
+    let found = found.map(|c| pick(&doc, root, c, &mut work, |n, _, _| want.iter().all(|w| doc.has_class(n, w))));
+    s.charge(work)?;
+    Ok(found)
+}
+
 fn by_class<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let root = d.nd_s(s, this)?;
     if a.is_empty() {
@@ -220,10 +235,17 @@ fn by_class<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<
     let ids = found(d, s, root, Kind::Class, &text, |s| if want.is_empty() {
         Ok(Vec::new())
     } else {
-        collect(d, s, root, |doc, c| {
+        if let Some(ids) = by_class_index(d, s, root, &want)? {
+            return Ok(ids);
+        }
+        let mut steps = 0;
+        let ids = collect(d, s, root, |doc, c| {
+            steps += 1;
             let len = doc.attr(c, bare_html::dom::Atom::CLASS).map_or(0, str::len);
             (len > 0 && want.iter().all(|w| doc.has_class(c, w)), (want.len() + len / 16) as u64)
-        })
+        })?;
+        d.doc.borrow().class_walked(steps);
+        Ok(ids)
     })?;
     wrap_coll_s(d, s, &ids)
 }
