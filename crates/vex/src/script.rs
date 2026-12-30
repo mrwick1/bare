@@ -653,6 +653,9 @@ mod feedback_slots_tests;
 #[path = "proto_ic_tests.rs"]
 mod proto_ic_tests;
 #[cfg(test)]
+#[path = "array_loop_tests.rs"]
+mod array_loop_tests;
+#[cfg(test)]
 #[path = "regexp_rt_tests.rs"]
 mod regexp_rt_tests;
 #[cfg(test)]
