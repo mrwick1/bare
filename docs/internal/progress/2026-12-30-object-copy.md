@@ -36,6 +36,6 @@ Cost rows (`browser_load`, `console_load`, `platform_load`, 30 rows): none over 
 - `copy_plan_tests.rs`, each case four times so that the first copy, the one that makes the plan and the ones that use it agree: order, symbols, index keys, frozen and non-enumerable properties, getters;
   6,000 random pairs to 134 keys; setters and read-only properties on the target and on `Object.prototype`, also when they come after the plan; an own `__proto__` key; proxies; 60,000 copies with collections between them.
 - One case was wrong in the first version: `Object.assign` to a non-enumerable property made it enumerable. The test for it is in the file.
-- All 1,218 tests of `bare-vex` pass. Four of the six new tests pass under Miri; the other two were not run there.
+- All tests of `bare-vex` pass. Four of the six new tests pass under Miri; the other two were not run there.
 
 Not tested: test262 (it runs on main after the merge).
