@@ -90,6 +90,8 @@ mod live {
         pointer: (f64, f64),
         spin: Option<(usize, Instant)>,
         fps: f64,
+        top_is_ours: bool,
+        key_window: bool,
     }
 
     const STEP: Duration = Duration::from_millis(400);
@@ -137,6 +139,18 @@ mod live {
                         ctl.set_clipboard(vec![("text/plain".into(), "héllo".as_bytes().into()), ("text/html".into(), "<b>héllo</b>".as_bytes().into())]);
                         ctl.read_clipboard(&[clipboard::TEXT, clipboard::IMAGE]);
                         ctl.set_title("Bare window test: a new title".into());
+                        // The view goes under the title bar, and still gets the clicks there: 10 points under the top.
+                        ctl.title_buttons(false);
+                    }
+                    6 => {
+                        // The view that AppKit finds 10 points under the top, and whether the window can get a click now.
+                        unsafe {
+                            let view = msg![window(), c"contentView"; P];
+                            self.top_is_ours = msg![msg![view, c"superview"; P], c"hitTest:", Point(200.0, 201.0) => Point; P] == view;
+                            self.key_window = msg![window(), c"isKeyWindow"; bool];
+                        }
+                        mouse(1, 200.0, 201.0);
+                        mouse(2, 200.0, 201.0);
                     }
                     // 333 points are 666 pixels: the rows of the surface need a gap.
                     2 => unsafe { msg![window(), c"setContentSize:", Size(333.0, 211.0) => Size; ()] },
@@ -200,9 +214,12 @@ mod live {
             ("Tab", "Tab", true, None, Mods { ctrl: true, ..none }),
         ]);
         let clicks: Vec<_> = p.events.iter().filter_map(|e| match e { Event::PointerButton { x, y, button, buttons, pressed, .. } => Some((*x, *y, *button, *buttons, *pressed)), _ => None }).collect();
-        assert_eq!(clicks, [(30.0, 100.0, 0, 1, true), (30.0, 100.0, 0, 0, false)], "from the top left corner of the view");
+        assert!(p.top_is_ours, "the place of the title bar belongs to the view");
+        // A locked Mac has no key window, and AppKit gives a click to a key window only.
+        let want = if p.key_window { 4 } else { 0 };
+        assert_eq!(clicks[..], [(30.0, 100.0, 0, 1, true), (30.0, 100.0, 0, 0, false), (200.0, 10.0, 0, 1, true), (200.0, 10.0, 0, 0, false)][..want], "from the top left corner of the view");
         let pasted = p.events.iter().find_map(|e| match e { Event::Clipboard { items } => Some(items.clone()), _ => None });
         assert_eq!(pasted, Some(vec![("text/plain;charset=utf-8".to_string(), "héllo".as_bytes().to_vec())]));
-        eprintln!("cocoa_live: ok");
+        eprintln!("cocoa_live: ok{}", if p.key_window { "" } else { ", but the clicks are not tested: no key window (is the Mac locked?)" });
     }
 }

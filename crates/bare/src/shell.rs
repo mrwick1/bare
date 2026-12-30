@@ -1,5 +1,6 @@
-//! The shell of the window: a list of pages in one window, driven by keys, with no browser chrome (no address bar, no tab strip, no
-//! toolbar). The model is vimb: modes, a `:` command line, link hints and find.
+//! The shell of the window: a list of pages in one window, with no browser chrome: the page has the whole window. Over it come, only when they are
+//! asked for, the edge (where am I), the box (search, address, commands) and the strip of the open pages (`shell_view.rs`). The keys follow vimb:
+//! modes, a `:` command line, link hints and find.
 //!
 //! # Keys (NORMAL mode; the page does not see them)
 //!
@@ -20,8 +21,10 @@
 //! | `/` `n` `N` | find; next match; previous match |
 //! | `:` | command line |
 //!
-//! In NORMAL and INSERT, the keys of other browsers act too: Ctrl+L (address bar), Ctrl+T (new page and address bar), Ctrl+W (close),
-//! Ctrl+Tab and Ctrl+PageDown (next page), Ctrl+PageUp (previous page), Ctrl+R and F5 (reload).
+//! In NORMAL and INSERT, the keys of other browsers act too: Ctrl+L (the box, with the address), Ctrl+T (the box, for a new page), Ctrl+W
+//! (close, back to the page before), Ctrl+PageDown and Ctrl+PageUp (next and previous page), Ctrl+R and F5 (reload). Ctrl+Tab goes to the page
+//! shown before this one. While Ctrl stays down the strip shows the pages, the last shown first: Tab moves, the release of Ctrl lands, and
+//! Escape cancels. On a Mac, Command takes the place of Ctrl, but not for Ctrl+Tab.
 //!
 //! Any other key, and any other key with Ctrl, Alt or Meta, goes to the page (Alt+Left still goes back).
 //!
@@ -63,16 +66,22 @@
 use crate::browser_navigation::WebStorage;
 use crate::page::Page;
 use bare_net::http::Client;
-use crate::shell_chrome;
 use crate::shell_draw::{self, Label, Overlay};
 use crate::shell_keys::{self, Act, Cmd, Key, Keys, Mode};
 use crate::shell_page::{self, Cand, Found, Move};
+use crate::shell_view::{self, Hit, Load};
 use bare_window::{App, Control, Event};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How long a message stays in the status line.
 const MESSAGE: Duration = Duration::from_secs(3);
+/// How long the edge shows a new site.
+const SAY: Duration = Duration::from_millis(1400);
+/// The strip shows when Ctrl is held this long. A short Ctrl+Tab goes to the last page with nothing drawn.
+const HOLD: Duration = Duration::from_millis(120);
+/// The most rows of the box.
+const ROWS: usize = 8;
 
 /// What the next answer of the clipboard is for.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -98,11 +107,63 @@ struct Slot {
     /// The name of its tab: the title, or the URL. `names` sets it again when the document key moved from `named`.
     name: String,
     named: (usize, u64, u64),
+    /// The turn that this page was last shown in (`View::turn`): the strip has the newest first.
+    used: u64,
+}
+
+/// What a row of the box does.
+#[derive(Clone, PartialEq, Debug)]
+enum Go {
+    /// Open the text of the box: an address, or a search.
+    Text,
+    Page(usize),
+    Url(String),
+    Do(Act),
+}
+
+/// The rows of the box: the text they are for (`None`: the box is closed), the rows and the pick.
+#[derive(Default)]
+struct Suggest {
+    text: Option<String>,
+    rows: Vec<(Go, shell_view::Row)>,
+    pick: Option<usize>,
+}
+
+/// The strip of the open pages, while it is open.
+struct Strip {
+    /// The pages, the last shown first, and the picked one.
+    order: Vec<usize>,
+    at: usize,
+    /// When it shows (`HOLD` after the first Tab), and whether it does.
+    due: Instant,
+    shown: bool,
+    /// Ctrl holds it: the release lands. Else (a click on the count) a click or Enter lands.
+    held: bool,
+    pics: Vec<Option<shell_view::Pic>>,
+}
+
+/// The state of what shows over the page (`shell_view.rs`).
+#[derive(Default)]
+struct View {
+    /// The pointer is on the edge, and its last height.
+    hover: bool,
+    y: f64,
+    /// The edge shows by itself until then: the page or the site is a new one.
+    say: Option<Instant>,
+    site: (usize, String),
+    /// The edge as the window has it now: the buttons of the title bar follow it.
+    lit: Option<bool>,
+    strip: Option<Strip>,
+    turn: u64,
+    /// The box opens its answer in a new page.
+    fresh: bool,
+    /// The view took a press: it takes the release too.
+    grab: bool,
 }
 
 impl Slot {
     fn new(page: Option<Page>, url: &str, name: &str) -> Slot {
-        Slot { page, asked: url.to_string(), name: name.to_string(), named: (usize::MAX, 0, 0) }
+        Slot { page, asked: url.to_string(), name: name.to_string(), named: (usize::MAX, 0, 0), used: 0 }
     }
 
     fn url(&mut self) -> String {
@@ -147,15 +208,15 @@ pub struct Shell {
     session: Session,
     /// The visits of all tabs (`visit_log.rs`).
     history: crate::visit_log::History,
-    /// The suggestions of the address bar: the text they are for, the URL and the title of each, and the pick.
-    suggest: (String, Vec<(String, String)>, Option<usize>),
+    suggest: Suggest,
+    view: View,
     /// The file dialog (`bare_os::portal`), and the answer that the window waits for: the tab, the document and the input.
     picker: Picker,
     /// The bookmarks (`bookmarks.bin`): URL and title, in the order they were added.
     bookmarks: Vec<(String, String)>,
-    /// Is the chrome band shown, and the load state that it shows?
+    /// Do the edge and the strip show (`--no-chrome`: they do not), and the load state of the page?
     chrome: bool,
-    load: shell_chrome::Load,
+    load: Load,
     /// What the shell asked of the window (a `Control` cannot be read outside its crate): for the tests.
     #[cfg(test)]
     pub(crate) sent: Vec<String>,
@@ -172,7 +233,7 @@ impl Shell {
         let profile = saver.as_ref().map(|s| s.profile().clone());
         let history = profile.as_ref().map_or_else(crate::visit_log::History::in_memory, crate::visit_log::History::open);
         let bookmarks = profile.as_ref().map(crate::profile::Profile::load_bookmarks).unwrap_or_default();
-        let mut s = Shell { pages: vec![Slot::new(Some(first), url, url)], cur: 0, net, root, saver, profile, session: Session::default(), history, suggest: Default::default(), picker: Picker { open: bare_os::portal::open_files, wait: None }, bookmarks, size, scale: 1.0, wake: None, shown: String::new(), made: (usize::MAX, 0, (0, 0, 0)), keys: Keys::new(), message: None, cands: Vec::new(), search: None, listing: false, want: None, painter: bare_paint::Painter::new(), chrome: false, load: shell_chrome::Load::Done, #[cfg(test)] sent: Vec::new() };
+        let mut s = Shell { pages: vec![Slot::new(Some(first), url, url)], cur: 0, net, root, saver, profile, session: Session::default(), history, suggest: Suggest::default(), view: View::default(), picker: Picker { open: bare_os::portal::open_files, wait: None }, bookmarks, size, scale: 1.0, wake: None, shown: String::new(), made: (usize::MAX, 0, (0, 0, 0)), keys: Keys::new(), message: None, cands: Vec::new(), search: None, listing: false, want: None, painter: bare_paint::Painter::new(), chrome: false, load: Load::Done, #[cfg(test)] sent: Vec::new() };
         if let Some(p) = s.profile.clone() {
             s.load_hsts(&p);
         }
@@ -194,52 +255,34 @@ impl Shell {
         page.wake_on_done(move || wake());
     }
 
-    /// Show the chrome band above the page.
+    /// Show the edge and the strip.
     pub fn set_chrome(&mut self, on: bool) {
         self.chrome = on;
-        self.resize(self.size.0, self.size.1);
     }
 
-    /// The rows of the band in buffer pixels.
-    fn band(&self) -> u32 {
-        if self.chrome { (shell_chrome::TOP as f32 * self.scale).round() as u32 } else { 0 }
-    }
-
-    /// The size of a page in buffer pixels: the window less the band.
-    fn page_size(&self) -> (u32, u32) {
-        (self.size.0, self.size.1.saturating_sub(self.band()).max(1))
+    /// The size of the window in CSS pixels.
+    fn css(&self) -> (i32, i32) {
+        ((self.size.0 as f32 / self.scale).round() as i32, (self.size.1 as f32 / self.scale).round() as i32)
     }
 
     /// What the loading bar shows now.
     #[cfg(test)]
-    pub(crate) fn loading_bar(&self) -> shell_chrome::Load {
+    pub(crate) fn loading_bar(&self) -> Load {
         self.load
     }
 
     /// The load state of the current page, for the loading bar.
-    fn load_now(&mut self) -> shell_chrome::Load {
+    fn load_now(&mut self) -> Load {
         let page = self.page();
         if page.loading() {
-            return shell_chrome::Load::Doc;
+            return Load::Doc;
         }
         match page.browser() {
             // As in other browsers, the bar ends at the load event: a fetch after it does not count.
-            Some(b) if b.loaded() => shell_chrome::Load::Done,
-            Some(_) => shell_chrome::Load::Rest,
-            None => shell_chrome::Load::Doc,
+            Some(b) if b.loaded() => Load::Done,
+            Some(_) => Load::Rest,
+            None => Load::Doc,
         }
-    }
-
-    /// Draw the band into the first rows of `out`.
-    fn draw_band(&mut self, out: &mut [u32]) {
-        let tabs = self.tab_names();
-        let url = self.pages[self.cur].url();
-        let edit = (self.keys.bar && self.keys.mode == Mode::Command).then_some((self.keys.caret, self.keys.fresh));
-        let url = if edit.is_some() { self.keys.line.clone() } else { url };
-        let marked = self.is_bookmark();
-        let bar = shell_chrome::Bar { tabs: &tabs, cur: self.cur, url: &url, marked, load: self.load, edit };
-        let canvas = &mut bare_paint::canvas::Canvas::over(self.size.0, self.band(), out);
-        shell_chrome::draw(&mut shell_draw::Out { canvas, scale: self.scale }, &mut self.painter.glyphs, &bar);
     }
 
     /// The index of the current page.
@@ -371,43 +414,319 @@ impl Shell {
         &self.history
     }
 
-    /// Search the history again when the text of the address bar changed. The URL that the bar starts with lists nothing.
-    fn update_suggest(&mut self) {
-        let open = self.chrome && self.keys.bar && self.keys.mode == Mode::Command && !self.keys.fresh;
-        let line = if open { self.keys.line.as_str() } else { "" };
-        if line != self.suggest.0 {
-            // Bookmarks first, then the history without them.
-            let words: Vec<String> = line.split_whitespace().map(str::to_lowercase).collect();
-            let hit = |b: &&(String, String)| !words.is_empty() && words.iter().all(|w| b.0.to_lowercase().contains(w) || b.1.to_lowercase().contains(w));
-            let mut list: Vec<(String, String)> = self.bookmarks.iter().filter(hit).take(8).cloned().collect();
-            let rest: Vec<_> = self.history.search(line, 8).into_iter().filter(|e| !list.iter().any(|b| b.0 == e.url)).map(|e| (e.url.clone(), e.title.clone())).collect();
-            list.extend(rest);
-            list.truncate(8);
-            self.suggest = (line.to_string(), list, None);
-        }
+    /// Is the box open?
+    fn asking(&self) -> bool {
+        self.keys.bar && self.keys.mode == Mode::Command
     }
 
-    /// The URLs that the address bar suggests now.
+    /// Make the rows of the box again when its text changed. The address that the box starts with counts as no text.
+    fn update_suggest(&mut self) {
+        let text = self.asking().then(|| if self.keys.fresh { "" } else { self.keys.line.trim() });
+        if text == self.suggest.text.as_deref() {
+            return;
+        }
+        let text = text.map(str::to_string);
+        let rows = text.as_deref().map(|t| self.rows(t)).unwrap_or_default();
+        // Enter does what was typed, unless the user moves the pick.
+        let pick = text.as_ref().is_some_and(|t| !t.is_empty()).then_some(0);
+        self.suggest = Suggest { text, rows, pick };
+    }
+
+    /// The rows for `text`: what was typed, the open pages, the bookmarks, the history and the commands. No text: the open pages and the bookmarks.
+    fn rows(&mut self, text: &str) -> Vec<(Go, shell_view::Row)> {
+        let words: Vec<String> = text.split_whitespace().map(str::to_lowercase).collect();
+        let hit = |a: &str, b: &str| words.iter().all(|w| a.to_lowercase().contains(w) || b.to_lowercase().contains(w));
+        let row = |label: &str, url: &str, note: String| shell_view::Row { label: if label.is_empty() { url } else { label }.to_string(), note, site: Some(shell_view::site(url)) };
+        let room = ROWS.min(shell_view::box_rows(self.css().1));
+        let mut rows = Vec::new();
+        if !text.is_empty() {
+            let url = shell_keys::url_of(text);
+            let (label, note) = if url.starts_with(shell_keys::SEARCH) { (format!("Search for “{text}”"), "Web") } else { (url, "Address") };
+            rows.push((Go::Text, shell_view::Row { label, note: note.into(), site: None }));
+        }
+        let mut seen = vec![self.pages[self.cur].url()];
+        for i in self.order() {
+            let (url, name) = (self.pages[i].url(), self.pages[i].name.clone());
+            if !seen.contains(&url) && hit(&url, &name) {
+                rows.push((Go::Page(i), row(&name, &url, "Open".into())));
+                seen.push(url);
+            }
+        }
+        let marks = self.bookmarks.iter().map(|b| (b.0.as_str(), b.1.as_str(), "Bookmark".to_string()));
+        let visits = self.history.search(text, room + seen.len()).into_iter().map(|e| (e.url.as_str(), e.title.as_str(), shell_view::site(&e.url)));
+        for (url, title, note) in marks.chain(visits) {
+            if rows.len() < room && !seen.iter().any(|s| s == url) && hit(url, title) {
+                rows.push((Go::Url(url.to_string()), row(title, url, note)));
+                seen.push(url.to_string());
+            }
+        }
+        rows.truncate(room);
+        if text.chars().count() > 1 {
+            let mark = if self.is_bookmark() { "Remove the bookmark" } else { "Bookmark this page" };
+            let all = [("Close this page", Act::ClosePage), ("Go back", Act::Back), ("Go forward", Act::Forward), ("Reload this page", Act::Reload), (mark, Act::Bookmark), ("Copy the address", Act::CopyUrl)];
+            let found: Vec<_> = all.into_iter().filter(|c| hit(c.0, "")).take(room.saturating_sub(1)).collect();
+            rows.truncate(room - found.len().min(room));
+            rows.extend(found.into_iter().map(|(l, a)| (Go::Do(a), shell_view::Row { label: l.into(), note: "Command".into(), site: None })));
+        }
+        rows
+    }
+
+    /// The URLs of the pages that the box offers now.
     #[cfg(test)]
     pub(crate) fn suggestions(&mut self) -> Vec<String> {
         self.update_suggest();
-        self.suggest.1.iter().map(|s| s.0.clone()).collect()
+        let go: Vec<Go> = self.suggest.rows.iter().map(|r| r.0.clone()).collect();
+        go.into_iter().filter_map(|g| match g { Go::Page(i) => Some(self.pages[i].url()), Go::Url(u) => Some(u), _ => None }).collect()
     }
 
-    /// The place of suggestion `i` in the window, in CSS pixels.
-    pub(crate) fn suggestion_rect(&mut self, i: usize) -> Option<bare_paint::canvas::IRect> {
+    /// The labels of the rows of the box.
+    #[cfg(test)]
+    pub(crate) fn labels(&mut self) -> Vec<String> {
         self.update_suggest();
-        let field = shell_chrome::places((self.size.0 as f32 / self.scale).round() as i32, self.pages.len()).field;
-        (i < self.suggest.1.len()).then(|| shell_chrome::suggest_rect(field, i))
+        self.suggest.rows.iter().map(|r| r.1.label.clone()).collect()
     }
 
-    /// Open suggestion `i` in the current tab and end the bar.
-    fn take_suggestion(&mut self, i: usize) {
-        let url = self.suggest.1[i].0.clone();
+    /// Do what row `i` of the box says, and close the box.
+    fn take_row(&mut self, i: usize, ctl: &mut Control) {
+        let go = self.suggest.rows[i].0.clone();
+        let text = self.suggest.text.clone().unwrap_or_default();
+        self.close_box();
+        match go {
+            Go::Text => self.go(&shell_keys::url_of(&text)),
+            Go::Page(i) => drop(self.switch(i)),
+            Go::Url(url) => self.go(&url),
+            Go::Do(act) => self.act(act, ctl),
+        }
+    }
+
+    /// Open the answer of the box: in the current page, or in a new one. A blank page is used, not left behind.
+    fn go(&mut self, url: &str) {
+        if std::mem::take(&mut self.view.fresh) && self.pages[self.cur].url() != "about:blank" {
+            if let Err(e) = self.open(url, true) {
+                self.say(e);
+            }
+            return;
+        }
+        self.navigate(Some(url));
+    }
+
+    fn close_box(&mut self) {
         self.keys.reset();
         self.keys.bar = false;
+        self.follow_focus(false);
         self.update_suggest();
-        self.navigate(Some(&url));
+    }
+
+    /// The pages, the last shown first.
+    fn order(&mut self) -> Vec<usize> {
+        self.seen();
+        let mut all: Vec<usize> = (0..self.pages.len()).collect();
+        all.sort_by_key(|&i| std::cmp::Reverse(self.pages[i].used));
+        all
+    }
+
+    /// The current page is the last shown.
+    fn seen(&mut self) {
+        let slot = &mut self.pages[self.cur];
+        if slot.used != self.view.turn || slot.used == 0 {
+            self.view.turn += 1;
+            slot.used = self.view.turn;
+        }
+    }
+
+    /// Ctrl+Tab: open the strip, or move its pick. `held`: Ctrl is down, and its release lands.
+    fn step_strip(&mut self, d: isize, held: bool) {
+        if self.pages.len() < 2 {
+            return;
+        }
+        match &mut self.view.strip {
+            Some(s) => s.shown = true,
+            None => {
+                let order = self.order();
+                let pics = order.iter().map(|_| None).collect();
+                self.view.strip = Some(Strip { order, at: 0, due: Instant::now() + if held { HOLD } else { Duration::ZERO }, shown: !held, held, pics });
+            }
+        }
+        if let Some(s) = &mut self.view.strip {
+            s.at = (s.at as isize + d).rem_euclid(s.order.len() as isize) as usize;
+        }
+    }
+
+    /// Close the strip and show page `at` of it.
+    fn land(&mut self, at: usize) {
+        if let Some(i) = self.view.strip.take().and_then(|s| s.order.get(at).copied()) {
+            self.switch(i);
+            self.follow_focus(false);
+        }
+    }
+
+    /// The pages of the strip that is open, and the pick.
+    #[cfg(test)]
+    pub(crate) fn strip(&self) -> Option<(&[usize], usize, bool)> {
+        self.view.strip.as_ref().map(|s| (s.order.as_slice(), s.at, s.shown))
+    }
+
+    /// Make one picture that the strip shows and does not have. The page paints into the buffer of the window, which the current page paints over
+    /// after it, so a picture needs no canvas of its own. Gives whether another one waits.
+    fn picture(&mut self, out: &mut [u32]) -> bool {
+        let ((w, h), n) = (self.size, self.css().0);
+        let Some(s) = self.view.strip.as_mut().filter(|s| s.shown) else { return false };
+        let shown = shell_view::strip_shown(n, s.order.len(), s.at);
+        let pages = &self.pages;
+        let mut wait = shown.filter(|&k| s.pics[k].is_none() && pages[s.order[k]].page.as_ref().is_some());
+        let Some(k) = wait.next() else { return false };
+        let more = wait.next().is_some();
+        let page = self.pages[s.order[k]].page.as_mut().expect("filtered above");
+        if !page.paint_into(&mut bare_paint::canvas::Canvas::over(w, h, out)) {
+            out.fill(shell_view::blank());
+        }
+        s.pics[k] = Some(shell_view::Pic::of(out, w as usize, h as usize, self.scale));
+        more
+    }
+
+    /// Does the edge show?
+    pub(crate) fn edge(&self) -> bool {
+        self.chrome && self.view.strip.is_none() && !self.asking() && (self.view.hover || self.view.say.is_some())
+    }
+
+    /// Give `f` what the edge shows.
+    fn with_edge<R>(&mut self, f: impl FnOnce(&mut Shell, &shell_view::Edge) -> R) -> R {
+        let (url, title) = (self.pages[self.cur].url(), self.pages[self.cur].name.clone());
+        let (marked, pages) = (self.is_bookmark(), self.pages.len());
+        f(self, &shell_view::Edge { url: &url, title: &title, marked, pages })
+    }
+
+    /// The parts of the edge.
+    #[cfg(test)]
+    pub(crate) fn edge_places(&mut self) -> shell_view::EdgePlaces {
+        let w = self.css().0;
+        self.with_edge(|_, e| e.places(w))
+    }
+
+    /// Draw what shows over the page.
+    fn draw_view(&mut self, out: &mut [u32]) {
+        let (size, scale) = (self.css(), self.scale);
+        let canvas = &mut bare_paint::canvas::Canvas::over(self.size.0, self.size.1, out);
+        let out = &mut shell_draw::Out { canvas, scale };
+        if self.chrome {
+            shell_view::draw_load(out, size.0, self.load);
+        }
+        if self.edge() {
+            self.with_edge(|s, e| e.draw(out, &mut s.painter.glyphs, size.0));
+        }
+        self.update_suggest();
+        if self.asking() {
+            let rows: Vec<&shell_view::Row> = self.suggest.rows.iter().map(|r| &r.1).collect();
+            let asks = shell_view::Asks { text: &self.keys.line, caret: self.keys.caret, all: self.keys.fresh, rows: &rows, pick: self.suggest.pick };
+            shell_view::draw_box(out, &mut self.painter.glyphs, size, &asks);
+        }
+        if let Some(s) = self.view.strip.take_if(|s| s.shown) {
+            let pages: Vec<_> = s.order.iter().zip(&s.pics).map(|(&i, p)| (shell_view::site(&self.pages[i].url()), p.as_ref())).collect();
+            shell_view::draw_strip(out, &mut self.painter.glyphs, size, &pages, s.at);
+            self.view.strip = Some(s);
+        }
+    }
+
+    /// A pointer event while the edge, the box or the strip may want it. `true`: the page does not see it.
+    fn view_pointer(&mut self, event: &Event, ctl: &mut Control) -> bool {
+        let (w, h) = self.css();
+        if let Event::PointerMove { mods, .. } = event
+            && self.view.strip.as_ref().is_some_and(|s| s.held && !mods.ctrl)
+        {
+            // The release of Ctrl went to another window.
+            let at = self.view.strip.as_ref().map_or(0, |s| s.at);
+            self.land(at);
+            self.sync(ctl, true);
+        }
+        match *event {
+            Event::PointerButton { pressed: false, .. } if std::mem::take(&mut self.view.grab) => return true,
+            Event::PointerButton { x, y, button, pressed: true, .. } => {
+                if let Some(s) = &self.view.strip {
+                    let shown = shell_view::strip_shown(w, s.order.len(), s.at);
+                    let hit = shown.clone().find(|&i| shell_view::within(&shell_view::strip_page(w, h, &shown, i), x, y));
+                    match hit {
+                        Some(i) => self.land(i),
+                        None => self.view.strip = None,
+                    }
+                } else if self.asking() {
+                    self.update_suggest();
+                    match (0..self.suggest.rows.len()).find(|&i| shell_view::within(&shell_view::box_row(w, h, i), x, y)) {
+                        Some(i) => self.take_row(i, ctl),
+                        None if shell_view::on_box(w, h, self.suggest.rows.len(), x, y) => {}
+                        None => self.close_box(),
+                    }
+                } else if self.edge() && y < shell_view::EDGE as f64 {
+                    match (self.with_edge(|_, e| e.hit(w, x, y)), button) {
+                        (Hit::Back, 0) => self.act(Act::Back, ctl),
+                        (Hit::Forward, 0) => self.act(Act::Forward, ctl),
+                        (Hit::Site, 0) => self.act(Act::Address, ctl),
+                        (Hit::Star, 0) => self.act(Act::Bookmark, ctl),
+                        (Hit::Pages, 0) => self.step_strip(0, false),
+                        (Hit::Rest, 0) => ctl.drag_window(),
+                        _ => {}
+                    }
+                } else {
+                    return false;
+                }
+                self.view.grab = true;
+                self.sync(ctl, true);
+            }
+            Event::PointerMove { x, y, buttons, .. } => {
+                self.view.y = y;
+                if self.view.strip.is_some() {
+                } else if self.asking() {
+                    let over = (0..self.suggest.rows.len()).find(|&i| shell_view::within(&shell_view::box_row(w, h, i), x, y));
+                    if over.is_some() && over != self.suggest.pick {
+                        self.suggest.pick = over;
+                        ctl.redraw();
+                    }
+                } else if self.chrome && (buttons == 0 || self.view.grab) {
+                    let on = y < if self.edge() { shell_view::EDGE as f64 } else { shell_view::REACH };
+                    if on != self.view.hover {
+                        self.view.hover = on;
+                        self.sync(ctl, true);
+                    }
+                    if !on && !self.view.grab {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+                ctl.set_cursor(bare_window::Cursor::Default);
+            }
+            Event::PointerLeave => {
+                // The pointer went out over the top: a window button of a Mac can be the aim, so the edge stays a moment.
+                if self.chrome && (self.view.hover || self.view.y < shell_view::EDGE as f64) {
+                    self.view.hover = false;
+                    self.view.say = Some(Instant::now() + SAY);
+                    self.sync(ctl, true);
+                }
+                return false;
+            }
+            Event::Wheel { .. } => return self.asking() || self.view.strip.is_some(),
+            _ => return false,
+        }
+        true
+    }
+
+    /// A key while the strip is open, or the Ctrl+Tab that opens it. `true`: nothing else sees it.
+    fn strip_key(&mut self, key: &str, pressed: bool, mods: bare_window::Mods) -> bool {
+        let open = self.view.strip.as_ref().map(|s| (s.at, s.held));
+        if !self.chrome || !pressed {
+            return false;
+        }
+        match (key, open) {
+            ("Tab", _) if mods.ctrl && matches!(self.keys.mode, Mode::Normal | Mode::Insert) => self.step_strip(if mods.shift { -1 } else { 1 }, true),
+            (_, None) => return false,
+            ("Tab" | "ArrowRight", _) => self.step_strip(if mods.shift { -1 } else { 1 }, false),
+            ("ArrowLeft", _) => self.step_strip(-1, false),
+            ("Enter", Some((at, _))) => self.land(at),
+            ("Escape", _) => self.view.strip = None,
+            ("Control" | "Shift", _) => return false,
+            _ => {}
+        }
+        self.keys.eat(key);
+        true
     }
 
     /// Start the address bar, empty (a window that opens on a blank page).
@@ -428,7 +747,7 @@ impl Shell {
     /// A page at the size of the window, with the wake of the shell.
     fn new_page(&self, url: &str) -> Result<Page, String> {
         let css = |v: u32| ((v as f32 / self.scale).round() as u32).max(1);
-        let (w, h) = self.page_size();
+        let (w, h) = self.size;
         let mut page = Page::open_shared(url, (css(w), css(h)), &self.net, &self.root)?;
         page.show_load_errors();
         if self.scale != 1.0 {
@@ -589,6 +908,7 @@ impl Shell {
     }
 
     /// The names of the tabs.
+    #[cfg(test)]
     pub(crate) fn tab_names(&mut self) -> Vec<String> {
         self.names();
         self.pages.iter().map(|s| s.name.clone()).collect()
@@ -617,16 +937,35 @@ impl Shell {
         if changed {
             ctl.redraw();
         }
+        self.sync_page(ctl);
+        // After the page: a new site shows the edge.
+        if self.chrome && self.view.lit != Some(self.edge()) {
+            self.view.lit = Some(self.edge());
+            ctl.title_buttons(self.edge());
+            ctl.redraw();
+        }
+    }
+
+    fn sync_page(&mut self, ctl: &mut Control) {
         let key = (self.cur, self.pages.len(), self.page().doc_key());
         // Each tick names the tabs again whose document changed: the history sees each document, also in a background tab.
-        if self.names() && self.chrome {
+        if self.names() && self.edge() {
             ctl.redraw();
         }
         if key == self.made {
             return;
         }
         if self.chrome {
-            ctl.redraw();
+            self.seen();
+            // The edge names a new site, and the page that a switch shows.
+            let site = (self.cur, shell_view::site(&self.pages[self.cur].url()));
+            if site != self.view.site {
+                self.view.site = site;
+                self.view.say = Some(Instant::now() + SAY);
+            }
+            if self.edge() {
+                ctl.redraw();
+            }
         }
         self.made = key;
         let t = self.title();
@@ -764,7 +1103,12 @@ impl Shell {
             Act::NextPage => drop(self.next()),
             Act::PrevPage => drop(self.prev()),
             Act::ClosePage => {
-                if self.close(self.cur) {
+                // The page before this one in time comes back.
+                let cur = self.cur;
+                if let Some(&last) = self.order().get(1).filter(|_| self.chrome) {
+                    self.switch(last);
+                }
+                if self.close(cur) {
                     self.quit(ctl);
                 }
             }
@@ -816,62 +1160,48 @@ impl Shell {
                 self.page().touched();
             }
             Act::Run(line) => self.run(&line, ctl),
-            Act::Go(_) if self.suggest.2.is_some() => {
-                let i = self.suggest.2.unwrap_or(0);
-                self.take_suggestion(i);
-            }
+            Act::Go(text) => match self.suggest.pick {
+                Some(i) => self.take_row(i, ctl),
+                None => {
+                    self.close_box();
+                    if !text.trim().is_empty() {
+                        self.go(&shell_keys::url_of(&text));
+                    }
+                }
+            },
             Act::Suggest(d) => {
                 self.update_suggest();
-                let n = self.suggest.1.len() as i32;
-                // The pick walks the rows and the typed text (none), around.
-                let at = self.suggest.2.map_or(n, |i| i as i32);
-                let next = (at + d).rem_euclid(n + 1);
-                self.suggest.2 = (next < n).then_some(next as usize);
+                let n = self.suggest.rows.len() as i32;
+                if n > 0 {
+                    let at = self.suggest.pick.map_or(if d > 0 { -1 } else { n }, |i| i as i32);
+                    self.suggest.pick = Some((at + d).rem_euclid(n) as usize);
+                }
             }
-            Act::Go(text) if text.trim().is_empty() => {}
-            Act::Go(text) => self.navigate(Some(&shell_keys::url_of(&text))),
             Act::Address => {
+                self.view.fresh = false;
                 let url = self.page().url().unwrap_or_else(|| self.pages[self.cur].asked.clone());
                 self.keys.address(if url == "about:blank" { "" } else { &url });
             }
             Act::Bookmark => self.toggle_bookmark(),
-            Act::NewTab => match self.open("about:blank", true) {
-                Ok(()) => self.keys.address(""),
-                Err(e) => self.say(e),
-            },
+            // The page is made when the box has an answer: Escape leaves no blank page behind.
+            Act::NewTab => {
+                self.view.fresh = true;
+                self.keys.address("");
+            }
             Act::Find(text) => self.find(&text),
             Act::FindStep(d) => self.step(d),
-            Act::Cancel => self.cands.clear(),
-            Act::Redraw => {}
-        }
-    }
-
-    /// A press on the band: left acts on the part, middle closes a tab.
-    fn band_click(&mut self, x: f64, y: f64, button: u8, ctl: &mut Control) {
-        use shell_chrome::Hit;
-        let w = (self.size.0 as f32 / self.scale).round() as i32;
-        let Some(hit) = shell_chrome::places(w, self.pages.len()).hit(x, y) else { return };
-        match (hit, button) {
-            (Hit::Tab(i) | Hit::Close(i), 1) | (Hit::Close(i), 0) => {
-                if self.close(i) {
-                    return self.quit(ctl);
-                }
+            Act::Cancel => {
+                self.cands.clear();
+                self.close_box();
             }
-            (_, 1..) => return,
-            (Hit::Tab(i), _) => drop(self.switch(i)),
-            (Hit::NewTab, _) => self.act(Act::NewTab, ctl),
-            (Hit::Back, _) => self.act(Act::Back, ctl),
-            (Hit::Forward, _) => self.act(Act::Forward, ctl),
-            (Hit::Reload, _) => self.act(Act::Reload, ctl),
-            (Hit::Field, _) => self.act(Act::Address, ctl),
-            (Hit::Star, _) => self.act(Act::Bookmark, ctl),
+            // The rows follow each key, so Enter never takes a row of an older text.
+            Act::Redraw => self.update_suggest(),
         }
-        self.sync(ctl, true);
     }
 
     /// The overlay for the frame now.
     fn overlay(&mut self) -> Overlay {
-        let mut o = Overlay { insert: self.keys.mode == Mode::Insert, ..Overlay::default() };
+        let mut o = Overlay { insert: self.keys.mode == Mode::Insert && !self.chrome, ..Overlay::default() };
         o.line = match self.keys.mode {
             Mode::Command if self.keys.bar => None,
             Mode::Command | Mode::Find => Some((format!("{}{}", self.keys.prompt, self.keys.line), Some(1 + self.keys.caret))),
@@ -903,29 +1233,29 @@ impl App for Shell {
 
     fn resize(&mut self, width: u32, height: u32) {
         self.size = (width, height);
-        let (w, h) = self.page_size();
+        let (w, h) = self.size;
+        // The box has room for another number of rows, and the pictures of the strip another size.
+        self.suggest = Suggest::default();
+        if let Some(s) = &mut self.view.strip {
+            s.pics.iter_mut().for_each(|p| *p = None);
+        }
         for p in self.pages.iter_mut().filter_map(|s| s.page.as_mut()) {
             p.resize(w, h);
         }
     }
 
     fn frame(&mut self, ctl: &mut Control, out: &mut [u32]) -> bool {
-        let (w, h) = self.page_size();
-        let (band, rest) = out.split_at_mut(self.band() as usize * w as usize);
-        let rest = &mut rest[..w as usize * h as usize];
+        let (w, h) = self.size;
+        let rest = &mut out[..w as usize * h as usize];
+        if self.picture(rest) {
+            ctl.redraw();
+        }
         let mut drew = self.page().frame(ctl, rest);
-        if self.chrome {
-            // The band changes while the next document is on its way: show it over a blank page.
+        if self.chrome || self.asking() {
+            // The view changes while the next document is on its way: show it over a blank page.
             if !drew {
-                rest.fill(0xFFFF_FFFF);
+                rest.fill(shell_view::blank());
                 drew = true;
-            }
-            self.draw_band(band);
-            self.update_suggest();
-            if !self.suggest.1.is_empty() {
-                let field = shell_chrome::places((w as f32 / self.scale).round() as i32, self.pages.len()).field;
-                let mut out = shell_draw::Out { canvas: &mut bare_paint::canvas::Canvas::over(w, h, rest), scale: self.scale };
-                shell_chrome::draw_suggest(&mut out, &mut self.painter.glyphs, field, &self.suggest.1, self.suggest.2);
             }
         }
         if drew && (self.keys.mode != Mode::Normal || self.message.is_some() || self.search.as_ref().is_some_and(|s| s.mark.is_some()) || self.listing) {
@@ -934,33 +1264,27 @@ impl App for Shell {
                 shell_draw::draw(&mut bare_paint::canvas::Canvas::over(w, h, rest), &mut self.painter.glyphs, &o, self.scale);
             }
         }
+        if drew {
+            self.draw_view(rest);
+        }
         drew
     }
 
-    fn event(&mut self, mut event: Event, ctl: &mut Control) {
-        // The page sees the pointer in its own place, below the band. The band takes the events over it.
-        if self.chrome {
-            let top = shell_chrome::TOP as f64;
-            match &mut event {
-                Event::PointerButton { x, y, button, pressed: true, .. } if *y < top => return self.band_click(*x, *y, *button, ctl),
-                Event::PointerButton { x, y, pressed, .. } if !self.suggest.1.is_empty() => {
-                    let (x, y) = (*x as i32, *y as i32);
-                    let hit = (0..self.suggest.1.len()).find(|&i| self.suggestion_rect(i).is_some_and(|r| x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1));
-                    if let Some(i) = hit {
-                        if *pressed {
-                            self.take_suggestion(i);
-                            self.sync(ctl, true);
-                        }
-                        return;
-                    }
-                    if let Event::PointerButton { y, .. } = &mut event {
-                        *y -= top;
-                    }
-                }
-                Event::PointerMove { y, .. } | Event::PointerButton { y, .. } | Event::Wheel { y, .. } if *y < top => return,
-                Event::PointerMove { y, .. } | Event::PointerButton { y, .. } | Event::Wheel { y, .. } => *y -= top,
-                _ => {}
-            }
+    fn event(&mut self, event: Event, ctl: &mut Control) {
+        if self.view_pointer(&event, ctl) {
+            return;
+        }
+        if let Event::Key { ref key, pressed, mods, .. } = event
+            && self.strip_key(key, pressed, mods)
+        {
+            return self.sync(ctl, true);
+        }
+        let lands = matches!(&event, Event::Key { key, pressed: false, .. } if key == "Control");
+        if let Some(at) = self.view.strip.as_ref().filter(|s| lands && s.held).map(|s| s.at) {
+            // The page that saw the press of Ctrl sees the release.
+            self.page().event(event, ctl);
+            self.land(at);
+            return self.sync(ctl, true);
         }
         let before = self.keys.mode;
         let mut ui = false;
@@ -998,7 +1322,7 @@ impl App for Shell {
             }
             // A click or the wheel moves the page under the labels.
             Event::PointerButton { .. } | Event::Wheel { .. } => {
-                if self.keys.mode == Mode::Hint || (self.keys.bar && matches!(event, Event::PointerButton { .. })) {
+                if self.keys.mode == Mode::Hint {
                     self.keys.reset();
                     self.cands.clear();
                     ui = true;
@@ -1048,6 +1372,12 @@ impl App for Shell {
             Some((_, until)) => next = Some(next.map_or(until, |n| n.min(until))),
             None => {}
         }
+        self.view.say = self.view.say.filter(|&until| until > Instant::now());
+        if let Some(s) = self.view.strip.as_mut().filter(|s| !s.shown) {
+            s.shown = s.due <= Instant::now();
+            redraw |= s.shown;
+            next = if s.shown { next } else { Some(next.map_or(s.due, |n| n.min(s.due))) };
+        }
         if self.chrome {
             let load = self.load_now();
             if load != self.load {
@@ -1067,7 +1397,8 @@ impl App for Shell {
             next = Some(bare_net::vclock::instant());
         }
         self.sync(ctl, redraw || changed);
-        next
+        // After `sync`, which can show the edge.
+        [next, self.view.say].into_iter().flatten().min()
     }
 }
 

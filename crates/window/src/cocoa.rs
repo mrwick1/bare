@@ -575,6 +575,28 @@ impl State {
         if let Some(title) = ctl.title {
             self.set_title(&title);
         }
+        if let Some(show) = ctl.buttons {
+            // SAFETY: messages to live objects. Style 1 << 15: the view goes under the title bar, which AppKit then does not draw. Buttons 0 to 2.
+            unsafe {
+                msg![self.window, c"setStyleMask:", 15 | 1 << 15 | msg![self.window, c"styleMask"; usize] => usize; ()];
+                msg![self.window, c"setTitlebarAppearsTransparent:", true => bool; ()];
+                msg![self.window, c"setTitleVisibility:", 1 => isize; ()];
+                for b in 0..3 {
+                    msg![msg![self.window, c"standardWindowButton:", b => usize; Id], c"setHidden:", !show => bool; ()];
+                }
+            }
+        }
+        if ctl.drag {
+            // SAFETY: messages to live objects. AppKit wants the event of the press: a press of the left button (1), or the first move after it (6).
+            unsafe {
+                let ev = msg![self.app, c"currentEvent"; Id];
+                match (msg![ev, c"type"; usize], ev.is_null()) {
+                    (1, false) if msg![ev, c"clickCount"; isize] == 2 => msg![self.window, c"performZoom:", null() => Id; ()],
+                    (1 | 6, false) => msg![self.window, c"performWindowDragWithEvent:", ev => Id; ()],
+                    _ => {}
+                }
+            }
+        }
         if let Some(data) = ctl.set_clipboard {
             self.copy(&data);
         }
@@ -733,7 +755,7 @@ unsafe extern "C" fn send_event(this: Id, sel: Sel, ev: Id) {
     struct Super(Id, Id);
     // SAFETY: `ev` is a live event, and the parent class has this method.
     unsafe {
-        let (kind, window) = (msg![ev, c"type"; usize], msg![this, c"keyWindow"; Id]);
+        let (kind, window) = (msg![ev, c"type"; usize], msg![ev, c"window"; Id]);
         if kind == KEY_UP && mac::mods_of(msg![ev, c"modifierFlags"; usize]).meta {
             return msg![window, c"sendEvent:", ev => Id; ()];
         }
