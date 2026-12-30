@@ -112,6 +112,7 @@ const PROTO_REFILLS: u32 = 16;
 /// the place of the slot (`Obj::loc`). `to` is the shape id after an add (0: the property is there already). `poly` is the index of
 /// the pool entry in the state `POLY`.
 #[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
 pub struct Cache {
     pub shape: u32,
     pub loc: u32,
@@ -208,6 +209,12 @@ pub struct Feedback {
     /// The template object of each tagged template site (`GetTemplate`): the site and the object.
     pub tmpl: Vec<(u32, Value)>,
     pub ready: bool,
+    /// The calls and the back edges since the machine code of the code was asked for (`jit`).
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) heat: u32,
+    /// The machine code of the code. It has the address of `caches`.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) jit: Option<Box<crate::jit::Attached>>,
 }
 
 impl Poly {
@@ -476,6 +483,9 @@ pub struct Realm {
     /// The reads of the sites with too many shapes (`MEGA`), by shape and name. Empty until the first one, and after each collection:
     /// a collection can free a shape id or an atom.
     mega: Vec<MegaHit>,
+    /// The compiler to machine code. `None`: off.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) jit: Option<Box<crate::jit::Jit>>,
     pub(crate) nest: u32,
     /// Bytes of Rust stack in the segments that nested calls grew (`Realm::grow`); the budget of `reenter.rs` bounds it.
     pub(crate) grown: usize,
@@ -895,6 +905,8 @@ impl Realm {
             fuel: u64::MAX,
             pool: Vec::new(),
             mega: Vec::new(),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            jit: Realm::jit_from_env(),
             nest: 0,
             grown: 0,
             api: Default::default(),
@@ -2978,6 +2990,12 @@ impl Realm {
             return None;
         }
         self.function_other(v)
+    }
+
+    /// The shape of a plain function and the places of its code and its context, for the calls of machine code.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn func_places(&self) -> (u32, u32, u32) {
+        (self.func_shape, self.loc_code, self.loc_ctx)
     }
 
     /// [`Realm::function`] for a function of another shape (it has own properties), and for a value that is no function.

@@ -11,7 +11,7 @@ use crate::heap::Heap;
 use crate::value::{Kind, Value};
 use std::ptr::{self, NonNull};
 
-const WORDS_AT: usize = CellHeader::SIZE;
+pub(crate) const WORDS_AT: usize = CellHeader::SIZE;
 const NEGATIVE: u32 = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

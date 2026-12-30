@@ -674,17 +674,47 @@ impl Vm {
         let saved = (realm.es.top, realm.es.pc, realm.es.base);
         (realm.es.top, realm.es.base) = (Default::default(), stack.as_ptr() as usize);
         let r = if realm.cross_realm_enabled() {
-            Self::run_loop::<true>(realm, stack, fbs, prog, ci, fp, pc)
+            Self::run_loop::<true, false>(realm, stack, fbs, prog, ci, fp, pc)
+        } else if Self::has_jit(realm) {
+            match Self::jit_start(realm, stack, fbs, prog, ci, fp, pc) {
+                Ok((ci, fp, pc)) => Self::run_loop::<false, true>(realm, stack, fbs, prog, ci, fp, pc),
+                Err(e) => Err(Exit::Throw(e)),
+            }
         } else {
-            Self::run_loop::<false>(realm, stack, fbs, prog, ci, fp, pc)
+            Self::run_loop::<false, false>(realm, stack, fbs, prog, ci, fp, pc)
         };
         (realm.es.top, realm.es.pc, realm.es.base) = saved;
         r
     }
 
-    fn run_loop<const REALMS: bool>(realm: &mut Realm, stack: &mut Vec<Value>, fbs: &mut Vec<Option<Box<Feedback>>>, prog: &Codes, mut ci: usize, mut fp: usize, mut pc: usize) -> Result<Value, Exit> {
+    /// Is the compiler to machine code on (`jit`)? The loop has a copy of its own for it, so that the other copy does not count.
+    fn has_jit(_realm: &Realm) -> bool {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        return _realm.jit.is_some();
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        false
+    }
+
+    /// The call that starts a run: machine code goes first, when the code has some (`jit`). Gives the place where the loop goes on.
+    #[allow(unused_mut, unused_variables, clippy::ptr_arg)]
+    fn jit_start(realm: &mut Realm, stack: &mut Vec<Value>, fbs: &mut Vec<Option<Box<Feedback>>>, prog: &Codes, mut ci: usize, mut fp: usize, mut pc: usize) -> Result<(usize, usize, usize), Value> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if pc == 0
+            && let code = &prog[ci]
+            && let Some(at) = realm.jit_entry(feedback(fbs, prog.len(), ci, code), ci, code, 0)
+        {
+            let left = crate::jit::run(realm, stack, fbs, prog, at, ci, fp);
+            (ci, fp, pc) = (left.ci, left.fp, left.pc);
+            if let Some(e) = left.err {
+                unwind(realm, prog, stack, &mut ci, &mut fp, &mut pc, e)?;
+            }
+        }
+        Ok((ci, fp, pc))
+    }
+
+    fn run_loop<const REALMS: bool, const JIT: bool>(realm: &mut Realm, stack: &mut Vec<Value>, fbs: &mut Vec<Option<Box<Feedback>>>, prog: &Codes, mut ci: usize, mut fp: usize, mut pc: usize) -> Result<Value, Exit> {
         loop {
-            match Vm::exec::<Hot, REALMS>(realm, stack, fbs, prog, ci, fp, pc) {
+            match Vm::exec::<Hot, REALMS, JIT>(realm, stack, fbs, prog, ci, fp, pc) {
                 Flow::Done(r) => return r,
                 Flow::Go(c, f, p) => (ci, fp, pc) = (c, f, p),
             }
@@ -696,7 +726,7 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn run_cold<const REALMS: bool>(realm: &mut Realm, stack: &mut Vec<Value>, fbs: &mut Vec<Option<Box<Feedback>>>, prog: &Codes, ci: usize, fp: usize, pc: usize) -> Flow {
-        Vm::exec::<Cold, REALMS>(realm, stack, fbs, prog, ci, fp, pc)
+        Vm::exec::<Cold, REALMS, false>(realm, stack, fbs, prog, ci, fp, pc)
     }
 
     /// Separate single-realm and realm-aware loops, each with a hot and cold part. `exec::<Hot>` is the hot loop: it runs from `pc` of the frame `(ci, fp)` (0, or the resume point of a generator) until the entry
@@ -721,7 +751,7 @@ impl Vm {
     /// `reload!()` after it (`regs`, `code`, `words` and `fb`). `ret!` moves `fp` first, then calls `reload!`.
     #[allow(unused_assignments, clippy::ptr_arg)]
     #[inline(never)]
-    fn exec<M: Mode, const REALMS: bool>(realm: &mut Realm, stack: &mut Vec<Value>, fbs: &mut Vec<Option<Box<Feedback>>>, prog: &Codes, mut ci: usize, mut fp: usize, pc0: usize) -> M::Out {
+    fn exec<M: Mode, const REALMS: bool, const JIT: bool>(realm: &mut Realm, stack: &mut Vec<Value>, fbs: &mut Vec<Option<Box<Feedback>>>, prog: &Codes, mut ci: usize, mut fp: usize, pc0: usize) -> M::Out {
         let mut code: &Code = &prog[ci];
         let mut words: &[u32] = &code.words;
         let mut fb: &mut Feedback = feedback(fbs, prog.len(), ci, code);
@@ -1186,6 +1216,20 @@ impl Vm {
                 continue;
             }};
         }
+        // At a call (`pc` is 0) or after a back edge: go on in machine code, when the code has some there (`jit`).
+        macro_rules! jit_at {
+            () => {
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                if JIT && let Some(at) = realm.jit_entry(fb, ci, code, pc) {
+                    let left = crate::jit::run(realm, stack, fbs, prog, at, ci, fp);
+                    (ci, fp, pc) = (left.ci, left.fp, left.pc);
+                    reload!();
+                    if let Some(e) = left.err {
+                        throw!(e);
+                    }
+                }
+            };
+        }
         // Call with a frame record. `$argbase`: the first argument register. `$this`: the value of `this`.
         macro_rules! call {
             ($a:expr, $b:expr, $argbase:expr, $argc:expr, $this:expr, $next:expr) => {{
@@ -1198,6 +1242,7 @@ impl Vm {
                 };
                 enter!(callee, ni, cctx, $this, undef, $a as i32, pc, $next, fp + $argbase as usize, $argc);
                 pc = 0;
+                jit_at!();
                 continue;
             }};
         }
@@ -2627,7 +2672,8 @@ impl Vm {
                             return M::done(Err(Exit::Fuel));
                         }
                         realm.fuel -= 1;
-                        jump!(true, next, sj!())
+                        jump!(true, next, sj!());
+                        jit_at!();
                     }
                     Op::JmpIf => jump!(Realm::truthy(r!(a!())), next, sbx!()),
                     Op::JmpIfNot => jump!(!Realm::truthy(r!(a!())), next, sbx!()),
