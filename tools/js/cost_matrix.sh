@@ -21,6 +21,8 @@
 # Environment: BARE_TMP (default /data/bare-tmp, else ~/bare-tmp) holds the temp files and `bin/heavy`. JEMALLOC (default
 # /usr/lib/libjemalloc.so.2, else /usr/lib64/libjemalloc.so.2). All rows run inside one `heavy` slot (BARE_HEAVY_SLOTS).
 # `heavy` inside `heavy` takes no second slot, so the caller can wrap this script too.
+# Both trees must come from the same machine: a build from the Mac (the build queue of archMachine) runs about 160,000 instructions less at
+# start, so the script refuses a mix. Set BUILD_MAC=off to build here.
 # BASE_DIR can be the output of `base-build` (the shared build of origin/main).
 set -u
 here=$(dirname "$0")
@@ -87,6 +89,11 @@ base=$(realpath "$1") new=$(realpath "$2")
 mkdir -p "$BARE_TMP/tmp"; tmp=$(mktemp -d "$BARE_TMP/tmp/cost-matrix.XXXXXX") || exit 1
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 grep -Ev '^(#|$)' "$rows" | grep -E -e "${pat:-.}" > "$tmp/rows" || { echo "no row matches '$pat'" >&2; exit 2; }
+from_mac() { readelf -p .comment "$1" 2>/dev/null | grep -c Homebrew; }
+for exe in $(awk '{ for (i = 1; $i ~ /=/; i++); print $i }' "$tmp/rows" | sort -u); do
+  [ "$(from_mac "$base/release/$exe")" = "$(from_mac "$new/release/$exe")" ] ||
+    { echo "$exe: one tree was built on the Mac and the other here. Build both on one machine (BUILD_MAC=off builds here)." >&2; exit 2; }
+done
 echo "$(wc -l < "$tmp/rows") rows, $jobs jobs, limit +$pct% under both allocators" >&2
 start=$(date +%s)
 PCT=$pct FULL=$FULL ${heavy:+"$heavy"} xargs -d '\n' -P "$jobs" -n 1 "$0" --one "$base" "$new" < "$tmp/rows" > "$tmp/raw"
