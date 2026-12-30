@@ -278,8 +278,6 @@ pub struct Pieces<'t> {
     even: bool,
     /// Do all runs of spaces, tabs and newlines give one space of this width?
     simple: bool,
-    /// The tables of a web face that has all of printable ASCII (`web::ascii_tables`), so a word needs no look at the faces.
-    ascii: Option<std::sync::Arc<crate::face_tables::FaceTables>>,
     flow: &'t mut Flow,
     // `&mut`: the iterator changes the `Flow` of its caller, so the next text node sees where this one ended.
 }
@@ -287,13 +285,12 @@ pub struct Pieces<'t> {
 /// Cut the text of a node into pieces.
 pub fn pieces<'t>(text: &'t str, ws: WhiteSpace, transform: Transform, face: Face, flow: &'t mut Flow) -> Pieces<'t> {
     // A built-in face has the width of a space in its table. A web face is out of line.
-    if let Some(chain) = face.chain() {
-        let ascii = if matches!(transform, Transform::None) { crate::web::ascii_tables(chain) } else { None };
-        return Pieces { text, pos: 0, ws, transform, face, table: stops_of(face.built_in()), plain: false, space: face.space(), even: false, simple: false, ascii, flow };
+    if face.chain().is_some() {
+        return Pieces { text, pos: 0, ws, transform, face, table: stops_of(face.built_in()), plain: false, space: face.space(), even: false, simple: false, flow };
     }
     let table = stops_of(face);
     let even = !matches!(transform, Transform::Caps(_));
-    Pieces { text, pos: 0, ws, transform, face, table, plain: matches!(transform, Transform::None), space: (table[b' ' as usize] & !STOP) as Units, even, simple: even && ws.collapse && !ws.newlines, ascii: None, flow }
+    Pieces { text, pos: 0, ws, transform, face, table, plain: matches!(transform, Transform::None), space: (table[b' ' as usize] & !STOP) as Units, even, simple: even && ws.collapse && !ws.newlines, flow }
 }
 
 fn is_space(b: u8) -> bool {
@@ -463,7 +460,7 @@ impl Pieces<'_> {
         let width = match self.transform {
             Transform::None => {
                 let (text, len) = (&self.text[start..], end - start);
-                self.ascii.as_ref().and_then(|t| t.ascii_width(text, len)).unwrap_or_else(|| crate::web::width_in(chain, text, 0..len))
+                crate::web::ascii_width(chain, text, len).unwrap_or_else(|| crate::web::width_in(chain, text, 0..len))
             }
             Transform::Caps(caps) => {
                 let width = caps.width(face, word);
@@ -514,11 +511,7 @@ impl Pieces<'_> {
         }
         let Some(chain) = self.face.chain() else { return width };
         let next = self.text[end..].chars().next().and_then(|c| one(c, self.ws, self.transform, true));
-        let kern = |c| match &self.ascii {
-            Some(t) if matches!(c, ' '..='~') => t.after_space(c),
-            _ => crate::web::after_space(chain, c),
-        };
-        width.saturating_add_signed(next.map_or(0, kern))
+        width.saturating_add_signed(next.map_or(0, |c| crate::web::after_space(chain, c)))
     }
 
     /// The rest of the word from `start`, with a byte at `end` that is not a plain letter. `sum`: the width up to there.

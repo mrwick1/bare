@@ -901,12 +901,13 @@ pub fn kerning(chain: u16, a: char, b: char) -> i32 {
     width(chain, &both) as i32 - width_of(chain, a) as i32 - width_of(chain, b) as i32
 }
 
-/// The tables of the face that draws all of printable ASCII, when one face does and `size-adjust` leaves its widths as they are.
-pub fn ascii_tables(chain: u16) -> Option<Arc<FaceTables>> {
+/// The width of the word at the start of `text`, `len` bytes long, when it is ASCII and one face draws all of printable ASCII, with a
+/// `size-adjust` that leaves its widths as they are: one look at the face for the whole word. `None`: ask `width_in`.
+pub fn ascii_width(chain: u16, text: &str, len: usize) -> Option<Units> {
     with(|r| {
         let n = r.chains.borrow().get(chain as usize).and_then(|ch| r.ascii(ch))?;
         let i = &r.insts.borrow()[n as usize];
-        (i.adjust == 1.0).then(|| i.tables.clone())
+        if i.adjust == 1.0 { i.tables.ascii_width(text, len) } else { None }
     })
     .flatten()
 }
