@@ -104,7 +104,7 @@ struct State {
     /// The elements that have declarations of `motion_sample`, and the time of the last one.
     shown: Vec<NodeId>,
     sampled: f64,
-    /// The time that the script animations see: it stands still within a frame (`motion_time`).
+    /// The time that the transitions and the animations see: it stands still within a task and a frame (`motion_time`).
     time: f64,
     /// A script moved, stopped or dropped an animation since the last sample.
     stale: bool,
@@ -130,6 +130,8 @@ pub(crate) type Key = (u64, u64, (u32, u32), u64, [u64; 3]);
 #[derive(Default)]
 pub(crate) struct MotionState {
     s: RefCell<State>,
+    /// This task or frame asked for the time already (`motion_time`).
+    held: std::cell::Cell<bool>,
     /// The styles that `motion_tracks` works in, for the animations that one cascade starts.
     steps: RefCell<Option<Rc<Styles>>>,
 }
@@ -375,7 +377,7 @@ impl<E: Eng> Dom<E> {
         self.motion.s.borrow_mut().fresh = false;
         let cache = self.computed.cache.borrow();
         let rules = &cache.as_ref().expect("checked").rules;
-        let now = self.now_ms();
+        let now = self.motion_time();
         let old = self.motion.s.borrow_mut().prev.take();
         let doc = self.doc.borrow();
         let mut seen_anims: HashSet<(NodeId, String)> = HashSet::new();
@@ -570,8 +572,10 @@ impl<E: Eng> Dom<E> {
         let start = now + delay_ms.max(0.0);
         let Some(id) = self.motion_new(Live { node, kind: Kind::Transition { name: item.name.clone(), to, from: start_value, part }, start: now + delay_ms, delay_ms, dur_ms, iter: 0, cancelled: false, tracks, way: Way::default(), fill: Fill::default(), paused: None, started: false, done: false }) else { return Ok(()) };
         self.motion.s.borrow_mut().transitions.insert((node, item.name.clone()), id);
-        self.schedule(now, Task::Motion(id, RUN))?;
-        self.schedule(start, Task::Motion(id, START))?;
+        // `now` can be a little before the clock: the events come after the tasks that wait already.
+        let clock = self.now_ms();
+        self.schedule(clock, Task::Motion(id, RUN))?;
+        self.schedule(start.max(clock), Task::Motion(id, START))?;
         self.schedule(now + delay_ms + dur_ms, Task::Motion(id, END))?;
         Ok(())
     }
@@ -582,7 +586,7 @@ impl<E: Eng> Dom<E> {
         // An ignored animation is marked as finished, so that the next cascade does not make its tracks again.
         self.motion.s.borrow_mut().animations.insert((node, a.name.clone()), id);
         let Some(id) = id else { return Ok(()) };
-        self.schedule(now + delay_ms.max(0.0), Task::Motion(id, START))?;
+        self.schedule((now + delay_ms.max(0.0)).max(self.now_ms()), Task::Motion(id, START))?;
         Ok(())
     }
 
@@ -631,6 +635,10 @@ impl<E: Eng> Dom<E> {
         let _caller = crate::force::tag("motion task");
         if self.motion.s.borrow().live.get(&id).is_some_and(|l| matches!(l.kind, Kind::Script(_))) {
             return self.motion_script_end(it, id);
+        }
+        if step == END {
+            // What ends now is over for a sample too.
+            self.motion_time_is(self.now_ms());
         }
         // The element may be gone: the cascade finds it and cancels. That needs a change of the page, and the key says if there was one.
         // With no change the cascade would find nothing, and its sample of the animations would restyle all the animated elements: it is
