@@ -344,6 +344,11 @@ impl Realm {
         if let Some(o) = Realm::obj(v)
             && self.plain_array_iterator(o)
         {
+            if !o.has_flag(crate::object::F_SLOWIDX)
+                && let Some(Some(all)) = o.with_dense(|d| (d.len() == o.len() as usize && !d.contains(&Value::HOLE)).then(|| d.to_vec()))
+            {
+                return Ok(all);
+            }
             let mut out = Vec::with_capacity(o.len() as usize);
             while (out.len() as u32) < o.len() {
                 let i = out.len() as u32;
