@@ -1,9 +1,10 @@
 //! A lazy index of the class names, the attribute names and the tag names, so a query for a rare or an absent name needs no walk of the tree.
 //!
 //! The index maps the key of a name (`Named`) to the elements that may carry it. It holds every element that had the name since the index was made, in
-//! the tree or not, so it needs no hook for a node that joins, leaves or moves. A write of `class`, or of an attribute that the element did not have, only puts the element in a list (`dirty`); the next
-//! look-up reads the names of these elements, and of the nodes that came at the end of the arena since the last one (`seen`). A name that goes is not removed: the caller checks each candidate. A name of more than `MAX` elements is
-//! not kept (`Bucket::Many`), and the caller walks. A page that never walks far for a name pays no memory, and one test of a `None` at a write.
+//! the tree or not, so it needs no hook for a node that joins, leaves or moves. A write of `class`, or of an attribute that the element did not have,
+//! only puts the element in a list (`dirty`); the next look-up reads the names of these elements, and of the nodes that came at the end of the arena
+//! since the last one (`seen`). A name that goes is not removed: the caller checks each candidate. A name of more than `MAX` elements is not kept
+//! (`Bucket::Many`), and the caller walks. A page that never walks far for a name pays no memory, and one test of a `None` at a write.
 
 use super::*;
 
