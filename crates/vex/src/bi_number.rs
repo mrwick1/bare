@@ -216,6 +216,23 @@ fn radix_string(x: f64, radix: u32) -> String {
         return if x > 0.0 { "Infinity".into() } else { "-Infinity".into() };
     }
     let (neg, x) = (x < 0.0, x.abs());
+    if x < 9007199254740992.0 && x.fract() == 0.0 {
+        let (mut n, r) = (x as u64, radix as u64);
+        let (mut buf, mut at) = ([0u8; 65], 65);
+        loop {
+            at -= 1;
+            buf[at] = DIGITS[(n % r) as usize];
+            n /= r;
+            if n == 0 {
+                break;
+            }
+        }
+        if neg {
+            at -= 1;
+            buf[at] = b'-';
+        }
+        return std::str::from_utf8(&buf[at..]).expect("ascii").into();
+    }
     let (mut int, mut frac) = (x.trunc(), x.fract());
     let mut digits: Vec<u8> = Vec::new();
     if int == 0.0 {
@@ -465,6 +482,13 @@ fn trimmed(rt: &mut Realm, v: Value) -> R<String> {
 }
 
 fn parse_int(rt: &mut Realm, _this: Value, args: &[Value]) -> R<Value> {
+    // The text of these numbers starts with all the digits of their integer part.
+    if let Some(x) = arg(args, 0).as_f64()
+        && (x == 0.0 || (1e-6..1e21).contains(&x.abs()))
+        && (args.len() < 2 || args[1].is_undefined() || args[1].as_int() == Some(10))
+    {
+        return Ok(Realm::num(if x == 0.0 { 0.0 } else { x.trunc() }));
+    }
     let t = trimmed(rt, arg(args, 0))?;
     let mut radix = Realm::to_int32(rt.to_number(arg(args, 1))?) as u32;
     let (neg, mut t) = match t.strip_prefix('-') {
