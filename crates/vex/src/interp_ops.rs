@@ -238,6 +238,27 @@ impl Realm {
         }
     }
 
+    /// `o.#name` for a field or a method that `o` has. `None`: `private_get` runs the getter or throws.
+    #[inline(never)]
+    pub(crate) fn private_field(&self, o: Value, name: Value) -> Option<Value> {
+        let (ob, k) = (Realm::obj(o)?, Realm::str_of(name)?);
+        let e = self.shapes.find(ob.shape(&self.shapes), k)?;
+        (e.attrs() & A_ACC == 0).then(|| ob.slot(&self.shapes, e.slot()))
+    }
+
+    /// `o.#name = v` for a field that `o` has. `false`: `private_set` runs the setter or throws.
+    #[inline(never)]
+    pub(crate) fn set_private_field(&self, o: Value, name: Value, v: Value) -> bool {
+        let Some((ob, k)) = Realm::obj(o).zip(Realm::str_of(name)) else { return false };
+        match self.shapes.find(ob.shape(&self.shapes), k) {
+            Some(e) if e.attrs() & (A_ACC | A_W) == A_W => {
+                ob.set_slot(&self.shapes, e.slot(), v);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// `o.#name`.
     pub fn private_get(&mut self, o: Value, name: Value) -> R<Got> {
         let k = Realm::str_of(name).expect("a private name");

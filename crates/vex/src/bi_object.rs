@@ -492,6 +492,10 @@ impl Realm {
         }
         let entries: Vec<_> = self.shapes.entries(o.shape(&self.shapes)).collect();
         for e in entries {
+            // A private field and an internal slot stay writable: they are not properties.
+            if self.is_hidden_key(e.key()) && !e.key().is_symbol() {
+                continue;
+            }
             let at = e.attrs();
             let new = if at & A_ACC != 0 { at & !A_C } else if freeze { at & !(A_W | A_C) } else { at & !A_C };
             if new != at {
@@ -538,7 +542,9 @@ impl Realm {
                 return false;
             }
         }
-        self.shapes.entries(o.shape(&self.shapes)).all(|e| e.attrs() & A_C == 0 && (!frozen || e.attrs() & A_ACC != 0 || e.attrs() & A_W == 0))
+        self.shapes.entries(o.shape(&self.shapes)).all(|e| {
+            e.attrs() & A_C == 0 && (!frozen || e.attrs() & A_ACC != 0 || e.attrs() & A_W == 0) || self.is_hidden_key(e.key()) && !e.key().is_symbol()
+        })
     }
 
     // ---- defining ----

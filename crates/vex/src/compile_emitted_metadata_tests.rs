@@ -21,7 +21,7 @@ fn flags_from_emission_match_the_decoder() {
         assert_eq!(f.code.flags, expected, "{}", f.code.disassemble());
         flags |= expected;
     }
-    assert_eq!(flags, crate::bytecode::CF_ARGS | crate::bytecode::CF_GEN | crate::bytecode::CF_LINK);
+    assert_eq!(flags, crate::bytecode::CF_ARGS | crate::bytecode::CF_GEN | crate::bytecode::CF_LINK | crate::bytecode::CF_REST);
 }
 
 #[test]

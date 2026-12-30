@@ -17,8 +17,9 @@ fn literal_checks_and_compiles_once_per_resident_entry() {
         }
     ").unwrap();
     assert_eq!(vm.global_text("ok"), "true");
+    // The table of the literals answers 19 of the 20.
     assert_eq!(PARSES.get(), 1);
-    assert_eq!(CACHE_HITS.get(), (19, 0));
+    assert_eq!(CACHE_HITS.get(), (0, 0));
 }
 
 #[test]

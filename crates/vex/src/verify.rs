@@ -160,6 +160,9 @@ pub fn verify(code: &Code) -> Result<(), String> {
         if i.op == Op::Lazy {
             return err("Lazy must be the only word of its stub");
         }
+        if i.op == Op::CreateRest && i.b + 1 != code.nparams as u32 {
+            return err("the rest parameter is not the last one");
+        }
         let (gen_op, async_op) = (matches!(i.op, Op::GenInit | Op::Yield | Op::YieldResult | Op::RetGen), matches!(i.op, Op::AsyncInit | Op::Await | Op::RetAsync));
         // An async generator has the ops of both: `Await` for `await`, and the generator ops.
         let gk = code.gen_kind;
