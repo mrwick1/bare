@@ -15,7 +15,7 @@ each `.length` site, also for other objects).
 
 ## Numbers
 
-Machine: archMachine (Ryzen 9 5900HX), shared with other builds. Base 7ea5feb8c. Instructions of the whole load, 1 run each (the runs of this machine are the same to 1 M).
+Machine: archMachine (Ryzen 9 5900HX), shared with other builds. Base 7ea5feb8c. Instructions of the whole load, 3 runs, spread below 1 M.
 
 | Page | before | after |
 |---|---|---|
@@ -31,7 +31,8 @@ Machine: archMachine (Ryzen 9 5900HX), shared with other builds. Base 7ea5feb8c.
 
 The empty page is 50 M.
 
-COSTROWS
+Cost rows against 2a9f7dc50 (`browser_load`, 16 rows): mean change +0.148% (glibc). One row is at the edge: `browser_load rel 10` +0.507% with glibc and +0.474% with jemalloc, so it is not over the rule.
+No row of this set runs array methods over many elements.
 
 ## Checks
 
