@@ -95,7 +95,7 @@ impl<E: Eng> Dom<E> {
         let r = self.layout_areas(it, &s.styles, None);
         self.geometry.probe.set(None);
         let (layout, areas, bars) = r?;
-        Ok(Some(Rc::new(crate::browser_geometry::Lay { layout, areas, bars })))
+        Ok(Some(Rc::new(crate::browser_geometry::Lay { layout, areas, bars, extents: Default::default() })))
     }
 }
 

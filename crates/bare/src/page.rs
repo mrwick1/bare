@@ -1674,7 +1674,7 @@ impl Page {
         let moved = {
             let doc = b.document();
             let doc = doc.borrow();
-            f(&Geo { doc: &doc, styles: &fr.styles, layout: &fr.layout, areas: &fr.areas, window: (size.0 as f32, size.1 as f32), bars: fr.bars }, &mut s)
+            f(&Geo { doc: &doc, styles: &fr.styles, layout: &fr.layout, areas: &fr.areas, window: (size.0 as f32, size.1 as f32), bars: fr.bars, extents: None }, &mut s)
         };
         if moved {
             b.set_scroll(s);

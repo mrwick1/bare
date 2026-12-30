@@ -90,7 +90,7 @@ fn under<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, scope: NodeId, x: f64, y: f6
         d.with_geo(it, |g, s| {
             let (w, h) = g.view();
             let (rx, ry) = (px.round(), py.round());
-            if rx >= 0.0 && ry >= 0.0 && rx < w && ry < h { bare_paint::hit::hits_scrolled(g.doc, g.styles, g.layout, g.areas, s, px, py) } else { Vec::new() }
+            if rx >= 0.0 && ry >= 0.0 && rx < w && ry < h { g.hits(s, px, py) } else { Vec::new() }
         })
     })?;
     s.charge(hits.len() as u64)?;
