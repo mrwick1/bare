@@ -30,6 +30,15 @@ machine.
 | commons.wikimedia.org, one capture | 1,901 to 2,061 M | 1,838 to 1,891 M |
 | github.com/rust-lang/rust, one capture | 6,236 to 6,484 M | 5,967 to 6,253 M |
 
+`wait js` changed while we measured (#1667): a step can now leave a page before its pictures are decoded, so the base got cheaper too. The same runs on the main with that change (18b5daf5f):
+
+| Pages | Before | After |
+|---|---:|---:|
+| Shop page, 5 times | 301 to 394 M, 37 to 46 MB | 54 to 55 M, 21 to 22 MB (about 6x) |
+| Shop page, 5 times, each with a capture | 1,751 M, 63 to 65 MB | 800 to 801 M, 38 to 39 MB |
+| Shop page, 100 times | 7,682 to 8,077 M, 48 to 56 MB, 0.58 to 0.59 s | 937 to 942 M, 24 MB, 0.46 to 0.48 s (8x) |
+| Crawl of 932 pages with one picture each (1 run) | 38,846 M, 44 MB | 5,534 M, 32 MB (7x) |
+
 No cost row loads a picture, so we ran none.
 
 ## Checks
