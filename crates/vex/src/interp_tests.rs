@@ -534,7 +534,7 @@ fn a_get_field_site_goes_from_fresh_to_mono_poly_and_mega() {
 }
 
 #[test]
-fn a_get_field_of_an_inherited_name_makes_a_prototype_entry_and_a_missing_name_makes_none() {
+fn a_get_field_of_an_inherited_name_and_of_a_missing_name_make_a_prototype_entry() {
     let sh = shared();
     let mut vm = vm_with(&sh, getter(&sh, "inherited"));
     let f = vm.function(0);
@@ -553,7 +553,7 @@ fn a_get_field_of_an_inherited_name_makes_a_prototype_entry_and_a_missing_name_m
     for _ in 0..4 {
         assert_eq!(call1(&mut vm, f, o), Value::UNDEFINED);
     }
-    assert_eq!((vm.fb(0).caches[0].state, vm.fb(0).entries(0)), (SEEN, 0));
+    assert_eq!((vm.fb(0).caches[0].state, vm.fb(0).entries(0), vm.fb(0).protos.len()), (MONO, 1, 1));
 }
 
 #[test]
