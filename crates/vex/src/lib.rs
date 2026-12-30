@@ -88,11 +88,15 @@ mod loose_eq_tests;
 #[cfg(test)]
 mod top_lex_tests;
 #[cfg(test)]
+mod array_put_tests;
+#[cfg(test)]
 mod elem_write_tests;
 #[cfg(test)]
 mod made_room_tests;
 #[cfg(test)]
 mod index_name_tests;
+#[cfg(test)]
+mod rare_ops_tests;
 mod bi_text;
 #[cfg(test)]
 mod bi_text_ops_tests;
