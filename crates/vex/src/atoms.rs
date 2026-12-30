@@ -256,14 +256,17 @@ impl Atoms {
 
     /// The atom of the decimal text of `i` when there is one.
     pub(crate) fn find_index(&mut self, i: u32) -> Option<Str> {
-        if let Some(&(n, Some(s))) = self.index.get(i as usize & self.index.len().wrapping_sub(1))
-            && n == i
-        {
-            return Some(s);
-        }
-        let s = self.find(&Chars::One(index_text(i, &mut [0; 10])))?;
+        let s = self.peek_index(i)?;
         self.keep_index(i, s);
         Some(s)
+    }
+
+    /// [`Atoms::find_index`] that does not keep the result.
+    pub(crate) fn peek_index(&self, i: u32) -> Option<Str> {
+        match self.index.get(i as usize & self.index.len().wrapping_sub(1)) {
+            Some(&(n, Some(s))) if n == i => Some(s),
+            _ => self.find(&Chars::One(index_text(i, &mut [0; 10]))),
+        }
     }
 
     /// The atom of the decimal text of `i`.
@@ -278,7 +281,7 @@ impl Atoms {
 
     fn keep_index(&mut self, i: u32, s: Str) {
         let len = self.index.len();
-        if len == 0 || (len < INDEX_MAX && self.index[i as usize & (len - 1)].1.is_some()) {
+        if len == 0 || (len < INDEX_MAX && matches!(self.index[i as usize & (len - 1)], (n, Some(_)) if n != i)) {
             self.index = vec![(0, None); (len * 2).max(64)];
         }
         let at = i as usize & (self.index.len() - 1);

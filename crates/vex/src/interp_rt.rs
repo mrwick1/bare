@@ -1408,12 +1408,7 @@ impl Realm {
 
     /// Look up an index name without creating an atom for a missing property.
     pub(crate) fn find_idx_atom(&self, i: u32) -> Option<Str> {
-        use std::io::Write;
-        let mut bytes = [0; 10];
-        let mut tail = bytes.as_mut_slice();
-        write!(tail, "{i}").expect("a u32 fits in ten digits");
-        let len = 10 - tail.len();
-        self.atoms.find(&Chars::One(&bytes[..len]))
+        self.atoms.peek_index(i)
     }
 
     /// The existing decimal atom for an index, if this shape can have an index name.
