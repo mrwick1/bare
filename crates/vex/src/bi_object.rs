@@ -984,6 +984,16 @@ fn object_assign(rt: &mut Realm, _this: Value, args: &[Value]) -> R<Value> {
     if let Some(o) = Realm::obj(target).filter(|o| o.is_kind(K_PROXY)) {
         return assign_to_proxy(rt, o, &args[1..]);
     }
+    let mut rest = args.get(1..).unwrap_or(&[]);
+    while let [src, more @ ..] = rest
+        && (src.is_undefined() || src.is_null() || Realm::obj(target).zip(Realm::obj(*src)).map_or(Ok(false), |(t, s)| rt.copy_plain(t, s, true))?)
+    {
+        rest = more;
+    }
+    if rest.is_empty() {
+        return Ok(target);
+    }
+    let args = &[&[target], rest].concat()[..];
     let slow = args.iter().skip(1).any(|&s| has_accessor(rt, s)) || {
         // A setter on the target or its prototypes, or a getter on the keys, needs the helper.
         let mut chain = Realm::obj(target);
