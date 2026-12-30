@@ -11,7 +11,7 @@ use crate::bi_object::{Desc, H_SEARCH};
 use crate::bi_symbol::{ITERATOR, SPECIES};
 use crate::builtins::{HIDDEN, NativeFn, arg};
 use crate::interp_rt::{ErrKind, Key, R, Realm};
-use crate::object::{F_ARGS, F_ELEMS_FIXED, F_ELEMS_RO, F_HOST, F_LAZYM, F_LEN_RO, F_NOEXT, F_SLOWIDX, K_PROXY, MAX_DENSE, Obj};
+use crate::object::{F_ARGS, F_ELEMS_FIXED, F_ELEMS_RO, F_HOST, F_LAZYM, F_LEN_RO, F_NOEXT, F_SLOWIDX, K_PROXY, MAX_DENSE, ODD_ELEMS, Obj};
 use crate::string::Str;
 use crate::value::Value;
 
@@ -183,6 +183,9 @@ fn array_create(rt: &mut Realm, n: f64) -> R<Obj> {
 
 /// `CreateDataPropertyOrThrow(a, i, x)` on a fresh array.
 fn put(rt: &mut Realm, a: Obj, i: f64, x: Value) -> R<()> {
+    if a.is_indexed() && !a.has_flag(ODD_ELEMS) && i == f64::from(a.len()) && a.append_dense(&mut rt.heap, x).is_some() {
+        return Ok(());
+    }
     let k = key_at(rt, i);
     if a.is_indexed() {
         return rt.define(a, k, x);
@@ -543,7 +546,7 @@ fn push(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
     if let [v] = args
         && let Some(o) = Realm::obj(this)
         && o.is_indexed()
-        && !o.has_flag(PLAIN | F_ARGS | F_HOST | F_LAZYM)
+        && !o.has_flag(ODD_ELEMS)
         && o.proto(&rt.shapes) == Some(rt.array_proto.cell())
         && rt.clean_array_push_prototypes()
         && let Some(n) = o.append_dense(&mut rt.heap, *v)

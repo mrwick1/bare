@@ -184,11 +184,22 @@ impl Realm {
     /// Call the native `callee` (a loop over tail calls to natives). See [`Outcome`].
     #[inline(never)]
     pub fn call_native(&mut self, callee: Value, this: Value, args: &[Value]) -> R<Outcome> {
-        let Some(id) = self.native_id(callee) else { return Ok(Outcome::Enter { f: callee, this }) };
+        match self.native_id(callee) {
+            Some(id) => self.call_native_id(id, callee, this, args),
+            None => Ok(Outcome::Enter { f: callee, this }),
+        }
+    }
+
+    /// [`Realm::call_native`] when the caller has the index of the native.
+    pub(crate) fn call_native_id(&mut self, id: usize, callee: Value, this: Value, args: &[Value]) -> R<Outcome> {
         let f = self.natives[id].f;
         (self.callee, self.nt) = (callee, Value::UNDEFINED);
-        let home = self.home_realm(callee);
-        let v = self.in_realm(home, |rt| f(rt, this, args))?;
+        let v = if self.cross_realm_enabled() {
+            let home = self.home_realm(callee);
+            self.in_realm(home, |rt| f(rt, this, args))?
+        } else {
+            f(self, this, args)?
+        };
         match self.tail.take() {
             None => Ok(Outcome::Val(v)),
             Some((f2, this2)) if self.native_id(f2).is_some() => {

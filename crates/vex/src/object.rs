@@ -107,6 +107,8 @@ pub const F_HOST: u32 = 1 << 19;
 pub const F_LAZYM: u32 = 1 << 17;
 /// Object header flag: the object has a lazy built-in table with entries left (`lazy.rs`).
 pub const F_LAZYTAB: u32 = 1 << 18;
+/// The flags of an array whose elements a write must not touch directly: they or the length are fixed, or a host or a descriptor answers.
+pub(crate) const ODD_ELEMS: u32 = F_NOEXT | F_SLOWIDX | F_ELEMS_RO | F_ELEMS_FIXED | F_LEN_RO | F_ARGS | F_HOST | F_LAZYM;
 /// Indexed storage with ordinary property semantics for `length`.
 pub const F_ARGS: u32 = 1 << 20;
 /// Object header bits 12 to 16: the kind of the object, one of the `K_*` numbers below. The kinds exclude each other, and an object of no
@@ -1044,6 +1046,19 @@ impl Obj {
         let r = self.elems().filter(|r| !r.sparse() && r.len() as usize <= r.cap())?;
         // SAFETY: a dense record has `cap` initialized values.
         Some(f(unsafe { std::slice::from_raw_parts_mut(r.vals(), r.len() as usize) }))
+    }
+
+    /// Write element `i` of a dense array in its place when there is one (`new`: when there is a hole). False: nothing changed. The caller has
+    /// checked the property rules.
+    #[inline]
+    pub(crate) fn put_dense(self, i: u32, v: Value, new: bool) -> bool {
+        let Some(r) = self.elems() else { return false };
+        let iu = i as usize;
+        if r.sparse() || i >= r.len() || iu >= r.cap() || r.get(iu).is_hole() != new {
+            return false;
+        }
+        r.put(iu, v);
+        true
     }
 
     /// Append to a dense array whose caller has checked the property rules. On a miss the elements and length stay unchanged.
