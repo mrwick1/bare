@@ -82,6 +82,8 @@ mod bigint;
 mod bi_buffer;
 mod bi_typed;
 #[cfg(test)]
+mod loose_eq_tests;
+#[cfg(test)]
 mod top_lex_tests;
 #[cfg(test)]
 mod elem_write_tests;
