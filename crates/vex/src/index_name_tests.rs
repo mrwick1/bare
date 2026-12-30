@@ -49,3 +49,18 @@ fn collections_drop_names_that_nothing_uses() {
     let n = if cfg!(miri) { 400 } else { 40000 };
     check(&format!("let keep = {{ 11: 'k', 4107: 'l' }}, bad = 0; for (let i = 0; i < {n}; i++) {{ let t = {{}}; t[i * 13] = {{ i }}; t[i * 13 + 1] = [i]; if (t[i * 13].i !== i || t[i * 13 + 2] !== undefined || keep[11] !== 'k' || keep[4107] !== 'l' || keep[12] !== undefined) bad++ }} r.push(bad)"), "0");
 }
+
+#[test]
+fn text_keys() {
+    check("let o = { a: 1, 'b c': 2, get g() { return this === o }, 5: 'i' }, ks = Object.keys(o); r.push(ks.map(k => get(o, k))); r.push(get(o, 'zz'), get(o, 'toString') === Object.prototype.toString, get(o, 'constructor') === Object, get(o, '__proto__') === Object.prototype)", "i,1,2,true||true|true|true");
+    check("function f(a, b) {} class C { static s = 1 } r.push(...['name', 'length', 'prototype', 's'].map(k => typeof get(f, k)), ...['name', 'length', 'prototype', 's'].map(k => typeof get(C, k)), typeof get(Object.create(C), 'prototype'), get(Math.max, 'length'), get([1, 2], 'length'), get('abc', 'length'), get(Object.create([1, 2]), 'length'))",
+        "string|number|object|undefined|string|number|object|number|object|2|2|3|2");
+    check("let o = Object.create({ up: 1 }), ks = ['up', 'own', 'un' + 'der' + r.length]; o.own = 2; r.push(ks.map(k => get(o, k))); Object.getPrototypeOf(o).under0 = 3; r.push(ks.map(k => get(o, k))); delete o.own; r.push(ks.map(k => get(o, k)), get(Object.create(null), 'toString'), get(Object.create(new Proxy({}, { get(t, k) { return 'P' + k } })), 'q'))", "1,2,|1,2,3|1,,3||Pq");
+    check("let s = Symbol('s'), o = { [s]: 1, undefined: 'u', null: 'n', true: 't', '1.5': 'f' }; r.push(get(o, s), get(o, undefined), get(o, null), get(o, true), get(o, 1.5), get(o, { toString() { return 'null' } }), get(o, Symbol.iterator))", "1|u|n|t|f|n|");
+}
+
+#[test]
+fn sums_as_keys() {
+    check("let a = [10, 20, 30], o = { 3: 'n', x1: 'x', '1x': 'y', 2147483648: 'big', 1.5: 'h' }, i = 1, m = 2147483647; r.push(a[i + 1], a[i + 5], o[i + 2], o['x' + i], o[i + 'x'], o[m + i], o[i + .5], a[i + -1], a[-1 + i], o[i + 2n === 0 ? 0 : 3])".replace("o[i + 2n === 0 ? 0 : 3]", "o[1n + 2n]").as_str(), "30||n|x|y|big|h|10|10|n");
+    check("let a = []; for (let i = 0; i < 20; i++) a[i + 1] = i; let s = 0; for (let i = 0; i < 20; i++) s += a[i + 1]; r.push(s, a.length, a[0]); let c = { valueOf() { return 2 } }; r.push(a[c + 1])", "190|21||2");
+}

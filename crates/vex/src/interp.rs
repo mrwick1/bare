@@ -186,7 +186,7 @@ impl Mode for Cold {
 /// The ops that the cold function runs: the arms of the cold `match` of `Vm::exec`. The hot `match` has no arm for them but this one.
 macro_rules! cold_ops {
     () => {
-        Op::LoadThisS | Op::TypeofGlobal | Op::TypeofName | Op::GetName | Op::SetName | Op::DeleteGlobal | Op::Delete | Op::Exp | Op::ThrowConst | Op::DeclGlobal |
+        Op::LoadThisS | Op::TypeofGlobal | Op::TypeofName | Op::GetName | Op::SetName | Op::DeleteGlobal | Op::Delete | Op::Exp | Op::DeclGlobal |
         Op::DeclEval | Op::InitEval | Op::InitEvalScope | Op::ScopeGet | Op::ScopeSet | Op::ScopeObject | Op::FindScope | Op::EvalCall |
         Op::CheckLex | Op::DeclLex | Op::DeclLexC | Op::CreateRest | Op::Lazy | Op::NewDataLit | Op::NewRegExp | Op::LoadBigInt | Op::GetTemplate |
         Op::ArraySpread | Op::ArrayHole | Op::CallSpread | Op::NewSpread | Op::CopyProps | Op::ObjRest | Op::SetProto |
@@ -195,7 +195,7 @@ macro_rules! cold_ops {
         Op::DefPrivate | Op::DefPrivateMethod | Op::DefPrivateAccessor | Op::GetSuper | Op::GetSuperElem | Op::GetSuperElemRef | Op::SetSuper |
         Op::SetSuperElem | Op::InitSuperFields | Op::ThrowSuperDelete | Op::CallSuper | Op::CallSuperSpread | Op::RetDerived | Op::GenInit | Op::Yield | Op::YieldResult | Op::RetGen | Op::IterOpen | Op::IterClose | Op::ForInNext | Op::YieldStarStep | Op::YieldOpen | Op::AsyncInit | Op::Await | Op::RetAsync |
         Op::AIterOpen | Op::AIterNext | Op::AIterUnpack | Op::AYsUnpack | Op::AIterClose | Op::AIterCloseT | Op::AIterCheck | Op::AYsCall |
-        Op::AddKey
+        Op::ThrowConst
     };
 }
 
@@ -2757,6 +2757,12 @@ impl Vm {
                     Op::CreateArgs => {
                         std::hint::cold_path();
                         r!(a!()) = record(stack, fp, 9);
+                        pc = next;
+                    }
+                    Op::AddKey => {
+                        // Not a number: the loop of the rare ops makes the text.
+                        let Some(n) = r!(b!()).as_int().zip(r!(c!()).as_int()).and_then(|(i, j)| i.checked_add(j)) else { run_cold!() };
+                        r!(a!()) = Value::int(n);
                         pc = next;
                     }
                     cold_ops!() => run_cold!(),

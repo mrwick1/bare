@@ -51,7 +51,7 @@ use crate::interp::LazyCompile;
 use crate::reenter::Machine;
 use crate::builtins::{Hint, Native};
 use crate::object::K_PROXY;
-use crate::object::{Ctx, F_ARGS, F_CLASS, F_ELEMS_FIXED, F_ELEMS_RO, F_HOST, F_LAZY, F_LAZYM, F_LEN_RO, F_NATIVE, F_NOEXT, F_PROTO, F_SLOWIDX, K_WRAP, ODD_ELEMS, Obj};
+use crate::object::{Ctx, F_ARGS, F_CLASS, F_ELEMS_FIXED, F_ELEMS_RO, F_HOST, F_LAZY, F_LAZYM, F_LAZYTAB, F_LEN_RO, F_NATIVE, F_NOEXT, F_PROTO, F_SLOWIDX, K_WRAP, ODD_ELEMS, Obj};
 use crate::shapes::{A_ACC, A_C, A_E, A_W, Entry, ShapeId, Shapes};
 use crate::string::{Chars, Str};
 use crate::value::{Kind, Value};
@@ -1548,10 +1548,11 @@ impl Realm {
         o.proto(&self.shapes).and_then(|p| Realm::obj(Value::pointer(Kind::Object, p)))
     }
 
-    /// `o[key]` with an integer key, of a typed array or of a plain object with no getter on the way. None: the caller takes all the steps.
+    /// `o[key]` of a typed array or of a plain object with no getter on the way. The key is an integer, or an atom that is no index. None:
+    /// the caller takes all the steps.
     #[inline(never)]
     pub(crate) fn quick_element(&mut self, o: Value, key: Value) -> R<Option<Value>> {
-        let Some((mut o, i)) = element_of(o, key) else { return Ok(None) };
+        let Some((mut o, i)) = element_of(o, key) else { return Ok(self.quick_name(o, key)) };
         if o.is_kind(crate::object::K_TYPED) && !o.has_flag(F_HOST) {
             return Ok(Some(self.typed_get(o, i as usize)?.unwrap_or(Value::UNDEFINED)));
         }
@@ -1567,6 +1568,22 @@ impl Realm {
             o = p;
         }
         Ok(None)
+    }
+
+    fn quick_name(&self, o: Value, key: Value) -> Option<Value> {
+        let k = Realm::str_of(key).filter(|k| k.is_atom() && !matches!(k.chars(), Some(Chars::One([b'0'..=b'9', ..]))))?;
+        let k = if k.is_shared() { self.atoms.adopt(k) } else { k };
+        let mut o = Realm::obj(o)?;
+        while o.has_only_named() && !o.has_flag(F_LAZYTAB) {
+            if let Some(e) = self.shapes.find(o.shape(&self.shapes), k) {
+                return (e.attrs() & A_ACC == 0).then(|| o.slot(&self.shapes, e.slot()));
+            }
+            match self.proto_of(o) {
+                Some(p) => o = p,
+                None => return Some(Value::UNDEFINED),
+            }
+        }
+        None
     }
 
     /// `o[key] = v` that no script and no prototype can see: a new element of a plain array (a hole, or the next one), an element of a
