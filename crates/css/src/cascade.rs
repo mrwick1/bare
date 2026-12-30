@@ -2060,7 +2060,7 @@ impl RuleSet {
     #[inline(never)]
     fn walk<const WANT: bool, const PENDING: bool, const TRACK: bool>(&self, doc: &Document, want: Option<NodeId>, keep: bool) -> Styles {
         let mut way = Way { want, path: Vec::new(), sorted: Vec::new(), on: false, at: 0 };
-        let mut styles = Styles { styles: vec![ComputedStyle::initial()], of_node: vec![NONE; doc.len()], calcs: Vec::new(), grids: Vec::new(), customs: var::Sets::default(), spaced: false, wrapping: false, contents: false, used: 0, kept: None, partial: false, generated: HashMap::default(), pseudo_nodes: RefCell::default(), letters: RefCell::default() };
+        let mut styles = Styles { styles: vec![ComputedStyle::initial()], of_node: vec![NONE; doc.len()], calcs: Vec::new(), grids: Vec::new(), customs: var::Sets::default(), spaced: false, wrapping: false, contents: false, texts: 0, used: 0, kept: None, partial: false, generated: HashMap::default(), pseudo_nodes: RefCell::default(), letters: RefCell::default() };
         // Style 0 is the starting style. It is the parent style of the `html` element.
         let mut cx = Cx { doc, el: Cell::default(), view: self.view(), boxed: Cell::new(false), root_font_size: 16.0, layer_order: self.layer_order(), declared: &self.side, inline: RefCell::default(), computed: RefCell::default(), grids: RefCell::default(), customs: RefCell::new(self.sets()), merges: RefCell::default(), zoom: std::cell::Cell::new((1.0, 1.0)), flow: Cell::default(), font: Cell::default(), own: Cell::default() };
         let style_atom = doc.find_atom("style");
@@ -2838,6 +2838,7 @@ impl RuleSet {
             styles.wrapping |= matches!(style.get(Property::OverflowWrap), Value::Keyword(Keyword::Anywhere | Keyword::BreakWord))
                 || style.get(Property::WordBreak) == Value::Keyword(Keyword::BreakAll);
             styles.used |= style.2;
+            styles.texts |= crate::generated::reads(&style);
             styles.styles.push(style);
             memo.by_hash.entry(hash).or_default().push(id);
             id
@@ -3867,6 +3868,8 @@ pub struct Styles {
     wrapping: bool,
     /// Does any style have `display: contents`? Layout walks past such elements only then (`boxes.rs`, `Tree::box_next`).
     contents: bool,
+    /// What the `content` values of all the styles read (`generated::ASKS`, `generated::ATTRS`).
+    texts: u8,
     /// The groups (`rare::groups`) of all the styles.
     used: u32,
     /// The cache of the cascade, for `RuleSet::restyle`. Only `RuleSet::compute_kept` keeps it.
@@ -3922,7 +3925,7 @@ impl StyleChain {
     /// No element has a style yet. It is the size of `doc`: the document must not change while the chain is used.
     pub fn new(rules: &RuleSet, doc: &Document) -> StyleChain {
         let kept = StyleKeep { memo: Memo::default(), calcs: HashMap::default(), grids: grid::Kept::default(), merges: Merges::default(), parts: Parts::default(), rem: 16.0, base: 1, has: crate::has_answers::Answers::lost() };
-        let styles = Styles { styles: vec![ComputedStyle::initial()], of_node: vec![NONE; doc.len()], calcs: Vec::new(), grids: Vec::new(), customs: rules.sets(), spaced: false, wrapping: false, contents: false, used: 0, kept: Some(Box::new(kept)), partial: true, generated: HashMap::default(), pseudo_nodes: RefCell::default(), letters: RefCell::default() };
+        let styles = Styles { styles: vec![ComputedStyle::initial()], of_node: vec![NONE; doc.len()], calcs: Vec::new(), grids: Vec::new(), customs: rules.sets(), spaced: false, wrapping: false, contents: false, texts: 0, used: 0, kept: Some(Box::new(kept)), partial: true, generated: HashMap::default(), pseudo_nodes: RefCell::default(), letters: RefCell::default() };
         StyleChain {
             styles: Rc::new(styles),
             filter: AncestorFilter::new(rules.tracks()),
@@ -3959,7 +3962,7 @@ impl StyleMap {
     /// The copy as styles, to read the text of a value. Only the values of the elements are in it.
     #[cold]
     pub fn into_styles(self) -> Styles {
-        Styles { styles: self.styles, of_node: self.of_node, calcs: self.calcs, grids: self.grids, customs: var::Sets::default(), spaced: false, wrapping: false, contents: false, used: !0, kept: None, partial: true, generated: HashMap::default(), pseudo_nodes: RefCell::default(), letters: RefCell::default() }
+        Styles { styles: self.styles, of_node: self.of_node, calcs: self.calcs, grids: self.grids, customs: var::Sets::default(), spaced: false, wrapping: false, contents: false, texts: !0, used: !0, kept: None, partial: true, generated: HashMap::default(), pseudo_nodes: RefCell::default(), letters: RefCell::default() }
     }
 
     /// The pixels and the percent of a `Length::Calc`.
@@ -3999,6 +4002,7 @@ impl Styles {
             spaced: self.spaced,
             wrapping: self.wrapping,
             contents: self.contents,
+            texts: self.texts,
             used: self.used,
             kept: None,
             partial: self.partial,
@@ -4046,6 +4050,11 @@ impl Styles {
 
     pub fn spaced(&self) -> bool {
         self.spaced
+    }
+
+    /// What the `content` values of all the styles read (`generated::ASKS`, `generated::ATTRS`).
+    pub(crate) fn texts(&self) -> u8 {
+        self.texts
     }
 
     pub fn contents(&self) -> bool {
