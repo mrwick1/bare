@@ -52,9 +52,12 @@ mod pseudo_tests;
 mod pixels_file_tests;
 #[cfg(test)]
 mod pixels_mark_tests;
+mod classes;
 mod ids;
 #[cfg(test)]
 mod ids_tests;
+#[cfg(test)]
+mod find_atom_tests;
 mod reclaim;
 pub use reclaim::Free;
 mod slots;
@@ -539,6 +542,10 @@ pub struct Document {
     // The index of the `id` attributes, made at the first look-up in a large document. See `find_id`.
     id_asks: Cell<u8>,
     // The look-ups of an id that walked because the index was not made yet. See `find_id`.
+    classes: RefCell<Option<Box<classes::ClassIndex>>>,
+    // The index of the class names, made when the queries for a class walked far. See `class_candidates`.
+    class_walks: Cell<usize>,
+    // The nodes that queries for a class walked while there is no index.
     cuts: u32,
     // The parser cuts that are open (`parse_cut` less `parse_close`): the links are not whole while one is open, so `find_id` does not answer.
     poison: bool,
@@ -1031,10 +1038,18 @@ struct Names {
 }
 
 const RECENT: usize = 512;
+const ABSENT: u8 = 0x80;
+
+/// The slot of a name of 8 bytes or less in `Names::recent`.
+#[inline(always)]
+fn slot_of(key: u64, len: usize) -> usize {
+    ((key ^ len as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55) as usize
+}
 
 #[derive(Clone, Copy)]
 struct Recent {
-    /// The bytes of the name (`pack`), and its length. A slot that was never used has a length that no name has.
+    /// The bytes of the name (`pack`), and its length. A slot that was never used has a length that no name has. `ABSENT` in the length: the
+    /// table does not have the name. `intern` does not take such a slot: it adds the name and writes the slot again.
     key: u64,
     len: u8,
     atom: u32,
@@ -1069,13 +1084,37 @@ impl Names {
             return self.intern_slow(name);
         }
         let key = pack(b);
-        let at = ((key ^ b.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55) as usize;
+        let at = slot_of(key, b.len());
         let slot = self.recent[at];
         if slot.key == key && slot.len as usize == b.len() {
             return slot.atom;
         }
         let atom = self.intern_slow(name);
         self.recent[at] = Recent { key, len: b.len() as u8, atom };
+        atom
+    }
+
+    /// The atom of a name, if the table has it. It does not add the name.
+    #[inline]
+    fn find(&mut self, name: &str) -> Option<u32> {
+        let b = name.as_bytes();
+        if b.len() > 8 {
+            return self.atoms.get(name).copied();
+        }
+        let key = pack(b);
+        let slot = self.recent[slot_of(key, b.len())];
+        if slot.key == key && (slot.len & !ABSENT) as usize == b.len() {
+            return (slot.len & ABSENT == 0).then_some(slot.atom);
+        }
+        self.find_slow(name, key)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn find_slow(&mut self, name: &str, key: u64) -> Option<u32> {
+        let atom = self.atoms.get(name).copied();
+        let len = name.len() as u8 | if atom.is_none() { ABSENT } else { 0 };
+        self.recent[slot_of(key, name.len())] = Recent { key, len, atom: atom.unwrap_or(0) };
         atom
     }
 
@@ -1315,6 +1354,8 @@ impl Document {
             list_mark: 0,
             ids: RefCell::new(None),
             id_asks: Cell::new(0),
+            classes: Default::default(),
+            class_walks: Cell::new(0),
             cuts: 0,
             poison: false,
         };
@@ -2273,8 +2314,9 @@ impl Document {
     }
 
     /// The atom for a name, if the document has it. It does not add the name.
+    #[inline]
     pub fn find_atom(&self, name: &str) -> Option<Atom> {
-        let atom = self.names.with(|n| n.atoms.get(name).copied())?;
+        let atom = self.names.with(|n| n.find(name))?;
         self.uses(atom).then_some(Atom(atom))
     }
 
@@ -2865,6 +2907,7 @@ impl Document {
         self.class_sets.get_mut().remove(&el.index());
         if name == Atom::CLASS {
             self.class_cache.get_mut().forget(el.index());
+            self.class_added(el);
         }
         // An empty list can start after the end (see `attrs`): it begins again at the end.
         let (start, len) = if attrs.len == 0 { (self.attrs.len(), 0) } else { (attrs.start as usize, attrs.len as usize) };

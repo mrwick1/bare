@@ -242,6 +242,7 @@ impl Document {
         let mut gone = |k: u32| dead_memo(nodes, &mut memo, k);
         self.foreign.retain(|&k, _| !gone(k));
         ids::retain(self.ids.get_mut(), &mut gone);
+        classes::retain(self.classes.get_mut(), &mut gone);
         self.class_sets.get_mut().retain(|&k, _| !gone(k as u32));
         self.template_content.retain(|&k, _| !gone(k));
         self.shadow_of.retain(|&k, _| !gone(k));
