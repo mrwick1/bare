@@ -79,3 +79,10 @@ fn a_large_object_does_not_make_the_others_wide() {
     let (none, some) = (bytes("false"), bytes("i % 100 == 0"));
     assert!(some < none + 10 * 1_000, "{none} bytes with none, {some} with ten large objects");
 }
+
+/// `this` of a sloppy function: an object as it is, the global object for none, one wrapper for each call.
+#[test]
+fn the_receiver_of_a_sloppy_function() {
+    check("function f() { return this } function g() { return this === this } var self = f(); let o = {}; r.push(f.call(o) === o, f.call(null) === self, typeof f.call(5), f.call('x') instanceof String, g.call(1), f.call(5) === f.call(5), typeof f.call(Symbol()), f.call(f) === f, (function () { return () => this }).call(7)().constructor === Number)", "true|true|object|true|true|false|object|true|true");
+    check("function P(i) { this.a = i; this.b = this.a + 1 } P.prototype.sum = function () { return this.a + this.b }; let s = 0; for (let i = 0; i < 50; i++) s += new P(i).sum(); Number.prototype.twice = function () { return this * 2 }; for (let i = 0; i < 9; i++) s += i.twice(); r.push(s)", "2572");
+}

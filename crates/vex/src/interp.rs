@@ -186,7 +186,7 @@ impl Mode for Cold {
 /// The ops that the cold function runs: the arms of the cold `match` of `Vm::exec`. The hot `match` has no arm for them but this one.
 macro_rules! cold_ops {
     () => {
-        Op::LoadThisS | Op::TypeofGlobal | Op::TypeofName | Op::GetName | Op::SetName | Op::DeleteGlobal | Op::Delete | Op::Exp | Op::ThrowConst | Op::DeclGlobal |
+        Op::TypeofGlobal | Op::TypeofName | Op::GetName | Op::SetName | Op::DeleteGlobal | Op::Delete | Op::Exp | Op::ThrowConst | Op::DeclGlobal |
         Op::DeclEval | Op::InitEval | Op::InitEvalScope | Op::ScopeGet | Op::ScopeSet | Op::ScopeObject | Op::FindScope | Op::EvalCall |
         Op::CheckLex | Op::DeclLex | Op::DeclLexC | Op::CreateRest | Op::Lazy | Op::NewDataLit | Op::NewRegExp | Op::LoadBigInt | Op::GetTemplate |
         Op::ArraySpread | Op::ArrayHole | Op::CallSpread | Op::NewSpread | Op::CopyProps | Op::ObjRest | Op::SetProto |
@@ -2139,6 +2139,15 @@ impl Vm {
                     }
                     Op::LoadThis => {
                         r!(a!()) = record(stack, fp, 1);
+                        pc = next;
+                    }
+                    Op::LoadThisS => {
+                        // Not an object: the loop of the rare ops finds the global object, or makes the wrapper.
+                        let t = record(stack, fp, 1);
+                        if Realm::obj(t).is_none() {
+                            run_cold!()
+                        }
+                        r!(a!()) = t;
                         pc = next;
                     }
                     Op::LoadHole => {
