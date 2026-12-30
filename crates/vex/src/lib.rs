@@ -18,6 +18,9 @@ mod error_stack;
 mod census;
 #[cfg(test)]
 mod global_let_tests;
+mod copy_plan;
+#[cfg(test)]
+mod copy_plan_tests;
 pub mod value;
 #[allow(unsafe_code)]
 pub mod cell;
@@ -79,6 +82,8 @@ mod bigint;
 mod bi_buffer;
 mod bi_typed;
 mod bi_text;
+#[cfg(test)]
+mod bi_text_ops_tests;
 mod bi_json;
 mod bi_date;
 pub use bi_date::{is_zone, set_zone};

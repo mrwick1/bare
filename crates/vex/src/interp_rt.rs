@@ -414,6 +414,8 @@ pub struct Realm {
     pub(crate) consts: Vec<Value>,
     /// The index in `consts` of [`Realm::nothing`] (0: not made yet).
     nothing: usize,
+    /// How copies between plain objects go (`copy_plan.rs`).
+    pub(crate) plans: crate::copy_plan::Plans,
     /// The entry for the `length` of the last list of the host that an array iterator read: the shape of the list, where the getter is, and
     /// the getter when it is the one of the host (else `undefined`), so that the host can answer with no call. The slot can get another getter
     /// with no change of the epoch, so each use compares the two.
@@ -810,6 +812,7 @@ impl Realm {
             tnames,
             consts,
             nothing: 0,
+            plans: Default::default(),
             list_len: None,
             pins,
             cur: (0, 0, 0),
@@ -1467,7 +1470,7 @@ impl Realm {
         if let (Some(a), Some(b)) = (Realm::str_of(x), Realm::str_of(y)) {
             let (a, b) = (self.flat(a), self.flat(b));
             let (ca, cb) = (a.chars().expect("flat"), b.chars().expect("flat"));
-            return Ok(Some(ca.units().cmp(cb.units())));
+            return Ok(Some(ca.order(&cb)));
         }
         if let Some(a) = Realm::big_of(x) {
             return self.bigint_order(a, y);
