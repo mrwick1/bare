@@ -1,4 +1,4 @@
-//! An `expect js` check runs at most every 100 ms. A page with queued work made the retry loop try again at once: Teams ran 127,834
+//! The runs of an `expect js` check get further apart, up to 100 ms. A page with queued work made the retry loop try again at once: Teams ran 127,834
 //! checks in 600 s, and each one compiled a new script.
 
 mod common;
@@ -20,7 +20,7 @@ fn a_busy_page_does_not_make_the_js_check_run_in_a_tight_loop() {
         .spawn(move || {
             let vars = HashMap::from([("ORIGIN".to_string(), origin)]);
             // The first check counts its own runs in the page; the second step reads the count.
-            let steps = parse("open ${ORIGIN}/\nexpect js \"(window.n = (window.n || 0) + 1) && (window.__t ||= Date.now()) && Date.now() - window.__t > 1000\"\nexpect js \"window.n <= 15\"", &vars).unwrap();
+            let steps = parse("open ${ORIGIN}/\nexpect js \"(window.n = (window.n || 0) + 1) && (window.__t ||= Date.now()) && Date.now() - window.__t > 1000\"\nexpect js \"window.n <= 60\"", &vars).unwrap();
             let opt = Options { size: (800, 600), timeout: Duration::from_secs(10), out: None, window: false, progress: false };
             let mut red = Redactor::default();
             let rep = run(&steps, &opt, &mut red);

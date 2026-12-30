@@ -160,13 +160,13 @@ fn a_picture_loads_from_a_file_page_and_only_from_one() {
     let http_doc = bare_url::Url::parse("http://example.com/").unwrap();
     let used = std::sync::Arc::new(AtomicUsize::new(0));
     let mut client = bare_net::http::Client::new();
-    let got = crate::images::load(&mut client, &url, None, &used, Some(&file_doc)).expect("a picture");
+    let got = crate::images::load(&mut client, &url, None, &used, Some(&file_doc), false).expect("a picture");
     assert_eq!((got.0, got.1), (3, 2));
-    assert!(crate::images::load(&mut client, &url, None, &used, Some(&http_doc)).is_none());
-    assert!(crate::images::load(&mut client, &url, None, &used, None).is_none());
+    assert!(crate::images::load(&mut client, &url, None, &used, Some(&http_doc), false).is_none());
+    assert!(crate::images::load(&mut client, &url, None, &used, None, false).is_none());
     // A file outside the root does not load.
     let out = "file:///etc/hostname".to_string();
-    assert!(crate::images::load(&mut client, &out, None, &used, Some(&file_doc)).is_none());
+    assert!(crate::images::load(&mut client, &out, None, &used, Some(&file_doc), false).is_none());
     assert!(!was_read("hostname"));
 }
 

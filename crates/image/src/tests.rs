@@ -202,8 +202,8 @@ fn a_gif_gives_its_size_and_the_colors_of_its_first_frame() {
     let i = decode(GIF).unwrap();
     assert_eq!((i.width, i.height, i.pixels.len()), (20, 10, 200));
     assert!(near(i.pixels[0], (255, 255, 0)) && near(i.pixels[199], (255, 255, 0)), "{:08x}", i.pixels[0]);
-    // A header alone has the size, but no picture.
-    assert_eq!(size(b"GIF89a\x01\0\x01\0"), Ok((1, 1)));
+    // A header alone has no picture.
+    assert_eq!(size(b"GIF89a\x01\0\x01\0"), Err(Error::Corrupt));
     assert_eq!(decode(b"GIF89a\x01\0\x01\0").err(), Some(Error::Corrupt));
 }
 
