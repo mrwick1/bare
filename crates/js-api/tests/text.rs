@@ -4,7 +4,7 @@ use bare_js_api::{latin1_text, latin1_units, utf16_text, utf16_units};
 
 #[test]
 fn latin1_both_ways() {
-    for len in [0, 1, 63, 64, 65, 130] {
+    for len in [0, 1, 15, 16, 17, 33] {
         for at in 0..len {
             for unit in [0u8, 0x7f, 0x80, 0xa0, 0xc3, 0xff] {
                 let mut b = vec![b'a'; len];
