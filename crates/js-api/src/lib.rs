@@ -119,7 +119,9 @@
 pub mod clone;
 #[cfg(feature = "suite")]
 pub mod suite;
+mod text;
 pub use clone::{CloneHost, CloneIn, CloneLimits, CloneOpts, Cloned, Moved, Refused};
+pub use text::{latin1_text, latin1_units, utf16_text, utf16_units};
 
 use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
@@ -392,19 +394,6 @@ pub enum Str<'a> {
     Utf16(&'a [u16]),
 }
 
-/// The text of Latin-1 units. Most of it is ASCII, which is the same in UTF-8 and is copied in groups.
-pub fn latin1_text(b: &[u8]) -> String {
-    let mut out = Vec::with_capacity(b.len());
-    for c in b.chunks(128) {
-        if c.is_ascii() {
-            out.extend_from_slice(c);
-        } else {
-            c.iter().for_each(|&u| if u < 0x80 { out.push(u) } else { out.extend([0xc0 | u >> 6, 0x80 | u & 0x3f]) });
-        }
-    }
-    String::from_utf8(out).expect("each unit is one character")
-}
-
 impl Str<'_> {
     /// The length in UTF-16 code units.
     pub fn len(&self) -> usize {
@@ -422,14 +411,7 @@ impl Str<'_> {
     pub fn to_string_lossy(&self) -> String {
         match self {
             Str::Latin1(b) => latin1_text(b),
-            Str::Utf16(u) => {
-                // An explicit loop with the room set at the start: `from_utf16_lossy` starts with half the room and grows.
-                let mut out = String::with_capacity(u.len().max(8));
-                for r in char::decode_utf16(u.iter().copied()) {
-                    out.push(r.unwrap_or('\u{FFFD}'));
-                }
-                out
-            }
+            Str::Utf16(u) => utf16_text(u).unwrap_or_else(|| String::from_utf16_lossy(u)),
         }
     }
 }

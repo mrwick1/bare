@@ -299,7 +299,7 @@ impl<E: Eng> Dom<E> {
         let len = text.len();
         let t = match text {
             bare_js_api::Str::Latin1(b) => bare_js_api::latin1_text(b),
-            bare_js_api::Str::Utf16(u) => String::from_utf16(u).map_err(|_| Fault::Unsupported("lone surrogate in a DOM string (the native document is UTF-8)"))?,
+            bare_js_api::Str::Utf16(u) => bare_js_api::utf16_text(u).ok_or(Fault::Unsupported("lone surrogate in a DOM string (the native document is UTF-8)"))?,
         };
         Ok((t, len))
     }
