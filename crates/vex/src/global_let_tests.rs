@@ -19,6 +19,12 @@ fn reads_and_writes_from_another_script_see_one_binding() {
 }
 
 #[test]
+fn a_read_of_a_const_does_not_open_it_to_a_write_of_the_same_function() {
+    let host = "var r = '', n = 0; function rw() { let a = v; try { v = 5; n++ } catch (e) { a += e.name } try { v += 1; n++ } catch (e) { a += 'x' } return a + v }";
+    check(host, "const v = 1; for (var i = 0; i < 5; i++) r += rw() + ' '; r += n + v", &format!("{}1", "1TypeErrorx1 ".repeat(5)));
+}
+
+#[test]
 fn the_dead_zone_makes_no_entry() {
     check(HOST, "for (var i = 0; i < 4; i++) r += safe(rd) + safe(wr, 1) + safe(ty) + ' '; let v = 7; r += [rd(), rd(), rd(), v]", &format!("{}7,7,7,7", "ReferenceErrorReferenceErrorReferenceError ".repeat(4)));
 }
