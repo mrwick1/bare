@@ -320,7 +320,7 @@ pub fn mix(name: &str, a: &str, b: &str, wa: f64, wb: f64) -> Option<String> {
                 *n = n.round();
             }
             // An easing that goes past the ends does not make a size that is not valid.
-            if *n < 0.0 && ["width", "height", "padding", "border", "outline-width", "font-size", "line-height", "flex", "gap", "column", "row-gap", "opacity", "perspective"].iter().any(|k| name.contains(k)) {
+            if *n < 0.0 && ["width", "height", "padding", "border", "outline-width", "font-size", "line-height", "flex", "gap", "column", "row-gap", "opacity", "perspective", "grid-template"].iter().any(|k| name.contains(k)) {
                 *n = 0.0;
             }
         }
