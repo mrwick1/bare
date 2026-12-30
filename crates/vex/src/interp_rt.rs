@@ -414,8 +414,9 @@ pub struct Realm {
     pub(crate) consts: Vec<Value>,
     /// The index in `consts` of [`Realm::nothing`] (0: not made yet).
     nothing: usize,
-    /// The entry for the `length` of the last list of the host that an array iterator read: the shape of the list, and where the getter is.
-    list_len: Option<(u32, ProtoHit)>,
+    /// The entry for the `length` of the last list of the host that an array iterator read: the shape of the list, where the getter is, and
+    /// whether the getter is the one of the host, so that the host can answer with no call.
+    list_len: Option<(u32, ProtoHit, bool)>,
     /// Shapes that no object may have yet.
     pub(crate) pins: Vec<ShapeId>,
     /// The top frame when a collection runs: code index, frame pointer, `pc` of the safepoint.
@@ -2120,23 +2121,36 @@ impl Realm {
         if !o.has_flag(F_HOST) || self.hs_first(o) || !self.shapes.cacheable(id) {
             return self.get_prop(o.value(), Key::Name(name));
         }
-        if self.list_len.is_none_or(|(key, h)| key != id.raw() || h.epoch & !ACC != self.shapes.proto_epoch()) {
-            let v = self.get_prop(o.value(), Key::Name(name))?;
-            // The read can run script, so the shape is read again.
-            let id = o.shape(&self.shapes);
-            self.list_len = if self.shapes.cacheable(id) && self.shapes.find(id, name).is_none() {
-                self.proto_target(self.proto_of(o), name, false).filter(|h| self.nothing == 0 || h.holder != self.nothing()).map(|h| (id.raw(), h))
-            } else {
-                None
+        if let Some((key, h, host)) = self.list_len
+            && key == id.raw()
+            && h.epoch & !ACC == self.shapes.proto_epoch()
+        {
+            if host && let Some(n) = self.hs_len(o)? {
+                return Ok(Realm::num(n));
+            }
+            // SAFETY: the epoch is current, so no object changed and no collection ran since `loc` was made for `holder`.
+            return match h.got(unsafe { h.holder.read_loc(h.loc) }) {
+                Got::Val(v) => Ok(v),
+                Got::Get(g) => self.call_function(g, o.value(), &[]),
             };
-            return Ok(v);
         }
-        let (_, h) = self.list_len.expect("checked");
-        // SAFETY: the epoch is current, so no object changed and no collection ran since `loc` was made for `holder`.
-        match h.got(unsafe { h.holder.read_loc(h.loc) }) {
-            Got::Val(v) => Ok(v),
-            Got::Get(g) => self.call_function(g, o.value(), &[]),
+        let v = self.get_prop(o.value(), Key::Name(name))?;
+        // The read can run script, so the shape is read again.
+        let id = o.shape(&self.shapes);
+        self.list_len = None;
+        if self.shapes.cacheable(id)
+            && self.shapes.find(id, name).is_none()
+            && let Some(h) = self.proto_target(self.proto_of(o), name, false)
+            && (self.nothing == 0 || h.holder != self.nothing())
+        {
+            // SAFETY: `h` was made now.
+            let host = match h.got(unsafe { h.holder.read_loc(h.loc) }) {
+                Got::Get(g) => self.native_id(g) == Some(self.api.natives[0]) && self.hs_len(o)? == v.as_f64(),
+                Got::Val(_) => false,
+            };
+            self.list_len = Some((id.raw(), h, host));
         }
+        Ok(v)
     }
 
     /// Is a read of `name` that no shape of the chain from `start` has `undefined`, now and until the next change of the epoch? Not for the

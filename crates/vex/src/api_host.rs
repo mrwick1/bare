@@ -315,6 +315,13 @@ impl Realm {
         self.hs_unfilled()
     }
 
+    /// The number of members that the host gives for `o`. `None`: `o` is no indexed object.
+    pub(crate) fn hs_len(&mut self, o: Obj) -> R<Option<f64>> {
+        let (Some((INDEXED, hk)), Some(h)) = (self.hs_info(o), self.hs_host()) else { return Ok(None) };
+        let v = o.value();
+        Ok(Some(self.hs_ask(o, hk, || h.indexed_len(&v, hk))? as f64))
+    }
+
     /// The named property `key` of the named object `c`.
     fn hs_named(&mut self, c: Obj, hk: u32, key: Key, want: bool) -> R<Option<Value>> {
         let (Some(h), Some(u)) = (self.hs_host(), self.hs_units(key)) else { return Ok(None) };
