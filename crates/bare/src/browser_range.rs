@@ -168,11 +168,15 @@ impl<E: Eng> State<E> {
 // ------------------------------------------------------------ the tree
 
 pub(crate) fn utf16_len(s: &str) -> u32 {
-    s.encode_utf16().count().min(u32::MAX as usize) as u32
+    bare_html::units::utf16_len(s).min(u32::MAX as usize) as u32
 }
 
 /// `s[from..to]` in UTF-16 units, clamped.
 fn slice16(s: &str, from: u32, to: u32) -> String {
+    if s.is_ascii() {
+        let to = (to as usize).min(s.len());
+        return s[(from as usize).min(to)..to].into();
+    }
     let u: Vec<u16> = s.encode_utf16().collect();
     let to = (to as usize).min(u.len());
     let from = (from as usize).min(to);

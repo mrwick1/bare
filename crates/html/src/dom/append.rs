@@ -46,7 +46,7 @@ impl Document {
         {
             return g.units;
         }
-        let units = self.text(sp).encode_utf16().count().min(u32::MAX as usize) as u32;
+        let units = crate::units::utf16_len(self.text(sp)).min(u32::MAX as usize) as u32;
         self.grow.insert(key, Grow { start: sp.start, len: sp.len, units, cap_end: sp.end() as u32 });
         units
     }

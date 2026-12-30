@@ -98,7 +98,7 @@ pub(crate) struct Sel {
 fn utf16_len(s: &str) -> u32 {
     #[cfg(test)]
     SCANS.with(|c| c.set(c.get() + 1));
-    s.encode_utf16().count().min(u32::MAX as usize) as u32
+    bare_html::units::utf16_len(s).min(u32::MAX as usize) as u32
 }
 
 #[cfg(test)]

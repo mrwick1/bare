@@ -162,7 +162,7 @@ impl<E: Eng> Dom<E> {
         };
         let (bin, mime) = match image {
             // The bytes travel as a string of code units below 256; the helper turns them into a `File`.
-            Some((m, b)) => (self.js_str(it, &b.iter().map(|&c| c as char).collect::<String>())?, self.js_str(it, m)?),
+            Some((m, b)) => (self.js_str(it, &bare_js_api::latin1_text(b))?, self.js_str(it, m)?),
             None => (E::null(), E::null()),
         };
         let ev = self.clip_call(it, h, "paste", &[t, bin, mime])?;

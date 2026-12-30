@@ -338,7 +338,7 @@ fn byte_at(s: &str, u: u32) -> usize {
 }
 
 fn u16_len(s: &str) -> u32 {
-    s.encode_utf16().count() as u32
+    bare_html::units::utf16_len(s) as u32
 }
 
 /// The UTF-16 offset one character before `u`.

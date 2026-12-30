@@ -392,6 +392,18 @@ pub enum Str<'a> {
     Utf16(&'a [u16]),
 }
 
+/// The text of Latin-1 units. Most of it is ASCII, which is the same in UTF-8 and is copied in groups.
+pub fn latin1_text(b: &[u8]) -> String {
+    let mut out = String::with_capacity(b.len());
+    for c in b.chunks(64) {
+        match std::str::from_utf8(c) {
+            Ok(t) if c.is_ascii() => out.push_str(t),
+            _ => out.extend(c.iter().map(|&u| u as char)),
+        }
+    }
+    out
+}
+
 impl Str<'_> {
     /// The length in UTF-16 code units.
     pub fn len(&self) -> usize {
@@ -408,7 +420,7 @@ impl Str<'_> {
     /// The text, with U+FFFD for each lone surrogate.
     pub fn to_string_lossy(&self) -> String {
         match self {
-            Str::Latin1(b) => b.iter().map(|&c| c as char).collect(),
+            Str::Latin1(b) => latin1_text(b),
             Str::Utf16(u) => {
                 // An explicit loop with the room set at the start: `from_utf16_lossy` starts with half the room and grows.
                 let mut out = String::with_capacity(u.len().max(8));

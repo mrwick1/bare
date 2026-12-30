@@ -298,7 +298,7 @@ impl<E: Eng> Dom<E> {
     fn text_of(&self, text: bare_js_api::Str<'_>) -> Result<(String, usize), Fault<E>> {
         let len = text.len();
         let t = match text {
-            bare_js_api::Str::Latin1(b) => b.iter().map(|&c| c as char).collect::<String>(),
+            bare_js_api::Str::Latin1(b) => bare_js_api::latin1_text(b),
             bare_js_api::Str::Utf16(u) => String::from_utf16(u).map_err(|_| Fault::Unsupported("lone surrogate in a DOM string (the native document is UTF-8)"))?,
         };
         Ok((t, len))
