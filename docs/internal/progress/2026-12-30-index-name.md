@@ -30,7 +30,7 @@ Machine: archMachine (Ryzen 9 5900HX), shared with other builds. Release builds 
 
 100 starts of a bundle with 2,000 modules by number, each read three times: 1,778 -> 1,235 (1.4x).
 
-COST
+The 38 cost rows of `platform_load`, `browser_load`, `console_load` and `streams_load`: mean +0.06% (glibc), none over the rule under both allocators. The largest is `console_load flood 10` with +0.52%.
 
 ## Checks
 
