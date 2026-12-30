@@ -1,5 +1,5 @@
-//! What the window shows over the page (`docs/internal/design-no-bars.md`): the edge at the top (where am I), the box (search, address and commands) and the
-//! strip of the open pages. Nothing takes room from the page. This file has the places and the drawing; `shell.rs` has the state.
+//! What the window shows over the page (`docs/internal/design-no-bars.md`): the edge at the top (where am I), the box (search, address and commands), the
+//! strip of the open pages and the ring. Nothing takes room from the page. This file has the places and the drawing; `shell.rs` has the state.
 //! Places are CSS pixels of the window; `Out` scales them to the buffer.
 
 use crate::shell_draw::{Out, put, width};
@@ -392,4 +392,150 @@ pub fn draw_strip(out: &mut Out, glyphs: &mut Glyphs, (w, h): (i32, i32), pages:
         dot(out, lab.x0, &lab, site);
         put(out, glyphs, lab, lab.x0 as f32 + 16.0, row(&m, &lab), &m, if i == at { l.on_pick } else { l.ink }, &cut(&m, site, lab.x1 - lab.x0 - 16));
     }
+}
+
+/// One thing that the ring offers: the site for the dot (none for a command), and its direction from the middle (0 is right, down is positive).
+pub struct Spoke {
+    pub label: String,
+    pub site: Option<String>,
+    pub angle: f32,
+}
+
+const EIGHTH: f32 = std::f32::consts::FRAC_PI_4;
+pub const RIGHT: f32 = 0.0;
+pub const DOWN_RIGHT: f32 = EIGHTH;
+pub const DOWN: f32 = 2.0 * EIGHTH;
+pub const DOWN_LEFT: f32 = 3.0 * EIGHTH;
+pub const LEFT: f32 = 4.0 * EIGHTH;
+pub const UP_LEFT: f32 = -3.0 * EIGHTH;
+pub const UP: f32 = -2.0 * EIGHTH;
+pub const UP_RIGHT: f32 = -EIGHTH;
+const PILL: (i32, i32) = (168, 38);
+const HUB: (i32, i32) = (150, 40);
+/// The height from one row of the ring to the next. There are five.
+const STEP: i32 = 58;
+/// From the middle to the inner end of a spoke at the side, and of one beside the top or the bottom.
+const SIDE: i32 = 103;
+const SLANT: i32 = 68;
+/// How much farther the pointer goes to the side than up for the same angle: the ring is wider than it is high.
+const WIDE: f32 = 1.6;
+
+/// The sizes of the ring in a window: the middle for a press at `at`, the width of a spoke and the height of a row. All of it stays in the window
+/// when there is room.
+fn ring_place((w, h): (i32, i32), at: (f64, f64)) -> ((i32, i32), i32, i32) {
+    let (wide, step) = ((w / 2 - SIDE - 8).clamp(40, PILL.0), ((h / 2 - PILL.1 / 2 - 8) / 2).clamp(20, STEP));
+    let mid = |at: f64, size: i32, room: i32| if size < 2 * room { size / 2 } else { (at.round() as i32).clamp(room, size - room) };
+    ((mid(at.0, w, SIDE + wide + 8), mid(at.1, h, 2 * step + PILL.1 / 2 + 8)), wide, step)
+}
+
+fn pill((cx, cy): (i32, i32), (w, h): (i32, i32)) -> IRect {
+    let (x0, y0) = (cx - w / 2, cy - h / 2);
+    IRect { x0, y0, x1: x0 + w, y1: y0 + h }
+}
+
+/// The place of the spoke at `angle` that is `wide` (at most `PILL.0`). The inner ends make the ring, so its shape does not follow the labels.
+fn spoke_place(((cx, cy), max, step): ((i32, i32), i32, i32), angle: f32, wide: i32) -> IRect {
+    let (dx, dy) = (angle.cos(), angle.sin());
+    let wide = wide.min(max);
+    let (inner, rows) = if dx.abs() < 0.1 { (-wide / 2, 2) } else if dy.abs() < 0.1 { (SIDE, 0) } else { (SLANT, 1) };
+    let x0 = if dx < -0.1 { cx - inner - wide } else { cx + inner };
+    let y0 = cy + rows * step * if dy < 0.0 { -1 } else { 1 } - PILL.1 / 2;
+    IRect { x0, y0, x1: x0 + wide, y1: y0 + PILL.1 }
+}
+
+/// The place of the spoke at `angle`, with the longest label.
+pub fn ring_spoke(size: (i32, i32), at: (f64, f64), angle: f32) -> IRect {
+    spoke_place(ring_place(size, at), angle, PILL.0)
+}
+
+/// The spoke that a release at `p` takes: the one under the pointer, or else the one in the direction of the move. The direction counts from the
+/// press, so that a short move does the same thing near a corner, where the ring is not around the pointer.
+pub fn ring_hot(size: (i32, i32), at: (f64, f64), spokes: &[&Spoke], p: (f64, f64)) -> Option<usize> {
+    if let Some(i) = spokes.iter().position(|s| within(&ring_spoke(size, at, s.angle), p.0, p.1)) {
+        return Some(i);
+    }
+    let (dx, dy) = ((p.0 - at.0) as f32 / WIDE, (p.1 - at.1) as f32);
+    if dx.hypot(dy) < 36.0 || within(&pill(ring_place(size, at).0, HUB), p.0, p.1) {
+        return None;
+    }
+    // One of eight directions: one with nothing to offer does nothing, and does not give its neighbor.
+    let eighth = |a: f32| (a / EIGHTH).round().rem_euclid(8.0) as i32;
+    spokes.iter().position(|s| eighth(s.angle) == eighth(dy.atan2(dx)))
+}
+
+/// `color` with the part `a` of its opacity.
+fn fade(color: u32, a: f32) -> u32 {
+    ((color >> 24) as f32 * a).round() as u32 * 0x100_0000 | color & 0xFF_FFFF
+}
+
+/// The colour between `a` and `b`.
+fn blend(a: u32, b: u32, t: f32) -> u32 {
+    [24, 16, 8, 0].into_iter().fold(0, |c, k| {
+        let (a, b) = ((a >> k & 255) as f32, (b >> k & 255) as f32);
+        c | ((a + (b - a) * t).round() as u32) << k
+    })
+}
+
+/// `color` over the pixel `d` with the opacity `a` (0 to 256).
+fn over(d: u32, color: u32, a: u32) -> u32 {
+    let part = |mask: u32| ((d & mask) * (256 - a) + (color & mask) * a) >> 8 & mask;
+    0xFF00_0000 | part(0xFF_00FF) | part(0xFF00)
+}
+
+/// A panel with round ends and a soft shadow. Each pixel gets both at once, from its distance to the panel: a fill for each step of the shadow took 7 ms
+/// for the nine panels of the ring.
+fn soft(out: &mut Out, r: IRect, color: u32, a: f32) {
+    let (s, d) = (out.scale, out.dev(r));
+    let (rad, reach) = ((d.y1 - d.y0) as f32 / 2.0, 7.0 * s);
+    let (cx, cy, half) = ((d.x0 + d.x1) as f32 / 2.0, (d.y0 + d.y1) as f32 / 2.0, ((d.x1 - d.x0) as f32 / 2.0 - rad).max(0.0));
+    let pad = (reach + 2.0 * s).ceil() as i32;
+    let all = IRect { x0: d.x0 - pad, y0: d.y0 - pad, x1: d.x1 + pad, y1: d.y1 + pad }.intersect(out.canvas.bounds());
+    if all.is_empty() {
+        return;
+    }
+    let w = out.canvas.width as usize;
+    for y in all.y0..all.y1 {
+        let dy = y as f32 + 0.5 - cy;
+        let line = &mut out.canvas.pixels[y as usize * w..][all.x0 as usize..all.x1 as usize];
+        for (x, p) in (all.x0..).zip(line) {
+            let dx = ((x as f32 + 0.5 - cx).abs() - half).max(0.0);
+            let far = |dy: f32| (dx * dx + dy * dy).sqrt() - rad;
+            let fill = (0.5 - far(dy)).clamp(0.0, 1.0);
+            if fill < 1.0 || a < 1.0 {
+                let shade = 1.0 - (far(dy - 2.0 * s) / reach).clamp(0.0, 1.0);
+                *p = over(*p, 0, (shade * shade * 0.24 * a * 256.0) as u32);
+            }
+            *p = over(*p, color, (fill * a * 256.0) as u32);
+        }
+    }
+}
+
+/// Draw the ring of a press at `at`: the site in the middle and the spokes around it. `grow` is how far it has opened, and `heat` how much each
+/// spoke is the picked one (0 to 1).
+pub fn draw_ring(out: &mut Out, glyphs: &mut Glyphs, size: (i32, i32), at: (f64, f64), site: &str, spokes: &[&Spoke], grow: f32, heat: &[f32]) {
+    let (l, m, bold) = (look(), Metrics::new(SIZE, Face::Sans), Metrics::new(SIZE, Face::SansBold));
+    // Fast at first, then slow.
+    let a = 1.0 - (1.0 - grow).powi(3);
+    out.fill(IRect { x0: 0, y0: 0, x1: size.0, y1: size.1 }, fade(0x381D_232B, a));
+    let place = ring_place(size, at);
+    let (cx, cy) = place.0;
+    for (s, &t) in spokes.iter().zip(heat) {
+        let lead = if s.site.is_some() { 16 } else { 0 };
+        let label = cut(&m, &s.label, place.1 - 28 - lead);
+        let r = spoke_place(place, s.angle, width(&m, &label).ceil() as i32 + lead + 28);
+        // It comes out of the middle.
+        let part = 0.4 * (1.0 - a);
+        let (dx, dy) = ((((r.x0 + r.x1) / 2 - cx) as f32 * part).round() as i32, (((r.y0 + r.y1) / 2 - cy) as f32 * part).round() as i32);
+        let r = IRect { x0: r.x0 - dx, y0: r.y0 - dy, x1: r.x1 - dx, y1: r.y1 - dy };
+        soft(out, r, blend(l.panel, l.pick, t), a);
+        if let Some(s) = &s.site {
+            let y = (r.y0 + r.y1) / 2 - 5;
+            round(out, IRect { x0: r.x0 + 14, y0: y, x1: r.x0 + 24, y1: y + 10 }, 5.0, fade(dot_color(s), a));
+        }
+        put(out, glyphs, r, (r.x0 + 14 + lead) as f32, row(&m, &r), &m, fade(blend(l.ink, l.on_pick, t), a), &label);
+    }
+    let hub = pill(place.0, HUB);
+    soft(out, hub, l.panel, a);
+    let label = cut(&bold, site, HUB.0 - 28);
+    put(out, glyphs, hub, cx as f32 - width(&bold, &label) / 2.0, row(&bold, &hub), &bold, fade(l.ink, a), &label);
 }

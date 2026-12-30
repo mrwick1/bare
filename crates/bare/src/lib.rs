@@ -142,6 +142,8 @@ mod shell_pages_tests;
 #[cfg(test)]
 mod shell_view_tests;
 #[cfg(test)]
+mod shell_ring_tests;
+#[cfg(test)]
 mod shell_address_tests;
 #[cfg(test)]
 mod shell_address_paste_tests;

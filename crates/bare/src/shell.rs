@@ -1,5 +1,5 @@
 //! The shell of the window: a list of pages in one window, with no browser chrome: the page has the whole window. Over it come, only when they are
-//! asked for, the edge (where am I), the box (search, address, commands) and the strip of the open pages (`shell_view.rs`). The keys follow vimb:
+//! asked for, the edge (where am I), the box (search, address, commands), the strip of the open pages and the ring (`shell_view.rs`). The keys follow vimb:
 //! modes, a `:` command line, link hints and find.
 //!
 //! # Keys (NORMAL mode; the page does not see them)
@@ -25,6 +25,9 @@
 //! (close, back to the page before), Ctrl+PageDown and Ctrl+PageUp (next and previous page), Ctrl+R and F5 (reload). Ctrl+Tab goes to the page
 //! shown before this one. While Ctrl stays down the strip shows the pages, the last shown first: Tab moves, the release of Ctrl lands, and
 //! Escape cancels. On a Mac, Command takes the place of Ctrl, but not for Ctrl+Tab.
+//!
+//! The ring: hold the right button, move, and release on back, forward, reload, close, new page or one of the last pages. A right click with no
+//! move goes to the page. So does each right press with Shift.
 //!
 //! Any other key, and any other key with Ctrl, Alt or Meta, goes to the page (Alt+Left still goes back).
 //!
@@ -80,6 +83,10 @@ const MESSAGE: Duration = Duration::from_secs(3);
 const SAY: Duration = Duration::from_millis(1400);
 /// The strip shows when Ctrl is held this long. A short Ctrl+Tab goes to the last page with nothing drawn.
 const HOLD: Duration = Duration::from_millis(120);
+/// How long the ring takes to open, and a spoke to become the picked one.
+const MOTION: Duration = Duration::from_millis(120);
+/// The most time that one frame of the motion counts for.
+const FRAME: Duration = Duration::from_millis(17);
 /// The most rows of the box.
 const ROWS: usize = 8;
 
@@ -142,6 +149,42 @@ struct Strip {
     pics: Vec<Option<shell_view::Pic>>,
 }
 
+/// The right button is down. The page does not see the press yet: a move opens the ring, and a release without one gives the page its click.
+struct Ring {
+    x: f64,
+    y: f64,
+    press: Event,
+    open: bool,
+    /// What each direction does, made when the ring opens, and the one that a release takes.
+    spokes: Vec<(Go, shell_view::Spoke)>,
+    hot: Option<usize>,
+    /// The motion: how far it has opened, how much each spoke shows as the picked one (0 to 1), and the time of the last frame.
+    grow: f32,
+    heat: Vec<f32>,
+    last: Instant,
+    /// The page under the ring, in buffer pixels: a frame of the motion does not paint a page again that did not change.
+    under: Vec<u32>,
+    /// The current page and the count of the pages at the press.
+    of: (usize, usize),
+}
+
+impl Ring {
+    /// Go on with the motion for a frame at `now`. Gives whether it is not at its end yet.
+    fn step(&mut self, now: Instant) -> bool {
+        // The ring waits with no frames between two moves, so a long time since the last one counts as one frame.
+        let part = (now - self.last).min(FRAME).div_duration_f32(MOTION);
+        self.last = now;
+        self.grow = (self.grow + part).min(1.0);
+        let mut more = self.grow < 1.0;
+        for (i, t) in self.heat.iter_mut().enumerate() {
+            let to = if self.hot == Some(i) { 1.0 } else { 0.0 };
+            *t += (to - *t).clamp(-part, part);
+            more |= *t != to;
+        }
+        more
+    }
+}
+
 /// The state of what shows over the page (`shell_view.rs`).
 #[derive(Default)]
 struct View {
@@ -154,6 +197,7 @@ struct View {
     /// The edge as the window has it now: the buttons of the title bar follow it.
     lit: Option<bool>,
     strip: Option<Strip>,
+    ring: Option<Ring>,
     turn: u64,
     /// The box opens its answer in a new page.
     fresh: bool,
@@ -491,8 +535,12 @@ impl Shell {
         let go = self.suggest.rows[i].0.clone();
         let text = self.suggest.text.clone().unwrap_or_default();
         self.close_box();
+        self.take(go, &text, ctl);
+    }
+
+    fn take(&mut self, go: Go, text: &str, ctl: &mut Control) {
         match go {
-            Go::Text => self.go(&shell_keys::url_of(&text)),
+            Go::Text => self.go(&shell_keys::url_of(text)),
             Go::Page(i) => drop(self.switch(i)),
             Go::Url(url) => self.go(&url),
             Go::Do(act) => self.act(act, ctl),
@@ -586,7 +634,118 @@ impl Shell {
 
     /// Does the edge show?
     pub(crate) fn edge(&self) -> bool {
-        self.chrome && self.view.strip.is_none() && !self.asking() && (self.view.hover || self.view.say.is_some())
+        self.chrome && self.view.strip.is_none() && !self.ringing() && !self.asking() && (self.view.hover || self.view.say.is_some())
+    }
+
+    /// Is the ring open?
+    fn ringing(&self) -> bool {
+        self.view.ring.as_ref().is_some_and(|r| r.open)
+    }
+
+    /// The labels of the ring that is open, and the one that a release takes.
+    #[cfg(test)]
+    pub(crate) fn ring(&self) -> Option<(Vec<&str>, Option<&str>)> {
+        let r = self.view.ring.as_ref().filter(|r| r.open)?;
+        Some((r.spokes.iter().map(|s| s.1.label.as_str()).collect(), r.hot.map(|i| r.spokes[i].1.label.as_str())))
+    }
+
+    /// How far the ring has opened, and how much its picked spoke shows as picked.
+    #[cfg(test)]
+    pub(crate) fn ring_motion(&self) -> Option<(f32, Option<f32>)> {
+        self.view.ring.as_ref().filter(|r| r.open).map(|r| (r.grow, r.hot.map(|i| r.heat[i])))
+    }
+
+    /// What the ring offers. Each thing always has the same direction, so that the hand learns it.
+    fn spokes(&mut self) -> Vec<(Go, shell_view::Spoke)> {
+        use shell_view::{DOWN, DOWN_LEFT, DOWN_RIGHT, LEFT, RIGHT, Spoke, UP, UP_LEFT, UP_RIGHT};
+        let act = |label: &str, act: Act, angle: f32| (Go::Do(act), Spoke { label: label.into(), site: None, angle });
+        let (back, forward) = self.page().history_ends();
+        let mut all = vec![act("Reload", Act::Reload, DOWN_LEFT), act("New page", Act::NewTab, DOWN_RIGHT)];
+        if back {
+            all.push(act("Back", Act::Back, LEFT));
+        }
+        if forward {
+            all.push(act("Forward", Act::Forward, RIGHT));
+        }
+        if self.pages.len() > 1 {
+            all.push(act("Close page", Act::ClosePage, DOWN));
+        }
+        // The page shown before this one is straight up.
+        for (i, angle) in self.order().into_iter().skip(1).zip([UP, UP_LEFT, UP_RIGHT]) {
+            let (label, url) = (self.pages[i].name.clone(), self.pages[i].url());
+            all.push((Go::Page(i), Spoke { label, site: Some(shell_view::site(&url)), angle }));
+        }
+        all
+    }
+
+    /// A pointer event while the right button is down, or the press that starts it. `None`: it is not for the ring.
+    fn ring_pointer(&mut self, event: &Event, ctl: &mut Control) -> Option<bool> {
+        let (w, h) = self.css();
+        let busy = self.view.strip.is_some() || self.asking();
+        let Some(mut r) = self.view.ring.take() else {
+            if let Event::PointerButton { x, y, button: 2, buttons, pressed: true, mods } = *event
+                && self.chrome
+                && !busy
+                && !mods.shift
+                && buttons & !2 == 0
+                && !(self.edge() && y < shell_view::EDGE as f64)
+            {
+                self.view.ring = Some(Ring { x, y, press: event.clone(), open: false, spokes: Vec::new(), hot: None, grow: 0.0, heat: Vec::new(), last: Instant::now(), under: Vec::new(), of: (self.cur, self.pages.len()) });
+                return Some(true);
+            }
+            return None;
+        };
+        if busy {
+            // A key opened something over the page.
+            self.view.grab = true;
+            return None;
+        }
+        let hot = |r: &Ring, x, y| shell_view::ring_hot((w, h), (r.x, r.y), &r.spokes.iter().map(|s| &s.1).collect::<Vec<_>>(), (x, y));
+        match *event {
+            // The release went to another window.
+            Event::PointerMove { buttons, .. } if buttons & 2 == 0 => {
+                self.sync(ctl, r.open);
+                return None;
+            }
+            Event::PointerMove { x, y, .. } => {
+                self.view.y = y;
+                let mut changed = false;
+                if !r.open && (x - r.x).hypot(y - r.y) > 8.0 {
+                    r.spokes = self.spokes();
+                    r.heat = vec![0.0; r.spokes.len()];
+                    (r.open, changed) = (true, true);
+                }
+                if r.open {
+                    let now = hot(&r, x, y);
+                    changed |= now != r.hot;
+                    r.hot = now;
+                    ctl.set_cursor(bare_window::Cursor::Default);
+                }
+                self.view.ring = Some(r);
+                self.sync(ctl, changed);
+            }
+            Event::PointerButton { x, y, button: 2, pressed: false, .. } if r.open => {
+                if let Some(i) = hot(&r, x, y) {
+                    self.take(r.spokes.swap_remove(i).0, "", ctl);
+                    if !self.asking() {
+                        self.follow_focus(false);
+                    }
+                }
+                self.tabs();
+                self.sync(ctl, true);
+            }
+            // No move, or a second button: the page gets the press that it waits for, and then this event.
+            Event::PointerButton { .. } if !r.open => {
+                self.page().event(r.press, ctl);
+                return Some(false);
+            }
+            Event::PointerButton { .. } | Event::Wheel { .. } if r.open => self.view.ring = Some(r),
+            _ => {
+                self.view.ring = Some(r);
+                return Some(false);
+            }
+        }
+        Some(true)
     }
 
     /// Give `f` what the edge shows.
@@ -625,10 +784,17 @@ impl Shell {
             shell_view::draw_strip(out, &mut self.painter.glyphs, size, &pages, s.at);
             self.view.strip = Some(s);
         }
+        if let Some(r) = self.view.ring.as_ref().filter(|r| r.open) {
+            let spokes: Vec<_> = r.spokes.iter().map(|s| &s.1).collect();
+            shell_view::draw_ring(out, &mut self.painter.glyphs, size, (r.x, r.y), &shell_view::site(&self.pages[self.cur].url()), &spokes, r.grow, &r.heat);
+        }
     }
 
     /// A pointer event while the edge, the box or the strip may want it. `true`: the page does not see it.
     fn view_pointer(&mut self, event: &Event, ctl: &mut Control) -> bool {
+        if let Some(taken) = self.ring_pointer(event, ctl) {
+            return taken;
+        }
         let (w, h) = self.css();
         if let Event::PointerMove { mods, .. } = event
             && self.view.strip.as_ref().is_some_and(|s| s.held && !mods.ctrl)
@@ -709,11 +875,19 @@ impl Shell {
         true
     }
 
-    /// A key while the strip is open, or the Ctrl+Tab that opens it. `true`: nothing else sees it.
+    /// A key while the strip or the ring is open, or the Ctrl+Tab that opens the strip. `true`: nothing else sees it.
     fn strip_key(&mut self, key: &str, pressed: bool, mods: bare_window::Mods) -> bool {
         let open = self.view.strip.as_ref().map(|s| (s.at, s.held));
         if !self.chrome || !pressed {
             return false;
+        }
+        if self.ringing() {
+            if key == "Escape" {
+                // The release of the button comes later.
+                (self.view.ring, self.view.grab) = (None, true);
+            }
+            self.keys.eat(key);
+            return true;
         }
         match (key, open) {
             ("Tab", _) if mods.ctrl && matches!(self.keys.mode, Mode::Normal | Mode::Insert) => self.step_strip(if mods.shift { -1 } else { 1 }, true),
@@ -934,6 +1108,11 @@ impl Shell {
 
     /// Tell the window what changed: the title, and a new frame when the current page changed.
     fn sync(&mut self, ctl: &mut Control, changed: bool) {
+        // A page opened or closed by itself: the ring does not know the pages any more.
+        if self.view.ring.as_ref().is_some_and(|r| r.of != (self.cur, self.pages.len())) {
+            (self.view.ring, self.view.grab) = (None, true);
+            ctl.redraw();
+        }
         if changed {
             ctl.redraw();
         }
@@ -1250,7 +1429,24 @@ impl App for Shell {
         if self.picture(rest) {
             ctl.redraw();
         }
-        let mut drew = self.page().frame(ctl, rest);
+        let moves = self.view.ring.as_mut().is_some_and(|r| r.open && r.step(Instant::now()));
+        if moves {
+            ctl.redraw();
+        }
+        let mut under = self.view.ring.as_mut().map(|r| std::mem::take(&mut r.under)).unwrap_or_default();
+        let same = under.len() == rest.len() && !self.page().changed();
+        let mut drew = same || self.page().frame(ctl, rest);
+        if same {
+            rest.copy_from_slice(&under);
+        } else {
+            under.clear();
+            if drew && moves {
+                under.extend_from_slice(rest);
+            }
+        }
+        if let Some(r) = &mut self.view.ring {
+            r.under = under;
+        }
         if self.chrome || self.asking() {
             // The view changes while the next document is on its way: show it over a blank page.
             if !drew {
