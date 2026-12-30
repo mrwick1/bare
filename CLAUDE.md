@@ -13,7 +13,7 @@ The design process below is for performance work. A bug fix or a small change sk
 3. Run `t`. It runs the tests that cover the changed files (`t --for <file>` lists them). To run one test, use `t <file>::<test name>`.
 4. Commit, write the PR description, then run `tools/ship.sh`. It checks, pushes and merges. There is no CI (owner, 2026-11-23).
 
-`tools/ship.sh` checks on the Mac when it is free, else here. For your own long checks and test builds, use `tools/mac.sh --or-here '<cargo command>'`. Do not use it for benchmarks, for Linux or x86-64 code, or for a binary that you run here.
+On archMachine, `cargo test`, `check` and `clippy` (debug) run on the Mac when it is there. It does not compile Linux or x86-64 code: for that code, set `BUILD_MAC=off`. `build-queue mac <command>` runs another command there. Builds, releases and benchmarks stay here.
 
 ## How to improve a part
 
