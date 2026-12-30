@@ -19,7 +19,7 @@
 //! | `FRESH` | never ran | the slow path runs and the state becomes `SEEN`; no entry is made, so code that runs once costs no entry |
 //! | `SEEN` | ran once | the slow path runs; for a cacheable shape the record gets the entry and the state becomes `MONO` |
 //! | `MONO` | one entry in the record: (shape, place, shape after an add) | for another cacheable shape: the entries go to a pool, the record keeps the first, state `POLY` |
-//! | `POLY` | 2 to 4 entries; the pool holds all, the record the last one used | the pool is scanned in the slow path; a fifth shape makes the state `MEGA` |
+//! | `POLY` | 2 to 4 entries; the pool holds all, the record one of them | the pool is scanned in the slow path; a fifth shape makes the state `MEGA` |
 //! | `MEGA` | too many shapes | the lookup runs with no cache work. The record has shape 0, which no object has |
 //!
 //! A hit is the compare of the shape id of the receiver with `Cache::shape`, then one load or store at `Cache::loc` (`Obj::loc`).
@@ -97,6 +97,8 @@ pub const POLY: u8 = 3;
 pub const MEGA: u8 = 4;
 /// Entries of a polymorphic site.
 const POLY_MAX: usize = 4;
+/// See [`Feedback::poly_find`].
+const POLY_MOVES: u8 = 8;
 /// The default of `Realm::evac_min`: an evacuation gives back at least 4 MiB net.
 const EVAC_MIN: usize = 4 << 20;
 /// Bit of `to` in a pool entry of a read site: the entry is a prototype entry, and the other bits are its index in `Feedback::protos`.
@@ -172,6 +174,8 @@ impl ProtoHit {
 #[derive(Clone, Copy, Debug, Default)]
 struct Poly {
     n: u8,
+    /// How many times an entry of the pool went to the record.
+    moves: u8,
     e: [(u32, u32, u32); POLY_MAX],
 }
 
@@ -278,10 +282,13 @@ impl Feedback {
         if c.state != POLY {
             return None;
         }
-        let p = &self.poly[c.poly as usize];
+        let p = &mut self.poly[c.poly as usize];
         let i = p.e[..p.n as usize].iter().find(|e| e.0 == key && e.2 & PROTO != 0)?.2 & !PROTO;
         // As in `poly_find`.
-        (c.shape, c.loc, c.to) = (0, i, key);
+        if p.moves < POLY_MOVES {
+            p.moves += 1;
+            (c.shape, c.loc, c.to) = (0, i, key);
+        }
         Some(i as usize)
     }
 
@@ -300,16 +307,17 @@ impl Feedback {
 
     /// The pool entry of a `POLY` site for `shape`.
     ///
-    /// The entry goes to the record, so the next object of this shape hits in the loop. Objects made one after the other mostly have one shape:
-    /// a class whose objects got more room (`Shapes::made_root`) leaves the old shape behind.
+    /// The entry goes to the record, so the next object of this shape hits in the loop: a class whose objects got more room
+    /// (`Shapes::made_root`) leaves the old shape behind. It goes there `POLY_MOVES` times only: a site whose shapes take turns keeps one.
     fn poly_find(&mut self, site: usize, shape: u32) -> Option<(u32, u32)> {
         let c = &mut self.caches[site];
         if c.state != POLY {
             return None;
         }
-        let p = &self.poly[c.poly as usize];
+        let p = &mut self.poly[c.poly as usize];
         let e = *p.e[..p.n as usize].iter().find(|e| e.0 == shape)?;
-        if e.2 & PROTO == 0 {
+        if e.2 & PROTO == 0 && p.moves < POLY_MOVES {
+            p.moves += 1;
             (c.shape, c.loc, c.to) = e;
         }
         Some((e.1, e.2))
