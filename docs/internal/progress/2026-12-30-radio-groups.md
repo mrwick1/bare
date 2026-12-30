@@ -20,7 +20,7 @@ Machine: archMachine (Ryzen 9 5900HX), shared with other builds. Base f996d9430.
 
 One very large group is still radios x radios: each write looks at the form of each member.
 
-RGROWS
+Cost rows against f996d9430 (`form_load`, `focus_load`, `platform_load`, 20 rows, glibc): the largest change is +0.044%, the mean is -0.019%. No row is over the rule.
 
 ## Checks
 
