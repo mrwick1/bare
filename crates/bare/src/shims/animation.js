@@ -5,16 +5,14 @@
 // The time of each animation is here: `start` and `rate`, or the time `hold` at which it stands. The host gets a copy at each change, for as long as
 // the animation shows something or runs. No timer and no frame callback runs here.
 //
-// A CSS transition or animation is different: its time is in the engine (`browser_motion_list.rs`), which shows it and sends its CSS events. Its object
-// is made at the first `getAnimations()` that gives it, and asks for the time at each use (`pull`). `s.shell`: 1 after a cancel (a script can play it again), 2 when a script changed the effect. The shim then
-// shows it as any other animation, and it ends when the element drops the name.
+// A CSS transition or animation is different: its time is in the engine. `shims/css_animation.js` makes and moves its object (`kit`). It loads when a
+// page has one to give, or reads `CSSTransition` or `CSSAnimation`. `s.css`: what it knows about the object.
 //
 // Deviations: an animation is ready at once, so it starts at the time of the call and not at the next frame. A `pseudoElement` has the time and the
-// events, but no picture. An endless animation of an element that left the document can lose its picture when many of them live. A CSS animation
-// whose effect a script changed sends no CSS event.
+// events, but no picture. An endless animation of an element that left the document can lose its picture when many of them live.
 (function (wa) {
   'use strict';
-  var P = Promise, A = new WeakMap(), F = new WeakMap(), live = new Map(), byTarget = new WeakMap(), order = 0, sweepAt = 256, byCss = new Map(), late = null;
+  var P = Promise, A = new WeakMap(), F = new WeakMap(), live = new Map(), byTarget = new WeakMap(), order = 0, sweepAt = 256, kit = null, late = null;
   // `new DOMException(...)` is not a constructor here, so the error inherits from the prototype.
   var codes = { AbortError: 20, InvalidStateError: 11, SyntaxError: 12, NoModificationAllowedError: 7 };
   function err(msg, name) {
@@ -174,7 +172,7 @@
     updateTiming(o) {
       var e = of(F, this);
       var t = timing(e.t, o || {}), s = e.anim && me(e.anim);
-      if (s && s.css && s.shell < 2) drop(e.anim, s);
+      if (s && s.css) kit.drop(s, false);
       e.t = t;
       if (s) update(e.anim, s, false);
     }
@@ -277,24 +275,14 @@
         fire(a, s, 'finish', cur(s));
       }
     } else if (s.settled) fresh(s);
-    if (s.css && s.shell < 2) {
-      if (quiet) return;
-      s.shell = 0;
-      // The engine takes a time line, or the time at which it stands.
-      var stands = s.start === null || !s.rate;
-      return wa(8, s.css, stands ? NaN : now() - cur(s) / s.rate, stands ? cur(s) : NaN, s.rate, s.own ? 1 : 0);
-    }
+    if (s.css && kit.put(s, quiet)) return;
     sync(a, s, is);
     // Not at once: the script can still move it.
     if (is === 'finished' && s.on && !quiet && byTarget.get(s.on).length > 1) P.resolve(s.on).then(replace);
   }
   // `cancel`: a CSS entry sends its `*cancel` event.
   function drop(a, s, cancel) {
-    if (s.css && s.shell < (cancel ? 1 : 2)) {
-      wa(9, s.css, cancel ? 1 : 0);
-      if (a instanceof CSSAnimation) s.shell = cancel ? 1 : 2;
-      else unlink(s);
-    }
+    if (s.css) kit.drop(s, cancel);
     if (s.id) {
       wa(1, s.id);
       live.delete(s.id);
@@ -362,7 +350,7 @@
       s.start = now() - (s.rate ? s.hold / s.rate : 0);
       if (s.rate) s.hold = null;
     }
-    s.own = own;
+    if (s.css) s.css.own = own;
     update(a, s, false);
   }
   function stop(a, s) {
@@ -375,66 +363,18 @@
     drop(a, s, true);
   }
 
-  // ---- the CSS transitions and animations
-
   // The state of `a`, with the time that the engine has.
   function me(a) {
-    var s = of(A, a);
-    if (s.css) pull(a, s, false);
+    var s = A.get(a);
+    if (!s) throw new TypeError('Illegal invocation');
+    if (s.css) kit.pull(a, s, false);
     return s;
   }
-  function unlink(s) {
-    byCss.delete(s.css);
-    s.css = 0;
-    s.shell = 0;
-  }
-  function pull(a, s, ended) {
-    var v = wa(7, s.css);
-    if (!v) {
-      // The page changed: it is cancelled.
-      unlink(s);
-      return stop(a, s);
-    }
-    if (s.shell) return;
-    if (!s.rate) s.hold = v[1];
-    else {
-      s.start = v[0];
-      s.hold = v[1];
-    }
-    // The time of the task can miss the end by a rounding error.
-    var end = s.rate > 0 ? endOf(s) : 0, near = ended && s.start !== null && Math.abs(cur(s) - end) < 0.01;
-    if (near) s.hold = end;
-    update(a, s, near, true);
-  }
-  function camel(p) { return p.slice(0, 2) === '--' ? p : p === 'float' ? 'cssFloat' : p.replace(/^-(?=webkit)/, '').replace(/-([a-z])/g, function (m, c) { return c.toUpperCase(); }); }
-  // The object of the entry `id` at the element `el`: the same one each time.
-  function object(id, el) {
-    var a = byCss.get(id), d;
-    if (a) return a;
-    // Kind, delay, duration, count, fill and direction, name, timing function, then the values: place, timing function, composite mode, property, value.
-    d = wa(10, id);
-    var l = [], e = new KeyframeEffect(el, null), f = F.get(e), at = {};
-    for (var i = 7; i < d.length; i += 5) {
-      var key = d.slice(i, i + 3).join(), k = at[key];
-      if (!k) l.push(k = at[key] = { offset: +d[i], at: +d[i], easing: d[i + 1], composite: d[i + 2], v: {} });
-      k.v[camel(d[i + 3])] = d[i + 4];
-    }
-    f.frames = l.sort(function (a, b) { return a.at - b.at; });
-    f.t = { delay: d[1], endDelay: 0, fill: d[0] ? ['none', 'backwards', 'forwards', 'both'][d[4] >> 2] : 'backwards', iterationStart: 0, iterations: d[3], duration: d[2], direction: WAYS[d[4] & 3], easing: d[6] };
-    a = new (d[0] ? CSSAnimation : CSSTransition)(byCss);
-    var s = A.get(a);
-    s.css = id;
-    s.title = d[5];
-    s.effect = e;
-    f.anim = a;
-    byCss.set(id, a);
-    pull(a, s, false);
-    return a;
-  }
-  // The ones of the element `el`, or all for whose element `ok` says yes.
+  // The CSS ones of the element `el`, or all for whose element `ok` says yes.
   function styled(el, ok) {
-    for (var v = wa(6, el), out = [], i = 0; i < v.length; i += 2) if (!ok || ok(v[i + 1])) out.push(object(v[i], v[i + 1]));
-    return out;
+    var v = wa(6, el);
+    if (v.length && !kit) globalThis.CSSAnimation;
+    return v.length && kit ? kit.list(v, ok) : v;
   }
   function byOrder(a, b) { return A.get(a).n - A.get(b).n; }
 
@@ -449,10 +389,15 @@
     constructor(effect, line) {
       super();
       if (effect != null && !F.has(effect)) throw new TypeError("Failed to construct 'Animation': parameter 1 is not of type 'AnimationEffect'.");
-      var s = { n: ++order, id: 0, css: 0, shell: 0, own: false, on: null, start: null, hold: null, rate: 1, name: '', effect: null, line: line === undefined ? document.timeline : line, h: {}, gone: false, keep: false };
+      var s = { n: ++order, id: 0, css: null, on: null, start: null, hold: null, rate: 1, name: '', effect: null, line: line === undefined ? document.timeline : line, h: {}, gone: false, keep: false };
       fresh(s);
       A.set(this, s);
-      if (effect != null) this.effect = effect;
+      if (effect == null) return;
+      // As the setter, but an idle one has nothing to show.
+      var e = F.get(effect);
+      if (e.anim) e.anim.effect = null;
+      s.effect = effect;
+      e.anim = this;
     }
     get effect() { return of(A, this).effect; }
     set effect(v) {
@@ -481,7 +426,7 @@
     get startTime() { return me(this).start; }
     set startTime(v) {
       var s = me(this), t = cur(s);
-      if (v == null || s.start === null) s.own = true;
+      if (s.css && (v == null || s.start === null)) s.css.own = true;
       s.start = v == null ? null : +v;
       if (s.start === null) s.hold = t;
       else if (s.rate) s.hold = null;
@@ -512,14 +457,14 @@
     play() { play(this, me(this), true); }
     pause() {
       var s = me(this), t = cur(s), end = endOf(s);
-      s.own = true;
+      if (s.css) s.css.own = true;
       if (t === null && s.rate < 0 && end === Infinity) throw err("Failed to execute 'pause' on 'Animation': Cannot play reversed Animation with infinite target effect end.", 'InvalidStateError');
       s.hold = t !== null ? t : s.rate >= 0 ? 0 : end;
       s.start = null;
       update(this, s, false);
     }
     reverse() {
-      var s = me(this), t = cur(s), own = s.own || s.start === null;
+      var s = me(this), t = cur(s), own = s.css && s.css.own || s.start === null;
       s.rate = -s.rate;
       if (t !== null && s.start !== null) s.hold = t;
       try { play(this, s, own); } catch (e) {
@@ -554,27 +499,13 @@
         s.gone = false;
         sync(this, s, state(s));
       }
-      var v = s.id || s.css ? wa(3, s.id || s.css) : [];
+      var v = s.id || s.css ? wa(3, s.id || s.css.id) : [];
       if (was) {
         s.gone = true;
         drop(this, s);
       }
       for (var i = 0; i < v.length; i += 2) e.target.style.setProperty(v[i], v[i + 1]);
     }
-  }
-  class CSSTransition extends Animation {
-    constructor(key) {
-      if (key !== byCss) throw new TypeError("Failed to construct 'CSSTransition': Illegal constructor");
-      super();
-    }
-    get transitionProperty() { return of(A, this).title; }
-  }
-  class CSSAnimation extends Animation {
-    constructor(key) {
-      if (key !== byCss) throw new TypeError("Failed to construct 'CSSAnimation': Illegal constructor");
-      super();
-    }
-    get animationName() { return of(A, this).title; }
   }
   ['finish', 'cancel', 'remove'].forEach(function (n) {
     Object.defineProperty(Animation.prototype, 'on' + n, {
@@ -597,18 +528,19 @@
   }
   var line = new DocumentTimeline();
   Object.defineProperty(Document.prototype, 'timeline', { get: function timeline() { return line; }, enumerable: true, configurable: true });
-  [Animation, CSSTransition, CSSAnimation, AnimationEffect, KeyframeEffect, AnimationPlaybackEvent, AnimationTimeline, DocumentTimeline].forEach(function (c) {
+  function expose(c) {
     Object.getOwnPropertyNames(c.prototype).forEach(function (n) { if (n !== 'constructor') Object.defineProperty(c.prototype, n, { enumerable: true }); });
     Object.defineProperty(c.prototype, Symbol.toStringTag, { value: c.name, configurable: true });
     Object.defineProperty(globalThis, c.name, { value: c, writable: true, configurable: true });
-  });
+  }
+  [Animation, AnimationEffect, KeyframeEffect, AnimationPlaybackEvent, AnimationTimeline, DocumentTimeline].forEach(expose);
 
   function method(o, name, f) { Object.defineProperty(o, name, { value: f, writable: true, enumerable: true, configurable: true }); }
   method(Element.prototype, 'animate', function animate(keyframes, options) {
     if (arguments.length < 1) throw new TypeError("Failed to execute 'animate' on 'Element': 1 argument required, but only 0 present.");
     var a = new Animation(new KeyframeEffect(this, keyframes, options), options && options.timeline);
     if (options && options.id !== undefined) a.id = options.id;
-    a.play();
+    play(a, A.get(a), true);
     return a;
   });
   function list(l) {
@@ -627,30 +559,23 @@
   });
 
   // The host calls it: the animation `id` came to its end. All the ones of the element that end now do so before the page hears of one.
-  // A CSS entry ended or was cancelled, and its CSS event comes next. 0: it is out.
-  return function (id) {
-    if (!id) {
-      var l = late;
-      late = null;
-      if (l) l.forEach(function (f) { f(); });
+  // `css`: the source of the CSS ones, which gives its functions.
+  return function (id, css) {
+    if (css) {
+      kit = css({
+        wa: wa, A: A, F: F, WAYS: WAYS, Animation: Animation, KeyframeEffect: KeyframeEffect, expose: expose, cur: cur, now: now, endOf: endOf, stop: stop, update: update,
+        // The events wait until `flush`.
+        hold: function () { late = []; },
+        flush: function (later) {
+          var l = late || [];
+          late = null;
+          l.forEach(function (f) { if (later) P.resolve().then(f); else f(); });
+        }
+      });
       return;
     }
-    var a = byCss.get(id), on;
-    if (a) {
-      var s = A.get(a);
-      late = [];
-      pull(a, s, true);
-      if (s.css) {
-        if (!(a instanceof CSSAnimation)) unlink(s);
-        return;
-      }
-      // A cancel: its event comes first.
-      late.forEach(function (f) { P.resolve().then(f); });
-      late = null;
-      return;
-    }
-    a = live.get(id);
-    on = a && A.get(a).on;
+    if (kit && kit.told(id)) return;
+    var a = live.get(id), on = a && A.get(a).on;
     if (!a) return;
     (on ? byTarget.get(on).slice() : [a]).forEach(function (a) {
       var s = A.get(a), end = s.rate > 0 ? endOf(s) : 0;

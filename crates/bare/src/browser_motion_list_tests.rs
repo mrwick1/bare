@@ -85,7 +85,10 @@ fn a_script_stops_seeks_and_plays() {
     run(&mut b, 250.0);
     assert_eq!(js(&mut b, "[out(), x.playState, g('width') !== '100px'].join('|')"), "done,animationend1,finish|finished|true");
     // It plays again, with its events.
-    js(&mut b, "x.playbackRate = 1; x.play(); 0");
+    js(&mut b, "x.playbackRate = 1; 0");
+    run(&mut b, 1.0);
+    assert_eq!(js(&mut b, "[out(), x.playState].join('|')"), "|finished");
+    js(&mut b, "x.play(); 0");
     run(&mut b, 100.0);
     assert_eq!(js(&mut b, "[out(), g('width'), a.getAnimations()[0] === x].join('|')"), "animationstart1|10px|true");
     js(&mut b, "x.finish(); 0");
@@ -106,18 +109,25 @@ fn the_play_state_of_the_style_counts() {
 #[test]
 fn a_cancel_of_a_script_and_of_the_page() {
     let mut b = page();
-    js(&mut b, "a.className = 'i'; x = a.getAnimations()[0]; hear(x); 0");
+    js(&mut b, "a.className = 'i'; x = a.getAnimations()[0]; x.pause(); 0");
+    run(&mut b, 1.0);
+    js(&mut b, "x.currentTime = 3000; 0");
+    run(&mut b, 1.0);
+    assert_eq!(js(&mut b, "out()"), "animationstart0,animationiteration3");
+    js(&mut b, "a.className = ''; g('width'); a.className = 'i'; x = a.getAnimations()[0]; 0");
+    run(&mut b, 0.0);
+    js(&mut b, "out(); hear(x); 0");
     run(&mut b, 1500.0);
     assert_eq!(js(&mut b, "x.cancel(); [x.playState, x.currentTime, a.getAnimations().length, g('width') !== '50px'].join()"), "idle,,0,true");
     run(&mut b, 50.0);
-    assert_eq!(js(&mut b, "out()"), "animationstart0,animationiteration1,AbortError,cancel,animationcancel1");
+    assert_eq!(js(&mut b, "out()"), "animationiteration1,AbortError,cancel,animationcancel1");
     // It plays again with its events, and stops when the element drops the name.
     assert_eq!(js(&mut b, "x.play(); x.pause(); x.currentTime = 500; [g('width'), a.getAnimations().length].join()"), "50px,1");
     run(&mut b, 1.0);
     assert_eq!(js(&mut b, "out()"), "animationstart0");
     js(&mut b, "x.cancel(); x.play(); 0");
     run(&mut b, 100.0);
-    assert_eq!(js(&mut b, "[out(), g('width')].join('|')"), "AbortError,cancel,animationstart0|10px");
+    assert_eq!(js(&mut b, "[out(), g('width')].join('|')"), "cancel,animationcancel0.5,animationstart0|10px");
     js(&mut b, "a.className = ''; g('width'); 0");
     run(&mut b, 1.0);
     assert_eq!(js(&mut b, "[x.playState, g('width') !== '10px', a.getAnimations().length].join()"), "idle,true,0");

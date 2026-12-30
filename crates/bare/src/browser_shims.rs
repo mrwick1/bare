@@ -1,5 +1,5 @@
 //! Web APIs that are written in JavaScript and made at the first read of one of their names: `Element.prototype.animate`, `getAnimations` and `Animation`
-//! (`shims/animation.js`), `Path2D` (`shims/path2d.js`), `indexedDB` and the `IDB*` interfaces (`shims/idb.js`), `EventSource` (`shims/eventsource.js`),
+//! (`shims/animation.js`), `CSSTransition` and `CSSAnimation` (`shims/css_animation.js`), `Path2D` (`shims/path2d.js`), `indexedDB` and the `IDB*` interfaces (`shims/idb.js`), `EventSource` (`shims/eventsource.js`),
 //! `WebSocket` and `CloseEvent` (`shims/websocket.js`, the network side in `browser_websocket.rs`), `FileReader` (`shims/filereader.js`),
 //! `FileReaderSync` (`shims/filereadersync.js`, in a worker only),
 //! `speechSynthesis` and the `SpeechSynthesis*` interfaces (`shims/speech.js`, no voices),
@@ -31,8 +31,9 @@ macro_rules! shim {
 }
 
 /// `(names that ask for it, the global that the source defines first, source)`.
-pub(crate) const SHIMS: [(&[&str], &str, &str); 16] = [
-    (&["animate", "Animation", "getAnimations", "KeyframeEffect", "AnimationEffect", "AnimationPlaybackEvent", "AnimationTimeline", "DocumentTimeline", "timeline", "CSSTransition", "CSSAnimation"], "Animation", shim!("shims/animation.js")),
+pub(crate) const SHIMS: [(&[&str], &str, &str); 17] = [
+    (&["animate", "Animation", "getAnimations", "KeyframeEffect", "AnimationEffect", "AnimationPlaybackEvent", "AnimationTimeline", "DocumentTimeline", "timeline"], "Animation", shim!("shims/animation.js")),
+    (&["CSSTransition", "CSSAnimation"], "CSSAnimation", shim!("shims/css_animation.js")),
     (&["Path2D"], "Path2D", shim!("shims/path2d.js")),
     (&["EventSource"], "EventSource", shim!("shims/eventsource.js")),
     (&["WebSocket", "CloseEvent"], "WebSocket", shim!("shims/websocket.js")),
@@ -74,6 +75,9 @@ pub(crate) fn define<E: Eng>(d: &Dom<E>, it: &mut E::Vm, name: &str) -> R<E, boo
     }
     let k = d.key(it, sentinel)?;
     if it.h_peek_own(g, k)?.is_none() {
+        if sentinel == "CSSAnimation" {
+            define(d, it, "Animation")?;
+        }
         // Not `js_str`: the source is part of the host, not script data, and it is not charged.
         let s = it.h_intern(src)?;
         let made = it.eval_global_o(E::str_raw(s))?;
@@ -83,6 +87,9 @@ pub(crate) fn define<E: Eng>(d: &Dom<E>, it: &mut E::Vm, name: &str) -> R<E, boo
             let o = it.call_o(made, E::undef(), &[E::obj_raw(f)])?;
             let p = it.persist_value(o);
             d.motion_fires(p);
+        } else if sentinel == "CSSAnimation" {
+            // The source gives a function that takes the ones of `shims/animation.js`.
+            d.motion_css(it, made)?;
         } else if sentinel == "CompressionStream" {
             // The source gives its install function. It takes the native codec.
             let f = d.add_fn_s_obj(it, codec, "codec", 3, HostFn::Method)?;

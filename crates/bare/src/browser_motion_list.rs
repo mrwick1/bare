@@ -1,4 +1,4 @@
-//! The CSS transitions and animations as objects of the page (`getAnimations()`, css-transitions-2, css-animations-2). `shims/animation.js` makes
+//! The CSS transitions and animations as objects of the page (`getAnimations()`, css-transitions-2, css-animations-2). `shims/css_animation.js` makes
 //! the `CSSTransition` and `CSSAnimation` objects.
 //!
 //! - The entry stays the one that the page sees: its start, its rate and its pause are here, and the shim asks for them at each read. A script that
@@ -29,6 +29,8 @@ pub(super) struct By {
     pub shell: bool,
     /// It starts again after its end.
     pub again: bool,
+    /// A script cancelled it: the time that its event tells.
+    pub cut: Option<f64>,
 }
 
 impl Live {
@@ -167,16 +169,22 @@ impl<E: Eng> Dom<E> {
             l.paused = (!hold.is_nan()).then_some(now);
             l.start = if hold.is_nan() { start } else { now - hold / l.rate } + l.delay_ms / l.rate;
             l.by.own = own;
-            l.by.again = std::mem::take(&mut l.done);
+            // It ended, and it still is at its end: nothing happens.
+            if l.done && !l.by.shell && if l.rate > 0.0 { l.active(now) >= l.total() } else { l.active(now) <= 0.0 } {
+                return Ok(());
+            }
+            l.by.again = std::mem::take(&mut l.done) || l.by.again && !l.started;
             if std::mem::take(&mut l.by.shell) || l.by.again {
                 l.started = false;
             }
             if let Kind::Animation { count, .. } = l.kind {
                 let last = if count == INFINITE { f64::MAX } else { (count as f64 / 1000.0).ceil() - 1.0 };
-                l.iter = if l.dur_ms > 0.0 { (l.active(now) / l.dur_ms).floor().min(last).max(0.0) as i64 } else { 0 };
+                let iter = if l.dur_ms > 0.0 { (l.active(now) / l.dur_ms + 1e-9).floor().min(last).max(0.0) as i64 } else { 0 };
+                // A later iteration: the page gets the event of the last one that began.
+                l.iter = iter - i64::from(l.started && iter > l.iter);
             }
             // A pause: only what is due already.
-            let soon = |step: u8| Some(l.due(step).max(now)).filter(|t| t.is_finite() && l.paused.is_none_or(|p| *t <= p));
+            let soon = |step: u8| Some(l.due(step).max(now)).filter(|t| t.is_finite() && l.paused.is_none_or(|p| *t <= p + 0.01));
             ((!l.started).then(|| soon(START)), matches!(l.kind, Kind::Transition { .. }).then(|| soon(END)))
         };
         if begin.is_none() && end.is_none() {
@@ -192,20 +200,21 @@ impl<E: Eng> Dom<E> {
 
     /// The object of `id` shows itself from now on. `cancel`: the script cancelled it, and the page gets the event.
     fn motion_take(&self, id: u64, cancel: bool) -> R<E, ()> {
-        let (transition, ended) = {
+        let transition = {
             let now = self.motion_time();
             let s = &mut *self.motion.s.borrow_mut();
             let Some(l) = s.live.get_mut(&id).filter(|l| !l.cancelled) else { return Ok(()) };
             s.stale = true;
             let ended = l.done;
-            // The event tells the time of now.
-            l.paused.get_or_insert(now);
+            let cut = l.active(now);
             let transition = if let Kind::Transition { name, .. } = &l.kind {
                 s.transitions.remove(&(l.node, name.clone()));
                 true
             } else {
                 if !cancel {
                     l.tracks.clear();
+                } else if l.started && !ended {
+                    l.by.cut = Some(cut);
                 }
                 l.by.shell = true;
                 l.by.own = true;
@@ -214,14 +223,20 @@ impl<E: Eng> Dom<E> {
             if transition && !cancel {
                 s.live.remove(&id);
             }
-            (transition, ended)
+            transition
         };
         self.motion_look_again();
         match (cancel, transition) {
             (true, true) => self.motion_cancel(id),
-            (true, false) if !ended => self.schedule(self.now_ms(), Task::Motion(id, CANCEL)).map(|_| ()),
+            (true, false) => self.schedule(self.now_ms(), Task::Motion(id, CANCEL)).map(|_| ()),
             _ => Ok(()),
         }
+    }
+
+    /// Give `shims/animation.js` the function of `shims/css_animation.js`.
+    pub(crate) fn motion_css(&self, it: &mut E::Vm, css: E::Raw) -> R<E, ()> {
+        let f = self.motion.s.borrow().fire.as_ref().map(|f| it.persistent_value(f));
+        f.map_or(Ok(()), |f| it.call_o(f, E::undef(), &[E::num(0.0), css]).map(|_| ()))
     }
 
     /// Tell the shim that the entry `id` ended or was cancelled. 0: the CSS event is out, so the `finish` event can go.

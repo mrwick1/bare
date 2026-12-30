@@ -74,6 +74,15 @@ enum Kind {
     Script(Box<script::Script>),
 }
 
+impl Kind {
+    fn name(&self) -> &str {
+        match self {
+            Kind::Transition { name, .. } | Kind::Animation { name, .. } => name,
+            Kind::Script(_) => "",
+        }
+    }
+}
+
 struct Live {
     node: NodeId,
     kind: Kind,
@@ -676,6 +685,12 @@ impl<E: Eng> Dom<E> {
                 }
             }
         }
+        if step == CANCEL {
+            let cut = self.motion.s.borrow_mut().live.get_mut(&id).and_then(|l| Some((l.node, l.kind.name().to_string(), l.by.cut.take()?.clamp(0.0, l.dur_ms))));
+            if let Some((node, name, ms)) = cut {
+                return self.motion_fire(it, node, "animationcancel", "animationName", &name, (ms * 1000.0).round() / 1e6);
+            }
+        }
         // An object whose last event is out hears of the cancel, and the page does not.
         if step == CANCEL && self.motion.s.borrow().live.get(&id).is_some_and(|l| l.cancelled && (l.done || l.by.shell)) {
             self.motion.s.borrow_mut().live.remove(&id);
@@ -685,7 +700,7 @@ impl<E: Eng> Dom<E> {
         let (node, ty, name, elapsed, last) = {
             let mut s = self.motion.s.borrow_mut();
             let Some(l) = s.live.get_mut(&id) else { return Ok(()) };
-            if l.done || (l.cancelled || l.by.shell) != (step == CANCEL) {
+            if l.done || l.by.shell || l.cancelled != (step == CANCEL) {
                 return Ok(());
             }
             if !matches!(step, RUN | CANCEL) {
@@ -702,7 +717,6 @@ impl<E: Eng> Dom<E> {
             let sec = |ms: f64| (ms / 1000.0 * 1e6).round() / 1e6 + 0.0;
             let active = |ms: f64| ms.clamp(0.0, l.dur_ms);
             watched |= l.by.watched && matches!(step, END | CANCEL);
-            let last = !l.by.shell;
             let back = l.rate < 0.0;
             match (&l.kind, step) {
                 (Kind::Transition { name, .. }, RUN | START) => (l.node, if step == RUN { "transitionrun" } else { "transitionstart" }, name.clone(), sec(active(-l.delay_ms)), false),
@@ -714,7 +728,7 @@ impl<E: Eng> Dom<E> {
                     (l.node, "animationiteration", name.clone(), sec(l.dur_ms * l.iter as f64), false)
                 }
                 (Kind::Animation { name, count, dur_ms }, END) => (l.node, "animationend", name.clone(), sec(if back { active(-l.delay_ms) } else { dur_ms * *count as f64 / 1000.0 }), true),
-                (Kind::Animation { name, dur_ms, .. }, CANCEL) => (l.node, "animationcancel", name.clone(), sec(l.active(self.now_ms()).clamp(0.0, *dur_ms)), last),
+                (Kind::Animation { name, dur_ms, .. }, CANCEL) => (l.node, "animationcancel", name.clone(), sec(l.active(self.now_ms()).clamp(0.0, *dur_ms)), true),
                 _ => return Ok(()),
             }
         };
@@ -754,7 +768,7 @@ impl<E: Eng> Dom<E> {
                 drop(s);
                 self.motion_look_again();
             }
-        } else if animation && step != CANCEL {
+        } else if animation {
             self.motion_next_iteration(id)?;
         }
         self.motion_fire(it, node, ty, if animation { "animationName" } else { "propertyName" }, &name, elapsed)?;

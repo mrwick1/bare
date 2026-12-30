@@ -1,6 +1,6 @@
 # Design: `element.animate()` that plays
 
-Status: accepted by the owner (2026-12-30). Step 1 is built (`progress/2026-12-30-web-animations.md`). Step 2 is open.
+Status: accepted by the owner (2026-12-30). Step 1 is built (`progress/2026-12-30-web-animations.md`). Step 2 is built (`progress/2026-12-30-css-get-animations.md`).
 
 ## 1. Problem
 
