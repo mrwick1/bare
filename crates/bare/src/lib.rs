@@ -70,6 +70,8 @@ mod fonts_api_tests;
 #[cfg(test)]
 mod fonts_decode_tests;
 #[cfg(test)]
+mod fonts_frames_tests;
+#[cfg(test)]
 mod fonts_load_tests;
 #[cfg(test)]
 mod fonts_page_tests;
