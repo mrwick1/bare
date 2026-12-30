@@ -41,9 +41,10 @@ const HEAD: &str = "
 ";
 
 fn random(setup: &str) {
+    let n = if cfg!(miri) { 12 } else { 600 };
     check(&format!("{HEAD}{setup}
         var bad = [];
-        for (var i = 0; i < 600; i++) {{
+        for (var i = 0; i < {n}; i++) {{
             var a = make(i % 6), t = twin(a), s = rnd(20) - 10, e = rnd(4) ? rnd(20) - 10 : undefined;
             if (a.length > 100 && i % 25) continue;
             if (text(a.fill('f', s, e)) != text(fill(t, 'f', s, e))) bad.push('fill' + i);
