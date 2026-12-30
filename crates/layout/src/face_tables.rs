@@ -381,6 +381,9 @@ impl FaceTables {
             (Some(a), Some(b)) => self.pair(&mut lock(&self.rows), a, b),
             _ => self.word_width(&String::from_iter([' ', c])) - self.space_adv - self.word_width(c.encode_utf8(&mut [0; 4])),
         };
+        if kern == 0 {
+            return 0;
+        }
         (kern as f32 * (1000 * FINE) as f32 / self.upem as f32).round() as i32
     }
 
