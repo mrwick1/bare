@@ -367,11 +367,7 @@ impl Realm {
             return Ok(out);
         }
         let (it, kind) = self.iter_open_generic(v)?;
-        let mut out = Vec::new();
-        while let Some(x) = self.iter_step(it, kind)? {
-            out.push(x);
-        }
-        Ok(out)
+        self.iter_rest(it, kind)
     }
 
     /// The own enumerable properties of `src`, minus the keys `skip`. `None` when `src` has an accessor: the copy needs calls, so the
