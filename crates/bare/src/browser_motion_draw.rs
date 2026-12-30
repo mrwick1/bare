@@ -319,11 +319,9 @@ impl<E: Eng> Dom<E> {
     /// Give the document what the transitions and the animations show now. `force`: also when the last time was just now.
     pub(crate) fn motion_sample(&self, force: bool) {
         let now = self.motion_time();
-        // The time of the live clock moves in steps of a frame. The virtual one moves with each task.
-        let step = if self.time_is_virtual() { FRAME_MS } else { f64::MIN_POSITIVE };
         let (new, old) = {
             let mut s = self.motion.s.borrow_mut();
-            let due = force || s.stale || s.live.values().any(Live::moves) && !(0.0..step).contains(&(now - s.sampled));
+            let due = force || s.stale || s.live.values().any(Live::moves) && !(0.0..FRAME_MS).contains(&(now - s.sampled));
             if !due || s.live.is_empty() && s.shown.is_empty() {
                 return;
             }
