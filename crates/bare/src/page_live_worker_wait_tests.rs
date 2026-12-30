@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 /// A page that runs `script`. Its files: `/slow.js` answers with `slow` after `/go`, `/w.js` is `worker`. The page logs `go` when the server has the
 /// request for the slow file, and `tick` before it lets the server answer. Gives `log` when `until` is true.
-fn page(script: &str, slow: &'static str, worker: &'static str, until: &str) -> String {
+pub(crate) fn page(script: &str, slow: &'static str, worker: &'static str, until: &str) -> String {
     let html = format!("<!DOCTYPE html><title>t</title><script>var log = [], hear = e => log.push(e.data);
         (function poll() {{ fetch('/asked').then(r => r.text()).then(t => {{ if (t == 'yes') {{ log.push('go'); setTimeout(() => {{ log.push('tick'); fetch('/go') }}, 30) }} else setTimeout(poll, 5) }}) }})()</script><script>{script}</script>");
     let until = format!("String(!!({until}))");
@@ -98,7 +98,7 @@ fn a_worker_that_is_ended_while_it_waits_stays_silent() {
 }
 
 /// How many turns do work in 300 ms while a worker waits for `/slow.js`.
-fn turns_of_a_wait(script: &'static str) -> usize {
+pub(crate) fn turns_of_a_wait(script: &'static str) -> usize {
     std::thread::Builder::new()
         .stack_size(64 << 20)
         .spawn(move || {
@@ -108,6 +108,7 @@ fn turns_of_a_wait(script: &'static str) -> usize {
                     Reply::js("")
                 }
                 "/w.js" => Reply::js("fetch('/slow.js')"),
+                "/sw.js" => Reply::js("oninstall = e => e.waitUntil(fetch('/slow.js'))"),
                 _ => Reply::new(200, Some("text/html"), script),
             });
             let mut p = Page::open_cfg(SessionConfig::new(&server.url("/")), (800, 600)).unwrap();

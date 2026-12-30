@@ -130,6 +130,8 @@ mod page_live_frame_wait_tests;
 #[cfg(test)]
 mod page_live_worker_wait_tests;
 #[cfg(test)]
+mod page_live_sw_wait_tests;
+#[cfg(test)]
 mod page_live_module_graph_tests;
 #[cfg(test)]
 mod page_live_module_scripts_tests;
