@@ -893,7 +893,7 @@ pub(crate) fn data_length<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local
     match *doc.data(n) {
         NodeData::Text(sp) | NodeData::Comment(sp) => {
             s.charge((doc.text(sp).len() / 32) as u64)?;
-            Ok(s.number(doc.text(sp).encode_utf16().count() as f64))
+            Ok(s.number(bare_html::units::utf16_len(doc.text(sp)) as f64))
         }
         _ => Err(s.type_error("Illegal invocation")),
     }

@@ -11,6 +11,7 @@ use crate::browser::*;
 use crate::browser_scoped::*;
 use bare_js_api::{Args, Local};
 use crate::browser_range::utf16_len;
+use bare_html::units;
 use bare_html::dom::NodeData;
 use crate::js_num::to_uint32;
 
@@ -61,18 +62,16 @@ fn out_of_range_msg(who: &str, iface: &str, off: u32, len: u32) -> String {
 
 /// `replaceData(offset, count, data)` on the text of `n`: the live ranges first, then the text.
 pub(crate) fn replace<E: Eng>(d: &Dom<E>, it: &mut E::Vm, who: &str, (n, text): (bare_html::dom::NodeId, &str), off: u32, count: u32, data: &str) -> V<E> {
-    let u: Vec<u16> = text.encode_utf16().collect();
-    let len = u.len() as u32;
+    let len = utf16_len(text);
     if off > len {
         return Err(d.dom_err(it, "IndexSizeError", &out_of_range_msg(who, "CharacterData", off, len)));
     }
     let count = count.min(len - off);
-    let data16: Vec<u16> = data.encode_utf16().collect();
-    let new = String::from_utf16_lossy(&[&u[..off as usize], &data16, &u[(off + count) as usize..]].concat());
+    let new = units::splice(text, off as usize, (off + count) as usize, data);
     {
         let mut doc = d.doc.borrow_mut();
         d.room(&doc, new.len())?;
-        d.range_data(n, off, count, data16.len() as u32);
+        d.range_data(n, off, count, utf16_len(data));
         doc.set_text(n, &new);
     }
     Ok(E::undef())
@@ -110,12 +109,11 @@ pub(crate) fn substring_data<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Lo
     let (_, text) = data_of(d, s, this)?;
     args::<E>(s, "substringData", "CharacterData", a, 2)?;
     let (off, count) = (offset::<E>(s, a, 0)?, offset::<E>(s, a, 1)?);
-    let u: Vec<u16> = text.encode_utf16().collect();
-    if off as usize > u.len() {
-        return Err(out_of_range(d, s, "substringData", "CharacterData", off, u.len() as u32));
+    let len = utf16_len(&text);
+    if off > len {
+        return Err(out_of_range(d, s, "substringData", "CharacterData", off, len));
     }
-    let end = (off as usize).saturating_add(count as usize).min(u.len());
-    d.js_str_s(s, &String::from_utf16_lossy(&u[off as usize..end]))
+    d.js_str_s(s, &units::slice(&text, off as usize, off.saturating_add(count) as usize))
 }
 
 pub(crate) fn append_data<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
@@ -163,8 +161,7 @@ pub(crate) fn split_text<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<
 /// Split the text node `n` (its text is `text`) at `off` UTF-16 units, which are in range. The order is Chrome's: the data of `n` first (one record),
 /// then the new node in (another one). The live ranges follow as the standard says.
 pub(crate) fn split_at<E: Eng>(d: &Dom<E>, n: bare_html::dom::NodeId, text: &str, off: u32) -> R<E, bare_html::dom::NodeId> {
-    let u: Vec<u16> = text.encode_utf16().collect();
-    let (head, tail) = (String::from_utf16_lossy(&u[..off as usize]), String::from_utf16_lossy(&u[off as usize..]));
+    let (head, tail) = (units::slice(text, 0, off as usize), units::slice(text, off as usize, usize::MAX));
     let mut doc = d.doc.borrow_mut();
     d.room(&doc, text.len() + 3)?;
     let new = doc.create_text(&tail);
@@ -175,7 +172,7 @@ pub(crate) fn split_at<E: Eng>(d: &Dom<E>, n: bare_html::dom::NodeId, text: &str
         d.range_split(&doc, n, new, off);
     } else {
         // No parent: the points that stay after `offset` go to `offset`.
-        d.range_data(n, off, u.len() as u32 - off, 0);
+        d.range_data(n, off, utf16_len(text) - off, 0);
     }
     Ok(new)
 }

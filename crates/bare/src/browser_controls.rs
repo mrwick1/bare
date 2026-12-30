@@ -553,7 +553,7 @@ impl<E: Eng> Dom<E> {
         }
         // `minlength` and `maxlength` flag only a value that a user typed.
         if !value.is_empty() && texty && matches!(kind, "" | "text" | "search" | "tel" | "url" | "email" | "password") && self.st.borrow().inputs.get(&n).is_some_and(|i| i.typed) {
-            let units = value.encode_utf16().count();
+            let units = bare_html::units::utf16_len(&value);
             let doc = self.doc.borrow();
             let limit = |k: &str| get(&doc, n, k).and_then(crate::browser_select::parse_u);
             if let Some(m) = limit("maxlength").filter(|&m| units > m as usize) {
