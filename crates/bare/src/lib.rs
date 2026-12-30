@@ -180,6 +180,8 @@ mod paint_trace_tests;
 #[cfg(test)]
 mod browser_ui_tests;
 #[cfg(test)]
+mod browser_ui_mac_key_tests;
+#[cfg(test)]
 mod browser_ui_word_delete_tests;
 #[cfg(test)]
 mod browser_ui_host_lines_tests;

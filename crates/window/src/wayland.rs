@@ -159,7 +159,7 @@ struct State {
     /// The key that repeats: its scancode, keysym and text.
     repeating: Option<(u32, Keysym, Option<String>)>,
     cursor: Cursor,
-    slots: Slots,
+    slots: Slots<2>,
     bufs: [Option<Buf>; 2],
     redraw: Redraw,
     /// The size of the last frame that the program was asked for, in buffer pixels, and its scale.

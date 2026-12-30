@@ -6,7 +6,7 @@
 
 `bare-drive` runs a **step file**: one step on each line, such as `open URL`, `click`, `type`, `press`, `expect`, `save-state` and `goto`. It finds elements as a user names them (by role and name, label, text or CSS) and waits for conditions with a time limit. Each click and key goes through the same hit testing and input path as a user in the window. The result is JSON with the console, the network requests and captures. Secrets given with `--secrets` show as `[secret]`.
 
-- Headless by default. `--window` shows the page in a Wayland window.
+- Headless by default. `--window` shows the page in a window (Wayland, or Cocoa on a Mac).
 - `--suite DIR` runs a suite of related tests that share one login in K warm worker processes. A worker keeps its network client and its parse caches between tests, and each test starts with clean storage.
 - `--repeat N` runs the steps N times in one process, to find leaks.
 - `--profile NAME` keeps the cookies and `localStorage` in a profile on disk, so the next run opens logged in. A value with a path separator is a path. The default is the profile `default` (`~/.local/share/bare/profiles/default` on Linux). When another process holds it, the run is in memory and says so on stderr. An empty `BARE_DATA_DIR` turns profiles off.

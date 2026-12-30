@@ -25,9 +25,9 @@ We built and ran unchanged `main` on the MacBook.
 | No HTTPS site loads | `/etc/ssl/cert.pem` has text between the certificates. `decode_pem` rejects it. | Read the roots from the macOS trust store (Security framework), as `decisions.md` asks. This also gives the roots that the user or the company added, and obeys a distrust setting. |
 | Few open files | The soft limit is 256. DNS tests fail with `TooManyOpenFiles`. | Raise the soft limit at start with `setrlimit`. |
 | No system fonts | `fontconfig` is absent. Chinese, Japanese, Korean and emoji are blank. Arial becomes Noto Sans. | A CoreText backend for the four questions of `fontconfig.rs`: `find`, `for_char`, `by_name`, `sources`. |
-| No window | `Window::open` returns an error. | A Cocoa backend (phase 3). |
+| No window | Done: `crates/window/src/cocoa.rs`. | |
 | No memory or CPU numbers | `metrics::snapshot` is empty. | `task_info` and `getrusage`. |
-| No dark mode | `scheme.rs` answers light. | Read `AppleInterfaceStyle`. |
+| No dark mode | Done: `scheme.rs` reads `AppleInterfaceStyle`. | |
 | No video or audio | `dl.rs` is Linux only, and names are `.so`. | Open the `.dylib` names. Homebrew FFmpeg 9 on this Mac has the right major version (63). |
 | offstage file locks fail | `flock_other.go`: "file locks need Linux". | Use `flock`, which macOS has. |
 | offstage cannot install | `install.sh` stops on Darwin. It uses `sha256sum`, `flock`, `mapfile` and `mv -T`. The Mac has Bash 3.2. `update.go` and `report.go` refuse macOS. | A Mac path in the installer, the launcher and the updater. |
@@ -63,6 +63,8 @@ The tools are the `browser_*` set, `report_issue` and `browser_save_test`.
 3. Keyboard, pointer, scroll, cursor, clipboard and title. Command takes the place of Control for copy, paste and the browser shortcuts.
 4. The file dialog (`NSOpenPanel`).
 5. A `Bare.app` bundle.
+
+Items 1 to 3 are done (`progress/2026-12-30-mac-window.md`). Items 4 and 5 are open.
 
 Done when a person can browse, type, copy and paste, and resize on the MacBook, and an idle window uses no CPU.
 

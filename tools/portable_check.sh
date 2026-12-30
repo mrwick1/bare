@@ -13,7 +13,7 @@ cd "$(dirname "$0")/.."
 
 pat='cfg\((all\(|not\()?(unix|windows|target_os)|"/(proc|etc|dev|usr)/|extern "C"|std::os::(unix|linux|windows|macos)'
 # The OS layer: these files may call the OS. `bare-os` holds the OS services other than the window.
-layer='^crates/window/src/(wayland|none|lib)\.rs$|^crates/os/src/[a-z_]+\.rs$'
+layer='^crates/window/src/(wayland|cocoa|none|lib)\.rs$|^crates/os/src/[a-z_]+\.rs$'
 # OS code that the next topic moves into the OS layer. Remove a file when it is clean. Do not add files.
 known='^crates/(bare/src/main|bench/src/main|drive/src/main|drive/src/run|net/src/parallel|net/src/tcp)\.rs$'
 
