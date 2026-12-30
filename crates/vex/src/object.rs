@@ -344,6 +344,20 @@ pub struct Spot {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Obj(NonNull<u8>);
 
+/// The two parts of the slots of an object ([`Obj::slots_at`]).
+struct SlotsAt {
+    inl: *mut Value,
+    /// The first slot in `over`.
+    first: usize,
+    over: *mut Value,
+}
+
+impl SlotsAt {
+    fn ptr(&self, i: usize) -> *mut Value {
+        if i < self.first { self.inl.wrapping_add(i) } else { self.over.wrapping_add(i - self.first) }
+    }
+}
+
 impl Obj {
     /// The object of a value.
     ///
@@ -796,6 +810,31 @@ impl Obj {
     /// Is it an object of layout `Object`, with no elements?
     pub(crate) fn is_object_layout(self) -> bool {
         self.head().layout() == Layout::Object
+    }
+
+    /// Give the object the shape `to`, a tree shape that adds properties to its tree shape, and copy the slots `slots` (from, to) of `src`.
+    /// `None` when out of memory (the object is unchanged).
+    pub(crate) fn take_slots(self, heap: &mut Heap, shapes: &mut Shapes, to: ShapeId, src: Obj, slots: &[(u32, u32)]) -> Option<()> {
+        self.reserve(heap, shapes, shapes.get(to).slots as usize)?;
+        if self.shape(shapes) != to {
+            self.set_shape(shapes, to);
+        }
+        let (from, into) = (src.slots_at(shapes), self.slots_at(shapes));
+        for &(a, b) in slots {
+            // SAFETY: the caller made `slots` from the shapes of the two objects, so both slots exist.
+            unsafe { into.ptr(b as usize).write(from.ptr(a as usize).read()) };
+        }
+        Some(())
+    }
+
+    /// Where the slots of the object are, for a loop over many of them. Right until the object gets another shape or record.
+    fn slots_at(self, shapes: &Shapes) -> SlotsAt {
+        let (inl, cap) = self.inline(shapes);
+        if self.head().flags() & F_OVER == 0 {
+            SlotsAt { inl, first: usize::MAX, over: ptr::null_mut() }
+        } else {
+            SlotsAt { inl, first: cap - 1, over: Obj::over(inl, cap).slots() }
+        }
     }
 
     /// Delete the property `key`. False when the object has no such key. The slots of the property are cleared. In a small tree shape

@@ -263,10 +263,28 @@ fn to_fixed(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
     if !x.is_finite() || x.abs() >= 1e21 {
         return Ok(rt.string(&Realm::num_to_string(x)));
     }
-    // Rust's `{:.N}` rounds an exact tie to even where the language rounds half up (`(0.03125).toFixed(4)` is `0.0313`), so the
-    // exact expansion (at most 1074 fraction digits) is cut here. A negative `x` keeps its sign (`-0.00`); `-0` does not.
-    let d = d as usize;
-    let e = format!("{:.1100}", x.abs());
+    // A negative `x` keeps its sign (`-0.00`); `-0` does not.
+    let t = fixed(x.abs(), d as usize);
+    Ok(rt.string(&if x < 0.0 { format!("-{t}") } else { t }))
+}
+
+/// `a` (0 or more, below 1e21) with `d` fraction digits, rounded half up on the exact binary value. Rust's `{:.N}` rounds an exact tie to even
+/// (`(0.03125).toFixed(4)` is `0.0313`).
+fn fixed(a: f64, d: usize) -> String {
+    // The usual case: `a` is `m / 2^s` with a 53-bit `m`, so `m * 10^d` is exact in 128 bits.
+    let bits = a.to_bits();
+    let (m, s) = if a == 0.0 { (0, 1) } else { (u128::from(bits & ((1 << 52) - 1) | 1 << 52), 1075 - (bits >> 52) as i64) };
+    if d <= 20 && (1..=127).contains(&s) {
+        let n = m * 10u128.pow(d as u32);
+        let n = (n >> s) + (n >> (s - 1) & 1);
+        if d == 0 {
+            return n.to_string();
+        }
+        let p = 10u128.pow(d as u32);
+        return format!("{}.{:0d$}", n / p, n % p);
+    }
+    // The exact expansion (at most 1074 fraction digits) is cut here.
+    let e = format!("{a:.1100}");
     let (int, frac) = e.split_once('.').expect("a point");
     let mut b = format!("{int}{}", &frac[..d]).into_bytes();
     if frac.as_bytes()[d] >= b'5' {
@@ -282,7 +300,7 @@ fn to_fixed(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
     if d > 0 {
         t.insert(p, '.');
     }
-    Ok(rt.string(&if x < 0.0 { format!("-{t}") } else { t }))
+    t
 }
 
 /// `ToIntegerOrInfinity` of the digits argument of `toFixed`, `toExponential` and `toPrecision`.
@@ -301,7 +319,11 @@ fn sci_digits(t: &str) -> (String, i32) {
 /// `{:.N e}` rounds an exact tie to even where the language takes the larger digit (`(25).toExponential(0)` is `3e+1`), so the exact
 /// expansion (at most 767 significant digits) is cut here.
 fn round_sig(a: f64, p: usize) -> (String, i32) {
-    let (mut d, mut e) = sci_digits(&format!("{:.*e}", 800, a));
+    let (mut d, mut e) = sci_digits(&format!("{a:.*e}", p + 20));
+    // The digits are rounded at the end. They show the digit `p` right, except when that rounding can have moved it: then only zeros follow.
+    if d.as_bytes()[p + 1..].iter().all(|&c| c == b'0') {
+        (d, e) = sci_digits(&format!("{a:.800e}"));
+    }
     let up = d.as_bytes().get(p).is_some_and(|&c| c >= b'5');
     d.truncate(p);
     if up {
@@ -392,7 +414,7 @@ fn to_locale_string(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
     } else if x.is_infinite() {
         if x > 0.0 { "∞".to_string() } else { "-∞".to_string() }
     } else {
-        let f = format!("{:.3}", x.abs());
+        let f = if x.abs() < 1e21 { fixed(x.abs(), 3) } else { format!("{:.3}", x.abs()) };
         let f = f.trim_end_matches('0').trim_end_matches('.');
         let (int, frac) = f.split_once('.').unwrap_or((f, ""));
         let mut g = String::new();

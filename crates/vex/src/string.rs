@@ -142,6 +142,23 @@ impl Chars<'_> {
         a.into_iter().flatten().chain(b.into_iter().flatten())
     }
 
+    /// The units in a new list.
+    pub(crate) fn to_units(self) -> Vec<u16> {
+        match self {
+            Chars::One(b) => b.iter().map(|&c| c as u16).collect(),
+            Chars::Two(u) => u.to_vec(),
+        }
+    }
+
+    /// The order of the units, as `<` of two strings has it.
+    pub(crate) fn order(&self, other: &Chars) -> std::cmp::Ordering {
+        match (self, other) {
+            (Chars::One(a), Chars::One(b)) => a.cmp(b),
+            (Chars::Two(a), Chars::Two(b)) => a.cmp(b),
+            _ => self.units().cmp(other.units()),
+        }
+    }
+
     /// The hash of the units. It does not depend on the form: the same units give the same hash. It is never 0.
     pub fn hash(&self) -> u32 {
         #[inline]
@@ -447,7 +464,7 @@ impl Str {
                 unsafe { ptr::copy_nonoverlapping(b.as_ptr(), s.0.as_ptr().add(DATA), n) };
                 Ok(s)
             }
-            Chars::Two(u) if u.iter().all(|&x| x < 256) => {
+            Chars::Two(u) if u.chunks(32).all(|c| c.iter().fold(0, |a, &x| a | x) < 256) => {
                 let s = Str::alloc_in(heap, fixed, Layout::OneByte, 0, n, DATA + n)?;
                 for (i, &x) in u.iter().enumerate() {
                     // SAFETY: `i < n`.
