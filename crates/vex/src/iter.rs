@@ -122,6 +122,7 @@ impl Realm {
     pub(crate) fn iter_rest(&mut self, it: Value, next: Value) -> R<Vec<Value>> {
         let mut out = Vec::new();
         while let Some(x) = self.iter_step(it, next)? {
+            self.fuel = self.fuel.checked_sub(1).ok_or(crate::interp::STOP)?;
             out.push(x);
             if out.len() == 1 {
                 crate::bi_typed::list_rest(self, it, next, &mut out)?;

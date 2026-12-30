@@ -1107,6 +1107,7 @@ pub(crate) fn list_rest(rt: &mut Realm, it: Value, next: Value, out: &mut Vec<Va
     let Some((o, src)) = list_of(rt, it, next).filter(|&(o, src)| buffer_slot(o, 2).as_int() == Some(1) && rt.host_length(src)) else { return Ok(()) };
     let mut i = buffer_slot(o, 1).as_f64().expect("index");
     let n = rt.hs_len(src)?.unwrap_or(0.0);
+    rt.fuel = rt.fuel.checked_sub((n - i).max(0.0) as u64).ok_or(crate::interp::STOP)?;
     while i < n
         && let Some(v) = rt.hs_member(src, i as u32)?
     {

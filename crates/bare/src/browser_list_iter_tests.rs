@@ -67,3 +67,13 @@ fn a_list_of_another_realm_gives_its_members() {
 fn a_collection_in_the_loop_keeps_the_list() {
     check("u.innerHTML = '<li id=k>'.repeat(3000); var n = 0, junk; for (var r = 0; r < 20; r++) { for (var e of u.children) { junk = [e, { a: n }, 'x' + n]; n += e.id == 'k' } n += [...u.children].length + Array.from(u.children).length } out.push(n)", "180000");
 }
+
+#[test]
+fn a_list_with_a_huge_length_stops_at_the_step_limit() {
+    for read in ["[...l]", "Array.from(l)", "for (var e of l);"] {
+        let lim = crate::js_limits::EvalLimits { max_steps: 200_000, ..Default::default() };
+        let mut b = Browser::new(bare_html::tree::parse("<!doctype html><body><p>"), Default::default(), lim, Default::default()).unwrap();
+        let r = b.run_script(&format!("var l = document.body.children; Object.defineProperty(l, 'length', {{ value: 1e12 }}); {read}"));
+        assert!(matches!(r, Err(crate::eng_new::NewFault::Limit(_))), "{read}");
+    }
+}

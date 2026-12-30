@@ -491,7 +491,6 @@ fn array_from(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
         // No script can run between two steps: read all, then make the array.
         if array.is_none() && !mapping && (this == rt.array_ctor || !rt.is_constructor(this)) && crate::bi_typed::list_of(rt, iter, next).is_some() {
             let vals = rt.iter_rest(iter, next)?;
-            rt.fuel = rt.fuel.checked_sub(vals.len() as u64).ok_or(crate::interp::STOP)?;
             return Ok(rt.new_array(&vals));
         }
         loop {
