@@ -84,6 +84,8 @@ mod bi_typed;
 #[cfg(test)]
 mod top_lex_tests;
 #[cfg(test)]
+mod array_put_tests;
+#[cfg(test)]
 mod elem_write_tests;
 #[cfg(test)]
 mod index_name_tests;

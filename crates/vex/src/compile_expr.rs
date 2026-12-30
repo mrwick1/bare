@@ -1838,6 +1838,20 @@ impl<'a> Fc<'a> {
             {
                 self.foreach_step(args, x.span.start)?;
             }
+            ExprKind::Call { callee, args, optional: false }
+                if self.pre
+                    && matches!(self.expr_kind(callee), ExprKind::Ident)
+                    && self.name_of(self.prog.expr(callee).span) == crate::prelude_pre::ARRAY_PUT
+                    && matches!(self.resolve(crate::prelude_pre::ARRAY_PUT, x.span.start), Res::Global) =>
+            {
+                let args: Vec<ExprId> = self.prog.list(args).collect();
+                let [a, i, v] = args[..] else { unreachable!("arrayPut takes an array, an index and a value") };
+                let a = self.any(a)?;
+                let i = self.any_before(i, v)?;
+                let v = self.any(v)?;
+                self.line(x.span.start);
+                self.op(Op::ArrayPut, a, i, v);
+            }
             ExprKind::Assign { op, target, value } => self.assign(op, target, value, None, x.span)?,
             ExprKind::Update { op, prefix, arg } => self.update(op, prefix, arg, None)?,
             ExprKind::Seq(list) => {
