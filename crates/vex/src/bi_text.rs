@@ -78,7 +78,7 @@ fn encode(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
     } else {
         let src = rt.to_str(src)?;
         work(rt, src.len())?;
-        String::from_utf16_lossy(&rt.units(src))
+        rt.text(src)
     };
     let proto = rt.buffer_intrinsic("Uint8Array");
     let o = rt.alloc_typed(proto, Element::U8, text.len())?;

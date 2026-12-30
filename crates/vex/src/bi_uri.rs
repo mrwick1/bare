@@ -32,6 +32,7 @@ impl Realm {
 
 /// Percent-encode the UTF-8 bytes of everything but `A-Za-z0-9-_.!~*'()` and `extra`. `None` for a lone surrogate.
 fn encode(units: &[u16], extra: &str) -> Option<Vec<u16>> {
+    let hex = |d: u8| b"0123456789ABCDEF"[d as usize] as u16;
     let mut out = Vec::with_capacity(units.len());
     for c in char::decode_utf16(units.iter().copied()) {
         let c = c.ok()?;
@@ -39,7 +40,7 @@ fn encode(units: &[u16], extra: &str) -> Option<Vec<u16>> {
             out.push(c as u16);
         } else {
             for b in c.encode_utf8(&mut [0; 4]).bytes() {
-                out.extend(format!("%{b:02X}").encode_utf16());
+                out.extend([b'%' as u16, hex(b >> 4), hex(b & 15)]);
             }
         }
     }
