@@ -464,10 +464,10 @@ pub(crate) fn element_rects<E: Eng>(d: &Dom<E>, it: &mut E::Vm, el: NodeId) -> R
 /// top at the point gives the text: the Text fragments of its box (or, for an inline with no box, of the box around it) whose parent is
 /// it or inside it. The nearest line wins (a point in a gap, or past the ends of a line, takes the nearest line and its nearest end), then
 /// the boundary between two letters nearest to `x`, measured as `Pass::x_at` does. `None` when the point holds no text.
-/// Cost: one hit test (`bare_paint::hit`, one pass over the fragments), one scan for the box, then the fragments of that box and the letters of one.
+/// Cost: one hit test (`Geo::hits`), one scan for the box, then the fragments of that box and the letters of one.
 pub(crate) fn text_at(g: &Geo, s: &Scroll, x: f32, y: f32) -> Option<(NodeId, u32)> {
     let doc = g.doc;
-    let top = *bare_paint::hit::hits_scrolled(doc, g.styles, g.layout, g.areas, s, x, y).first()?;
+    let top = *g.hits(s, x, y).first()?;
     let frags = &g.layout.fragments;
     let mut cur = Some(top);
     let (from, to) = loop {
