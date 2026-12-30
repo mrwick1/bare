@@ -458,6 +458,8 @@ pub struct RealmState {
     /// The prototype epoch and the proof that the stock array chain has no named indices.
     array_push_proof: (u64, bool),
     pub(crate) array_ctor: Value,
+    /// The getter `Array[Symbol.species]` of the start.
+    pub(crate) array_species: Value,
     pub error_proto: Obj,
     pub s_object: ShapeId,
     pub s_array: ShapeId,
@@ -530,6 +532,7 @@ impl RealmState {
             .for_each(|o| o.fix(m));
         self.error_protos.fix(m);
         self.array_ctor.fix(m);
+        self.array_species.fix(m);
         self.args_iter.fix(m);
         self.bigint_intrinsics.fix(m);
         self.symbol_ctor.fix(m);
@@ -615,6 +618,7 @@ impl RealmState {
                 array_proto,
                 array_push_proof: (0, false),
                 array_ctor: Value::UNDEFINED,
+                array_species: Value::UNDEFINED,
                 error_proto,
                 s_object,
                 s_array,
@@ -1517,6 +1521,15 @@ impl Realm {
             && !self.shapes.has_indexed_name(o.shape(&self.shapes));
         self.array_push_proof = (self.shapes.proto_epoch(), clean);
         clean
+    }
+
+    /// Is `o` an array with no own named property, and are `constructor` and `Symbol.species` still those of the start? Then the array
+    /// methods make a plain array, and the two reads call no script.
+    pub(crate) fn has_stock_species(&self, o: Obj) -> bool {
+        o.shape(&self.shapes) == self.s_array
+            && !o.has_flag(F_HOST | F_LAZYM)
+            && matches!(self.slot_at(self.array_proto, self.k_constructor), Some(Slot::Data(c)) if c == self.array_ctor)
+            && Realm::obj(self.array_ctor).and_then(|c| self.slot_at(c, self.wk[crate::bi_symbol::SPECIES])).is_some_and(|s| matches!(s, Slot::Acc(get, _) if get == self.array_species))
     }
 
     /// What `o` itself holds for `key`.
