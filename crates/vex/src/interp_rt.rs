@@ -699,6 +699,17 @@ impl std::ops::DerefMut for Realm {
 
 const TYPEOF: [&str; 8] = ["undefined", "object", "boolean", "number", "string", "function", "symbol", "bigint"];
 
+fn element_of(o: Value, key: Value) -> Option<(Obj, u32)> {
+    Some((Realm::obj(o)?, u32::try_from(key.as_int()?).ok()?))
+}
+
+/// `o[key] = v` when `o` is an array with plain elements and has the element. False: nothing changed. Out of line: the loop of the
+/// interpreter keeps its registers.
+#[inline(never)]
+pub(crate) fn put_element(o: Value, key: Value, v: Value) -> bool {
+    element_of(o, key).is_some_and(|(o, i)| o.is_indexed() && !o.has_flag(ODD_ELEMS) && o.put_dense(i, v, false))
+}
+
 impl Realm {
     /// Make an arguments object with own properties for its length and iterator.
     #[inline(never)]
@@ -1537,16 +1548,18 @@ impl Realm {
         o.proto(&self.shapes).and_then(|p| Realm::obj(Value::pointer(Kind::Object, p)))
     }
 
-    /// `o[i] = v` when `o` is an array with plain elements and has element `i`. False: nothing changed.
-    #[inline]
-    pub(crate) fn put_element(&self, o: Obj, i: u32, v: Value) -> bool {
-        o.is_indexed() && !o.has_flag(ODD_ELEMS) && o.put_dense(i, v, false)
+    /// `o[key]` of a typed array with an integer key. None: `o` is something else.
+    #[inline(never)]
+    pub(crate) fn typed_element(&mut self, o: Value, key: Value) -> R<Option<Value>> {
+        let Some((o, i)) = element_of(o, key).filter(|(o, _)| o.is_kind(crate::object::K_TYPED) && !o.has_flag(F_HOST)) else { return Ok(None) };
+        Ok(Some(self.typed_get(o, i as usize)?.unwrap_or(Value::UNDEFINED)))
     }
 
-    /// `o[i] = v` that no script and no prototype can see: a new element of a plain array (a hole, or the next one), or an element of a typed
-    /// array. False: nothing changed, and the caller takes all the steps.
+    /// `o[key] = v` that no script and no prototype can see: a new element of a plain array (a hole, or the next one), or an element of a
+    /// typed array. False: nothing changed, and the caller takes all the steps.
     #[inline(never)]
-    pub(crate) fn add_element(&mut self, o: Obj, i: u32, v: Value) -> R<bool> {
+    pub(crate) fn add_element(&mut self, o: Value, key: Value, v: Value) -> R<bool> {
+        let Some((o, i)) = element_of(o, key) else { return Ok(false) };
         if o.is_indexed() {
             return Ok(!o.has_flag(ODD_ELEMS)
                 && o.proto(&self.shapes) == Some(self.array_proto.cell())

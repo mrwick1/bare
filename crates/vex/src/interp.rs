@@ -59,7 +59,7 @@ use crate::builtins::Outcome;
 use crate::bytecode::{Asm, CF_ARGS, CF_GEN, CF_LINK, Code, ITER_REGS, Ins, Op, STR_EMPTY, STR_SLOT, decode};
 use crate::codes::Codes;
 use crate::gc::Marker;
-use crate::interp_rt::{ErrKind, Feedback, Got, Key, Put, Realm};
+use crate::interp_rt::{ErrKind, Feedback, Got, Key, Put, Realm, put_element};
 use crate::object::{F_ARGS, F_DERIVED, F_HOST, F_LAZYM, F_SLOWIDX, Obj};
 use crate::roots::RootMaps;
 use crate::shapes::{A_C, A_E, A_W};
@@ -2283,12 +2283,8 @@ impl Vm {
                         }
                         gate!();
                         let (recv, key) = (r!(b!()), if opv == Op::GetElemI { key } else { r!(c!()) });
-                        if let (Some(o), Some(i)) = (Realm::obj(recv), key.as_int())
-                            && i >= 0
-                            && o.is_kind(crate::object::K_TYPED)
-                            && !o.has_flag(F_HOST)
-                        {
-                            r!(a!()) = tri!(realm.typed_get(o, i as usize)).unwrap_or(undef);
+                        if let Some(v) = tri!(realm.typed_element(recv, key)) {
+                            r!(a!()) = v;
                             pc = next;
                             continue;
                         }
@@ -2311,19 +2307,13 @@ impl Vm {
                     }
                     Op::SetElem => {
                         let (recv, key, v) = (r!(a!()), r!(b!()), r!(c!()));
-                        if let (Some(o), Some(i)) = (Realm::obj(recv), key.as_int())
-                            && i >= 0
-                            && realm.put_element(o, i as u32, v)
-                        {
+                        if put_element(recv, key, v) {
                             pc = next;
                             continue;
                         }
                         gate!();
                         let (recv, key, v) = (r!(a!()), r!(b!()), r!(c!()));
-                        if let (Some(o), Some(i)) = (Realm::obj(recv), key.as_int())
-                            && i >= 0
-                            && tri!(realm.add_element(o, i as u32, v))
-                        {
+                        if tri!(realm.add_element(recv, key, v)) {
                             pc = next;
                             continue;
                         }
