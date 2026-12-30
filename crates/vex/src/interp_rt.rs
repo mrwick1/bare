@@ -51,7 +51,7 @@ use crate::interp::LazyCompile;
 use crate::reenter::Machine;
 use crate::builtins::{Hint, Native};
 use crate::object::K_PROXY;
-use crate::object::{Ctx, F_ARGS, F_CLASS, F_ELEMS_FIXED, F_ELEMS_RO, F_HOST, F_LAZY, F_LAZYM, F_LEN_RO, F_NATIVE, F_NOEXT, F_PROTO, F_SLOWIDX, K_WRAP, Obj};
+use crate::object::{Ctx, F_ARGS, F_CLASS, F_ELEMS_FIXED, F_ELEMS_RO, F_HOST, F_LAZY, F_LAZYM, F_LEN_RO, F_NATIVE, F_NOEXT, F_PROTO, F_SLOWIDX, K_WRAP, ODD_ELEMS, Obj};
 use crate::shapes::{A_ACC, A_C, A_E, A_W, Entry, ShapeId, Shapes};
 use crate::string::{Chars, Str};
 use crate::value::{Kind, Value};
@@ -699,6 +699,17 @@ impl std::ops::DerefMut for Realm {
 
 const TYPEOF: [&str; 8] = ["undefined", "object", "boolean", "number", "string", "function", "symbol", "bigint"];
 
+fn element_of(o: Value, key: Value) -> Option<(Obj, u32)> {
+    Some((Realm::obj(o)?, u32::try_from(key.as_int()?).ok()?))
+}
+
+/// `o[key] = v` when `o` is an array with plain elements and has the element. False: nothing changed. Out of line: the loop of the
+/// interpreter keeps its registers.
+#[inline(never)]
+pub(crate) fn put_element(o: Value, key: Value, v: Value) -> bool {
+    element_of(o, key).is_some_and(|(o, i)| o.is_indexed() && !o.has_flag(ODD_ELEMS) && o.put_dense(i, v, false))
+}
+
 impl Realm {
     /// Make an arguments object with own properties for its length and iterator.
     #[inline(never)]
@@ -990,13 +1001,14 @@ impl Realm {
                 // SAFETY: the keys of a live table are live cells.
                 self.coll_rechain(o, (h.flags() & crate::object::F_KIND) >> crate::object::KIND_SHIFT, |c| unsafe { crate::heap::moved(c) });
             }
-            // A global cache holds the address of a slot: of the inline slots of the global object, or of its slot record.
+            // A global cache holds the address of a slot: of the inline slots of the global object, of its slot record, or of the context
+            // of a global lexical binding.
             let g = self.state.global;
             // SAFETY: a live cell starts with its header.
             let n = self.shapes.of(unsafe { g.cell().cast::<crate::cell::CellHeader>().read() }).slots;
             // SAFETY: the global object and its slot record are live cells; `moved` reads the header of their block.
             let moved = |a: *mut Value| unsafe { crate::heap::moved(std::ptr::NonNull::new(a.cast::<u8>()).expect("a slot")) };
-            if unsafe { crate::heap::moved(g.cell()) } || (n > 0 && (moved(g.slot_addr(&self.shapes, 0)) || moved(g.slot_addr(&self.shapes, n - 1)))) {
+            if unsafe { crate::heap::moved(g.cell()) } || !self.lex.is_empty() || (n > 0 && (moved(g.slot_addr(&self.shapes, 0)) || moved(g.slot_addr(&self.shapes, n - 1)))) {
                 self.shapes.watch(g.cell().as_ptr() as usize);
                 self.shapes.changed(g.cell().as_ptr() as usize);
             }
@@ -1534,6 +1546,31 @@ impl Realm {
     /// The prototype of an object as an object.
     pub(crate) fn proto_of(&self, o: Obj) -> Option<Obj> {
         o.proto(&self.shapes).and_then(|p| Realm::obj(Value::pointer(Kind::Object, p)))
+    }
+
+    /// `o[key]` of a typed array with an integer key. None: `o` is something else.
+    #[inline(never)]
+    pub(crate) fn typed_element(&mut self, o: Value, key: Value) -> R<Option<Value>> {
+        let Some((o, i)) = element_of(o, key).filter(|(o, _)| o.is_kind(crate::object::K_TYPED) && !o.has_flag(F_HOST)) else { return Ok(None) };
+        Ok(Some(self.typed_get(o, i as usize)?.unwrap_or(Value::UNDEFINED)))
+    }
+
+    /// `o[key] = v` that no script and no prototype can see: a new element of a plain array (a hole, or the next one), or an element of a
+    /// typed array. False: nothing changed, and the caller takes all the steps.
+    #[inline(never)]
+    pub(crate) fn add_element(&mut self, o: Value, key: Value, v: Value) -> R<bool> {
+        let Some((o, i)) = element_of(o, key) else { return Ok(false) };
+        if o.is_indexed() {
+            return Ok(!o.has_flag(ODD_ELEMS)
+                && o.proto(&self.shapes) == Some(self.array_proto.cell())
+                && self.clean_array_push_prototypes()
+                && (o.put_dense(i, v, true) || (i == o.len() && o.append_dense(&mut self.heap, v).is_some())));
+        }
+        let typed = o.is_kind(crate::object::K_TYPED) && !o.has_flag(F_HOST) && !self.typed_immutable(o);
+        if typed {
+            self.typed_set(o, Some(i as usize), v)?;
+        }
+        Ok(typed)
     }
 
     pub(crate) fn clean_array_push_prototypes(&mut self) -> bool {
@@ -2257,31 +2294,33 @@ impl Realm {
         }
     }
 
-    /// Make the entry of the global site `site` for the own data property in slot `slot` of the global object. The first run only marks
-    /// the site (as for a property site), the second makes the entry.
-    fn fill_global(&mut self, fb: &mut Feedback, site: usize, slot: u32) {
+    /// Make the entry of the global site `site` for the value at `slot`: an own data property of the global object, or a global lexical binding
+    /// that has its value. The first run only marks the site (as for a property site), the second makes the entry.
+    fn fill_global(&mut self, fb: &mut Feedback, site: usize, slot: *mut Value) {
         let c = &mut fb.caches[site];
         if c.state == FRESH {
             c.state = SEEN;
         } else {
-            *c = Cache::global_entry(self.shapes.watch_tag(), self.global.slot_addr(&self.shapes, slot));
+            *c = Cache::global_entry(self.shapes.watch_tag(), slot);
         }
     }
 
-    /// `GetGlobal`: the property of the global object, or a `ReferenceError` when it is not there. A global lexical binding comes first and
-    /// has no entry (`declare_lex` changes the tag). The global is an ordinary object. Its own data properties come before lazy
+    /// `GetGlobal`: the property of the global object, or a `ReferenceError` when it is not there. A global lexical binding comes first; its
+    /// entry has the address of its slot in the context (`declare_lex` and a collection that moves cells change the tag). The global is an ordinary object. Its own data properties come before lazy
     /// and inherited host properties. The cache guards the slot address with the global mutation tag, which also covers changes
     /// to a dictionary shape in place. Accessors and inherited properties use the slow lookup.
     pub fn get_global_slow(&mut self, fb: &mut Feedback, site: usize, name: Str) -> R<Got> {
         if let Some(v) = self.lex_get(name) {
-            return Ok(Got::Val(v?));
+            let v = v?;
+            self.fill_global(fb, site, self.lex_addr(name));
+            return Ok(Got::Val(v));
         }
         let o = self.global;
         let id = o.shape(&self.shapes);
         if let Some(e) = self.shapes.find(id, name)
             && e.attrs() & A_ACC == 0
         {
-            self.fill_global(fb, site, e.slot());
+            self.fill_global(fb, site, o.slot_addr(&self.shapes, e.slot()));
             return Ok(Got::Val(o.slot(&self.shapes, e.slot())));
         }
         if self.is_lazy_regexp(name) {
@@ -2306,6 +2345,7 @@ impl Realm {
     pub fn set_global_slow(&mut self, fb: &mut Feedback, site: usize, name: Str, v: Value, strict: bool) -> R<Put> {
         if let Some(res) = self.lex_put(name, v) {
             res?;
+            self.fill_global(fb, site, self.lex_addr(name));
             return Ok(Put::Done);
         }
         let o = self.global;
@@ -2314,7 +2354,7 @@ impl Realm {
             && e.attrs() & (A_ACC | A_W) == A_W
         {
             o.set_slot(&self.shapes, e.slot(), v);
-            self.fill_global(fb, site, e.slot());
+            self.fill_global(fb, site, o.slot_addr(&self.shapes, e.slot()));
             return Ok(Put::Done);
         }
         if strict && !self.has_prop(o.value(), Key::Name(name))? {
@@ -2688,6 +2728,9 @@ impl Realm {
             // SAFETY: an object of the shape `s_func` has its two slots at these places (found in `new`).
             let (code, ctx) = unsafe { (o.read_inline(self.loc_code), o.read_inline(self.loc_ctx)) };
             return Some((code.as_int()? as usize, ctx));
+        }
+        if Realm::obj(v).is_some_and(|o| o.has_flag(F_NATIVE)) {
+            return None;
         }
         self.function_other(v)
     }

@@ -16,6 +16,8 @@ mod error_names;
 #[allow(unsafe_code)]
 mod error_stack;
 mod census;
+#[cfg(test)]
+mod global_let_tests;
 mod copy_plan;
 #[cfg(test)]
 mod copy_plan_tests;
@@ -81,6 +83,8 @@ mod bi_buffer;
 mod bi_typed;
 #[cfg(test)]
 mod top_lex_tests;
+#[cfg(test)]
+mod elem_write_tests;
 mod bi_text;
 #[cfg(test)]
 mod bi_text_ops_tests;
