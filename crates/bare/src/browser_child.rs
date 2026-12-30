@@ -895,7 +895,7 @@ impl<E: Eng> Browser<E> {
             b.use_virtual_clock();
         }
         // A frame or a worker of a live page waits for no download in its turn either: the page and its other children go on.
-        if self.live() && !matches!(of, Of::Service(_)) {
+        if self.live() {
             b.dom.fetch.live.set(true);
             b.dom.scripts.split.set(true);
         }
