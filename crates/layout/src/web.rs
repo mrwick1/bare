@@ -901,14 +901,28 @@ pub fn kerning(chain: u16, a: char, b: char) -> i32 {
     width(chain, &both) as i32 - width_of(chain, a) as i32 - width_of(chain, b) as i32
 }
 
+/// The width of the word at the start of `text`, `len` bytes long, when it is ASCII and one face draws all of printable ASCII, with a
+/// `size-adjust` that leaves its widths as they are: one look at the face for the whole word. `None`: ask `width_in`.
+pub fn ascii_width(chain: u16, text: &str, len: usize) -> Option<Units> {
+    with(|r| {
+        let n = r.chains.borrow().get(chain as usize).and_then(|ch| r.ascii(ch))?;
+        let i = &r.insts.borrow()[n as usize];
+        if i.adjust == 1.0 { i.tables.ascii_width(text, len) } else { None }
+    })
+    .flatten()
+}
+
 /// `kerning` of a space and the letter `c` after it.
 pub fn after_space(chain: u16, c: char) -> i32 {
-    with(|r| match r.pick(chain, ' ') {
-        Pick::Web(n) if r.pick(chain, c) == Pick::Web(n) => {
-            let i = &r.insts.borrow()[n as usize];
-            (i.tables.after_space(c) as f32 * i.adjust).round() as i32
-        }
-        _ => 0,
+    with(|r| {
+        let one = if matches!(c, ' '..='~') { r.chains.borrow().get(chain as usize).and_then(|ch| r.ascii(ch)) } else { None };
+        let n = match one.map_or_else(|| r.pick(chain, ' '), Pick::Web) {
+            Pick::Web(n) if one.is_some() || r.pick(chain, c) == Pick::Web(n) => n,
+            _ => return 0,
+        };
+        let i = &r.insts.borrow()[n as usize];
+        let k = i.tables.after_space(c);
+        if i.adjust == 1.0 { k as i32 } else { (k as f32 * i.adjust).round() as i32 }
     })
     .unwrap_or(0)
 }
