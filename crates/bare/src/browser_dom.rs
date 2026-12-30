@@ -59,24 +59,42 @@ pub(crate) fn pick(doc: &Document, root: NodeId, mut candidates: Vec<NodeId>, wo
     }
     candidates.sort_unstable_by_key(|n| n.index());
     candidates.dedup();
-    // Walk only the branches that hold a hit.
-    let branches: std::collections::HashSet<NodeId> = candidates.iter().flat_map(|&n| ups(n)).collect();
+    // Walk only the branches that hold a hit. `mask` has a bit for each hit and each branch: most children of a long list stop at that test.
+    let mut mask = [0u64; 16];
+    let bit = |n: NodeId| (n.index() >> 6 & 15, 1u64 << (n.index() & 63));
+    let mut branches = std::collections::HashSet::new();
+    for &n in &candidates {
+        for p in std::iter::once(n).chain(ups(n)) {
+            let (word, b) = bit(p);
+            mask[word] |= b;
+            if p != n && !branches.insert(p) {
+                break;
+            }
+        }
+    }
     let mut out = Vec::with_capacity(candidates.len());
     let mut next = doc.children(root).next();
     while let Some(n) = next {
         *work += 1;
-        if candidates.binary_search_by_key(&n.index(), |c| c.index()).is_ok() {
-            out.push(n);
-            if out.len() == candidates.len() {
-                break;
+        let (word, b) = bit(n);
+        if mask[word] & b != 0 {
+            if candidates.binary_search_by_key(&n.index(), |c| c.index()).is_ok() {
+                out.push(n);
+                if out.len() == candidates.len() {
+                    break;
+                }
+            }
+            if branches.contains(&n) && let Some(c) = doc.children(n).next() {
+                next = Some(c);
+                continue;
             }
         }
-        next = if branches.contains(&n) { doc.children(n).next() } else { None };
         let mut up = n;
-        while next.is_none() && up != root {
-            next = doc.next_sibling(up);
-            let Some(p) = doc.parent(up) else { break };
+        next = doc.next_sibling(up);
+        while next.is_none() {
+            let Some(p) = doc.parent(up).filter(|&p| p != root) else { break };
             up = p;
+            next = doc.next_sibling(up);
         }
     }
     out

@@ -12,7 +12,9 @@ const MIN_NODES: usize = 512;
 /// The index is made when the queries for a name walked this many times the nodes of the document: the build costs about three walks.
 const WALKS: usize = 4;
 /// The most elements kept for one name.
-const MAX: usize = 64;
+const MAX: usize = 256;
+/// A name with more than one element for this many nodes of the arena is walked: to order that many hits costs as much.
+const RARE: usize = 16;
 
 /// A name that the index knows. An `[attr]` test of any kind needs an element with the attribute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,7 +105,7 @@ impl Document {
         if ix.seen < self.nodes.len() {
             *work += (self.nodes.len() - ix.seen) as u64;
             for i in std::mem::replace(&mut ix.seen, self.nodes.len())..self.nodes.len() {
-                self.index_names(ix, NodeId::from_index(i));
+                self.index_names(ix, NodeId::from_index(i), true);
             }
         }
         if !ix.dirty.is_empty() {
@@ -112,7 +114,7 @@ impl Document {
             dirty.dedup();
             *work += dirty.len() as u64;
             for el in dirty.drain(..) {
-                self.index_names(ix, el);
+                self.index_names(ix, el, false);
             }
             ix.dirty = dirty;
         }
@@ -122,18 +124,22 @@ impl Document {
     /// The elements that can have the class `name`: all that have it, and maybe others, in no order. `None` when the caller must walk the tree: the
     /// name is on many elements, or there is no index. `work` gets the steps done.
     pub fn class_candidates(&self, name: &str, work: &mut u64) -> Option<Vec<NodeId>> {
-        self.name_index(work)?.list(ClassTable::hash(name)).map(<[_]>::to_vec)
+        self.name_index(work)?.list(ClassTable::hash(name)).filter(|l| self.rare(l)).map(<[_]>::to_vec)
     }
 
     /// `class_candidates` for an element that must have all of `names`: the elements of the rarest one.
     pub fn name_candidates(&self, names: impl Iterator<Item = Named>, work: &mut u64) -> Option<Vec<NodeId>> {
         let ix = self.name_index(work)?;
-        names.filter_map(|n| ix.list(self.name_key(n))).min_by_key(|l| l.len()).map(<[_]>::to_vec)
+        names.filter_map(|n| ix.list(self.name_key(n))).min_by_key(|l| l.len()).filter(|l| self.rare(l)).map(<[_]>::to_vec)
     }
 
     /// Does the index say that no element has one of `names`? `false` is maybe.
     pub fn name_absent(&self, mut names: impl Iterator<Item = Named>, work: &mut u64) -> bool {
         self.name_index(work).is_some_and(|ix| names.any(|n| !ix.names.contains_key(&self.name_key(n))))
+    }
+
+    fn rare(&self, list: &[NodeId]) -> bool {
+        list.len() * RARE <= self.nodes.len()
     }
 
     fn name_key(&self, name: Named) -> u64 {
@@ -144,15 +150,15 @@ impl Document {
         }
     }
 
-    fn index_names(&self, ix: &mut ClassIndex, el: NodeId) {
+    fn index_names(&self, ix: &mut ClassIndex, el: NodeId, new: bool) {
         let NodeData::Element { name, attrs } = self.nodes[el.index()].data else { return };
         // The name of an element never changes.
-        ix.add(atom_key(1, name), el, |_| true);
+        ix.add(atom_key(1, name), el, new, |_| true);
         for a in self.attrs(attrs) {
-            ix.add(atom_key(2, a.name), el, |n| self.attr_span(n, a.name).is_some());
+            ix.add(atom_key(2, a.name), el, new, |n| self.attr_span(n, a.name).is_some());
             if a.name == Atom::CLASS {
                 for word in self.text(a.value).split_ascii_whitespace() {
-                    ix.add(ClassTable::hash(word), el, |n| self.attr(n, Atom::CLASS).is_some_and(|c| c.split_ascii_whitespace().any(|w| w == word)));
+                    ix.add(ClassTable::hash(word), el, new, |n| self.attr(n, Atom::CLASS).is_some_and(|c| c.split_ascii_whitespace().any(|w| w == word)));
                 }
             }
         }
@@ -170,8 +176,8 @@ impl ClassIndex {
         }
     }
 
-    /// `el` has the name of `key`. `has` says if an element still has it.
-    fn add(&mut self, key: u64, el: NodeId, has: impl Fn(NodeId) -> bool) {
+    /// `el` has the name of `key`. `new`: it was never read before. `has` says if an element still has the name.
+    fn add(&mut self, key: u64, el: NodeId, new: bool, has: impl Fn(NodeId) -> bool) {
         use std::collections::hash_map::Entry;
         let bucket = match self.names.entry(key) {
             Entry::Vacant(v) => {
@@ -183,7 +189,7 @@ impl ClassIndex {
         match bucket {
             Bucket::One(n) if *n == el => {}
             Bucket::One(n) => *bucket = Bucket::Few(vec![*n, el]),
-            Bucket::Few(v) if v.contains(&el) => {}
+            Bucket::Few(v) if v.last() == Some(&el) || !new && v.contains(&el) => {}
             Bucket::Few(v) => {
                 // A class that goes from element to element (`selected`) leaves the old ones here.
                 if v.len() == MAX {
