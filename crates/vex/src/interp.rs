@@ -876,6 +876,11 @@ impl Vm {
                         continue;
                     }
                 }
+                if fb.caches[$site].len && let Some(v) = Realm::fast_len(recv) {
+                    r!($dst) = v;
+                    pc = $next;
+                    continue;
+                }
                 gate!();
                 let n = name!($site);
                 match tri!(realm.get_field_slow(fb, $site, n, recv)) {
