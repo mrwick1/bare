@@ -439,8 +439,9 @@ impl Page {
     /// capture, and not before an `expect`.
     pub fn images_pending(&mut self) -> bool {
         // The styles of the frame say which CSS pictures the page needs. Make the frame when there is none, and when no picture is on its way
-        // (a capture needs it anyway): not at each arrival, that would lay the page out again for each picture.
-        if self.images_level() > 0 && (self.frame.is_none() || !self.images.pending()) {
+        // (a capture needs it anyway): not at each arrival, that would lay the page out again for each picture. A font that is on its way changes
+        // the layout too, and the capture waits for it.
+        if self.images_level() > 0 && (self.frame.is_none() || !self.images.pending() && !self.fonts_pending()) {
             self.frame_now();
         }
         // Look now: a loaded page with no picture needs no tick to say so.
