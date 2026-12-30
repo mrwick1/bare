@@ -193,11 +193,15 @@ impl Live {
             Kind::Animation { count: INFINITE, .. } if self.dur_ms > 0.0 => f64::INFINITY,
             Kind::Animation { count, .. } => self.dur_ms * count as f64 / 1000.0,
             Kind::Transition { .. } => self.dur_ms,
+            Kind::Script(ref s) => s.end(),
         }
     }
 
     /// Where in the steps it is at `now`: 0 to 1, or `None` when it shows nothing.
     fn place(&self, now: f64) -> Option<f64> {
+        if let Kind::Script(s) = &self.kind {
+            return s.place(now);
+        }
         let t = self.paused.unwrap_or(now) - self.start;
         let Kind::Animation { count, .. } = self.kind else {
             return (t < self.dur_ms).then(|| (t / self.dur_ms).max(0.0));
@@ -224,10 +228,17 @@ impl Live {
     }
 
     /// What it shows at `now`, as declarations.
-    fn shows(&self, now: f64) -> Option<String> {
+    /// `over`: the properties that a script animates, which a transition leaves alone.
+    fn shows(&self, now: f64, over: &[(NodeId, &str)]) -> Option<String> {
         let p = self.place(now).filter(|_| !self.cancelled)?;
-        let end = if matches!(self.kind, Kind::Transition { .. }) { "!important;" } else { ";" };
-        Some(self.tracks.iter().map(|t| format!("{}:{}{end}", t.name, t.at(p))).collect())
+        let transition = matches!(self.kind, Kind::Transition { .. });
+        let end = if transition { "!important;" } else { ";" };
+        Some(self.tracks.iter().filter(|t| !transition || !over.contains(&(self.node, &t.name))).map(|t| format!("{}:{}{end}", t.name, t.at(p))).collect())
+    }
+
+    /// The properties and their values at `now`.
+    pub(super) fn values(&self, now: f64) -> Vec<(String, String)> {
+        self.place(now).map(|p| self.tracks.iter().map(|t| (t.name.clone(), t.at(p))).collect()).unwrap_or_default()
     }
 
     /// The value of the first track at `now`, and how far the transition is.
@@ -238,7 +249,7 @@ impl Live {
 
     /// Does what it shows change with the time?
     fn moves(&self) -> bool {
-        !self.cancelled && !self.done && self.paused.is_none() && !self.tracks.is_empty()
+        !self.cancelled && !self.done && self.paused.is_none() && !self.tracks.is_empty() && !matches!(&self.kind, Kind::Script(s) if s.hold.is_some())
     }
 }
 
@@ -246,10 +257,11 @@ impl State {
     fn shown_at(&self, now: f64) -> BTreeMap<u64, (NodeId, String)> {
         let mut ids: Vec<(&u64, &Live)> = self.live.iter().filter(|l| !l.1.tracks.is_empty()).collect();
         // The transitions come last, and the later animation wins.
-        ids.sort_unstable_by_key(|(id, l)| (matches!(l.kind, Kind::Transition { .. }), **id));
+        ids.sort_unstable_by_key(|(id, l)| (matches!(l.kind, Kind::Transition { .. }), matches!(l.kind, Kind::Script(_)), **id));
+        let over: Vec<(NodeId, &str)> = ids.iter().filter(|(_, l)| matches!(l.kind, Kind::Script(_)) && l.place(now).is_some()).flat_map(|(_, l)| l.tracks.iter().map(|t| (l.node, &*t.name))).collect();
         let mut out: BTreeMap<u64, (NodeId, String)> = BTreeMap::new();
         for (_, l) in ids {
-            if let Some(t) = l.shows(now) {
+            if let Some(t) = l.shows(now, &over) {
                 out.entry(l.node.index() as u64).or_insert_with(|| (l.node, String::new())).1.push_str(&t);
             }
         }
@@ -260,7 +272,8 @@ impl State {
 impl<E: Eng> Dom<E> {
     /// Before a cascade: a page that changed shows its own values (`motion_seen` looks at them), any other page the values of now.
     pub(crate) fn motion_before(&self) {
-        if self.motion.s.borrow().live.is_empty() {
+        let none = |s: &State| s.live.is_empty() && s.shown.is_empty();
+        if none(&self.motion.s.borrow()) {
             return;
         }
         if !self.motion_key_changed(self.motion_key()) {
@@ -279,11 +292,12 @@ impl<E: Eng> Dom<E> {
         let now = self.now_ms();
         let (new, old) = {
             let mut s = self.motion.s.borrow_mut();
-            let due = force || s.live.values().any(Live::moves) && !(0.0..FRAME_MS).contains(&(now - s.sampled));
+            let due = force || s.stale || s.live.values().any(Live::moves) && !(0.0..FRAME_MS).contains(&(now - s.sampled));
             if !due || s.live.is_empty() && s.shown.is_empty() {
                 return;
             }
             s.sampled = now;
+            s.stale = false;
             (s.shown_at(now), std::mem::take(&mut s.shown))
         };
         let mut doc = self.doc.borrow_mut();
@@ -299,12 +313,13 @@ impl<E: Eng> Dom<E> {
 
     /// For a frame: show the values of now. `true` when they go on changing.
     pub(crate) fn motion_step(&self) -> bool {
-        if self.motion.s.borrow().live.is_empty() {
+        let stale = self.motion.s.borrow().stale;
+        if self.motion.s.borrow().live.is_empty() && !stale {
             return false;
         }
         if !self.motion_key_changed(self.motion_key()) {
             self.motion_sample(false);
         }
-        self.motion.s.borrow().live.values().any(Live::moves)
+        stale || self.motion.s.borrow().live.values().any(Live::moves)
     }
 }

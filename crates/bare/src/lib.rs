@@ -266,6 +266,8 @@ mod browser_motion_start_tests;
 #[cfg(test)]
 mod browser_motion_time_tests;
 #[cfg(test)]
+mod browser_web_animations_tests;
+#[cfg(test)]
 mod browser_aria_tests;
 #[cfg(test)]
 mod browser_has_work_tests;

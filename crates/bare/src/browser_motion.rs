@@ -36,6 +36,8 @@
 
 #[path = "browser_motion_draw.rs"]
 mod draw;
+#[path = "browser_motion_script.rs"]
+pub(crate) mod script;
 
 use crate::eng::{Eng, Fault, Ops};
 use bare_css::mix::Ease;
@@ -66,6 +68,8 @@ enum Kind {
     /// `from` and `part`: the "reversing-adjusted start value" and the "reversing shortening factor" of the standard.
     Transition { name: String, to: String, from: String, part: f64 },
     Animation { name: String, dur_ms: f64, count: i64 },
+    /// `element.animate()` (`browser_motion_script.rs`).
+    Script(Box<script::Script>),
 }
 
 struct Live {
@@ -100,6 +104,10 @@ struct State {
     /// The elements that have declarations of `motion_sample`, and the time of the last one.
     shown: Vec<NodeId>,
     sampled: f64,
+    /// A script moved, stopped or dropped an animation since the last sample.
+    stale: bool,
+    /// The function of `shims/animation.js` that takes the number of an animation that ended.
+    fire: Option<bare_js_api::Persistent>,
     /// The last sample after which an end told the page to look again (`animation_ended`).
     told: f64,
     /// The time of the last task that looked at the page. All that was due by then happened in that step, as in a browser that updates its
@@ -474,6 +482,7 @@ impl<E: Eng> Dom<E> {
                 }
             }
         }
+        self.motion_script_tracks(it, styles)?;
         self.motion.s.borrow_mut().prev = Some(styles.map());
         Ok(())
     }
@@ -492,18 +501,26 @@ impl<E: Eng> Dom<E> {
         let cache = self.computed.cache.borrow();
         let Some(built) = cache.as_ref() else { return Ok(none) };
         let steps: Vec<draw::Step> = built.rules.frames(&a.name).into_iter().map(|(at, text)| draw::step(at, text)).filter(|s| !s.text.is_empty()).collect();
+        drop(cache);
+        Ok((self.motion_steps(it, n, &steps, &ease, add)?.unwrap_or_default(), way, fill))
+    }
+
+    /// The values of `steps` on the element `n`. `None`: it has no style now.
+    fn motion_steps(&self, it: &mut E::Vm, n: NodeId, steps: &[draw::Step], ease: &Ease, add: bool) -> R<E, Option<Vec<Track>>> {
         if steps.is_empty() {
-            return Ok((Vec::new(), way, fill));
+            return Ok(Some(Vec::new()));
         }
+        let cache = self.computed.cache.borrow();
+        let Some(built) = cache.as_ref() else { return Ok(None) };
         // The steps are styled in styles of their own: the ones of the page are in use.
         let mut own = self.motion.steps.borrow_mut();
         let doc = self.doc.borrow();
         let own = own.get_or_insert_with(|| Rc::new(built.rules.compute_kept(&doc)));
         it.charge_o(steps.len() as u64 * 32)?;
         let texts: Vec<&str> = steps.iter().map(|s| &*s.text).collect();
-        let Some(with) = Rc::get_mut(own).and_then(|s| built.rules.style_steps(&doc, s, n, &texts)) else { return Ok((Vec::new(), way, fill)) };
+        let Some(with) = Rc::get_mut(own).and_then(|s| built.rules.style_steps(&doc, s, n, &texts)) else { return Ok(None) };
         let base = own.style(n).expect("styled above");
-        Ok((draw::tracks(own, base, &steps, &with, &ease, add), way, fill))
+        Ok(Some(draw::tracks(own, base, steps, &with, ease, add)))
     }
 
     /// `animation-play-state` of a running animation.
@@ -605,6 +622,9 @@ impl<E: Eng> Dom<E> {
     /// Run one step of the task of a transition or an animation.
     pub(crate) fn motion_task(&self, it: &mut E::Vm, id: u64, step: u8) -> R<E, ()> {
         let _caller = crate::force::tag("motion task");
+        if self.motion.s.borrow().live.get(&id).is_some_and(|l| matches!(l.kind, Kind::Script(_))) {
+            return self.motion_script_end(it, id);
+        }
         // The element may be gone: the cascade finds it and cancels. That needs a change of the page, and the key says if there was one.
         // With no change the cascade would find nothing, and its sample of the animations would restyle all the animated elements: it is
         // due each 16 ms, so N start tasks at N elements cost N times that restyle. A read or a frame takes the sample.
@@ -691,17 +711,24 @@ impl<E: Eng> Dom<E> {
             let mut s = self.motion.s.borrow_mut();
             if s.told != s.sampled {
                 s.told = s.sampled;
-                // This is no change that starts or ends another one: the next task needs no cascade of the page for it.
-                let seen = s.last_key == Some(self.motion_key());
-                self.doc.borrow_mut().animation_ended();
-                if seen {
-                    s.last_key = Some(self.motion_key());
-                }
+                drop(s);
+                self.motion_look_again();
             }
         } else if animation {
             self.motion_next_iteration(id)?;
         }
         self.motion_fire(it, node, ty, if animation { "animationName" } else { "propertyName" }, &name, elapsed)
+    }
+
+    /// Tell the observers of the page that something moved. This is no change that starts or ends another animation: the next task needs no cascade
+    /// of the page for it.
+    fn motion_look_again(&self) {
+        let seen = !self.motion_key_changed(self.motion_key());
+        self.doc.borrow_mut().animation_ended();
+        if seen {
+            let key = self.motion_key();
+            self.motion.s.borrow_mut().last_key = Some(key);
+        }
     }
 
     fn motion_fire(&self, it: &mut E::Vm, n: NodeId, ty: &str, key: &str, name: &str, elapsed: f64) -> R<E, ()> {

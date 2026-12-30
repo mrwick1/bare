@@ -1108,6 +1108,7 @@ impl<E: Eng> Dom<E> {
         // A cascade that is kept is updated for the changes (below), which costs what they reach, so it stays the way for a page that has one.
         if let Some(el) = lazy
             && built.last[0].is_none()
+            && !self.motion_lives()
             && !built.motion.get().unwrap_or_else(|| {
                 let m = built.rules.has_motion();
                 built.motion.set(Some(m));
