@@ -383,9 +383,21 @@ pub(crate) fn parse<E: Eng>(text: &str, lim: Lim, charge: Charge<E>) -> F<Vec<De
         return Err(Fail::Decls);
     }
     let mut list: Vec<Decl> = Vec::with_capacity(parsed.len());
+    // What the block has so far. A declaration that repeats nothing goes to the end, with no walk of the list.
+    let (mut seen, mut names) = (Mask::NONE, std::collections::HashSet::new());
     for p in &parsed {
-        charge(1 + (p.value.len() / 8 + list.len()) as u64)?;
-        absorb(&mut list, classify(&p.name, p.value, p.important), true);
+        let new = classify(&p.name, p.value, p.important);
+        let fresh = match new.kind {
+            Kind::Opaque => true,
+            // In a short block the walk costs less than the hash.
+            Kind::Custom | Kind::Whole => parsed.len() > 16 && names.insert(&*p.name),
+            Kind::Long | Kind::Short => (seen & new.mask).is_empty(),
+        };
+        charge(1 + (p.value.len() / 8 + if fresh { 0 } else { list.len() }) as u64)?;
+        if !named(new.kind) {
+            seen |= new.mask;
+        }
+        if fresh { list.push(new) } else { absorb(&mut list, new, true) }
     }
     Ok(list)
 }
@@ -705,6 +717,10 @@ pub(crate) fn serialize<E: Eng>(list: &[Decl], lim: Lim, s: &mut String, charge:
     }
     Ok(Serialized { exact: out.exact, pending })
 }
+
+#[cfg(test)]
+#[path = "browser_style_vars_tests.rs"]
+mod vars;
 
 #[cfg(test)]
 #[path = "browser_style_pending_tests.rs"]

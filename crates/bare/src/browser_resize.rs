@@ -33,13 +33,11 @@
 //! Bounds (`Limit(Host(name))`): `resize-observers` (live observers), `resize-observations` (all observations together).
 
 use crate::eng::{Eng, Fault, Ops};
-use crate::browser_geometry::Lay;
 use crate::browser_sources::Roots;
 use crate::browser_used::Ctx;
 use crate::browser::*;
-use bare_css::cascade::Styles;
 use bare_css::values::Property;
-use bare_layout::boxes::{Kind, Tree};
+use bare_layout::boxes::Kind;
 use bare_layout::fragment::{Kind as FragKind, Rect};
 use bare_html::dom::{Document, NodeId};
 use bare_js_api::{Args, Engine, HostFn, Local, Type};
@@ -267,14 +265,14 @@ impl Sizes {
     }
 }
 
-fn sizes_of(doc: &Document, tree: &Tree, styles: &Styles, used: &Lay, border: Option<Rect>, el: NodeId) -> Sizes {
-    let Some(style) = styles.style(el) else { return Sizes::default() };
+fn sizes_of(cx: &Ctx, border: Option<Rect>, el: NodeId) -> Sizes {
+    let Some(style) = cx.styles.style(el) else { return Sizes::default() };
     // No box (`display: none`) or a non-replaced inline box: 0 x 0 (an ancestor with no box leaves no fragment, below).
-    if matches!(tree.kind(el), Kind::Inline | Kind::Break | Kind::None) {
+    if matches!(cx.tree.kind(el), Kind::Inline | Kind::Break | Kind::None) {
         return Sizes::default();
     }
     let Some(r) = border else { return Sizes::default() };
-    let [pt, pr, pb, pl] = Ctx::new(doc, styles, &used.layout, &used.areas, el).paddings_near(el);
+    let [pt, pr, pb, pl] = cx.paddings_near(el);
     let b = |p| style.px(p).max(0.0);
     let w = (r.w - b(Property::BorderLeftWidth) - b(Property::BorderRightWidth) - pl - pr).max(0.0);
     let h = (r.h - b(Property::BorderTopWidth) - b(Property::BorderBottomWidth) - pt - pb).max(0.0);
@@ -341,11 +339,12 @@ impl<E: Eng> Dom<E> {
             }
         }
         let doc = self.doc.borrow();
-        let tree = Tree::new(&doc, &styles);
+        // One for all targets: a new one looks up some 30 names of the document.
+        let cx = Ctx::new(&doc, &styles, layout, &used.areas, doc.root());
         let mut out = HashMap::with_capacity(boxes.len());
         for (t, border) in boxes {
             it.charge_o(1)?;
-            out.insert(t, sizes_of(&doc, &tree, &styles, &used, border, t));
+            out.insert(t, sizes_of(&cx, border, t));
         }
         Ok(out)
     }

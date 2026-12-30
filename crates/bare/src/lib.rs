@@ -741,7 +741,11 @@ mod browser_svg_em_size_tests;
 #[cfg(test)]
 mod browser_cssfix_tests;
 #[cfg(test)]
+mod browser_computed_num_tests;
+#[cfg(test)]
 mod browser_storage_tests;
+#[cfg(test)]
+mod browser_storage_items_tests;
 #[cfg(test)]
 mod browser_cookie_tests;
 #[cfg(test)]

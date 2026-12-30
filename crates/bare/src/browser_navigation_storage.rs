@@ -40,7 +40,7 @@ use crate::eng::NamedOp;
 use bare_js_api::Pending;
 use bare_js_api::{Args, Engine as _, Local, Str, Type};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use crate::profile::Profile;
@@ -55,17 +55,44 @@ pub struct StorageLimits {
 
 impl Default for StorageLimits {
     fn default() -> Self {
-        // 5M UTF-16 units is about the 10 MB of a browser quota.
-        StorageLimits { max_origins: 64, max_entries: 1024, max_origin_units: 5 << 20, max_total_units: 16 << 20 }
+        // 5M UTF-16 units is about the 10 MB of a browser quota. A browser has no bound for the entries: ours keeps the memory of
+        // millions of empty items out.
+        StorageLimits { max_origins: 64, max_entries: 1 << 17, max_origin_units: 5 << 20, max_total_units: 16 << 20 }
     }
 }
 
-/// Key and value, UTF-16.
-type Item = (Box<[u16]>, Box<[u16]>);
+/// The items of an origin, in the order of their insertion. Each has a number that grows with the order: a key gives the number, and the
+/// number gives the place by a binary search. So a removal moves the items after it, but it changes no number.
+#[derive(Default)]
+struct Items {
+    /// Number, key and value, UTF-16.
+    list: VecDeque<(u64, Arc<[u16]>, Box<[u16]>)>,
+    numbers: HashMap<Arc<[u16]>, u64>,
+}
+
+impl Items {
+    fn find(&self, key: &[u16]) -> Option<usize> {
+        let n = self.numbers.get(key)?;
+        self.list.binary_search_by_key(n, |i| i.0).ok()
+    }
+
+    fn push(&mut self, key: &[u16], value: &[u16]) {
+        let (n, key) = (self.list.back().map_or(0, |i| i.0 + 1), Arc::<[u16]>::from(key));
+        self.numbers.insert(key.clone(), n);
+        self.list.push_back((n, key, value.into()));
+    }
+
+    /// Remove the item at a place that `find` gave. Gives its size in units.
+    fn remove(&mut self, at: usize) -> usize {
+        let (_, k, v) = self.list.remove(at).expect("found");
+        self.numbers.remove(&k);
+        k.len() + v.len()
+    }
+}
 
 #[derive(Default)]
 struct Area {
-    items: Vec<Item>,
+    items: Items,
     units: usize,
     /// The `rev` of the last write. The least recent origin goes first when a new origin needs a slot.
     used: u64,
@@ -396,19 +423,20 @@ impl WebStorage {
 
     pub(crate) fn get(&self, session: bool, origin: &str, key: &[u16]) -> Option<Box<[u16]>> {
         let a = self.areas(session);
-        a.by_origin.get(origin)?.items.iter().find(|(k, _)| **k == *key).map(|(_, v)| v.clone())
+        let items = &a.by_origin.get(origin)?.items;
+        items.find(key).map(|p| items.list[p].2.clone())
     }
 
     pub(crate) fn len(&self, session: bool, origin: &str) -> usize {
-        self.areas(session).by_origin.get(origin).map_or(0, |a| a.items.len())
+        self.areas(session).by_origin.get(origin).map_or(0, |a| a.items.list.len())
     }
 
     pub(crate) fn keys(&self, session: bool, origin: &str) -> Vec<Box<[u16]>> {
-        self.areas(session).by_origin.get(origin).map_or_else(Vec::new, |a| a.items.iter().map(|(k, _)| k.clone()).collect())
+        self.areas(session).by_origin.get(origin).map_or_else(Vec::new, |a| a.items.list.iter().map(|i| (*i.1).into()).collect())
     }
 
     pub(crate) fn key_at(&self, session: bool, origin: &str, i: usize) -> Option<Box<[u16]>> {
-        self.areas(session).by_origin.get(origin)?.items.get(i).map(|(k, _)| k.clone())
+        self.areas(session).by_origin.get(origin)?.items.list.get(i).map(|i| (*i.1).into())
     }
 
     pub(crate) fn set(&self, session: bool, origin: &str, key: &[u16], value: &[u16]) -> Result<(), StoreError> {
@@ -417,13 +445,13 @@ impl WebStorage {
         let lim = self.lim;
         let (pos, old_units, area_units, n) = match areas.by_origin.get(origin) {
             Some(a) => {
-                let pos = a.items.iter().position(|(k, _)| **k == *key);
-                (pos, pos.map_or(0, |p| a.items[p].0.len() + a.items[p].1.len()), a.units, a.items.len())
+                let pos = a.items.find(key);
+                (pos, pos.map_or(0, |p| key.len() + a.items.list[p].2.len()), a.units, a.items.list.len())
             }
             None => (None, 0, 0, 0),
         };
         if let Some(p) = pos {
-            if *areas.by_origin[origin].items[p].1 == *value {
+            if *areas.by_origin[origin].items.list[p].2 == *value {
                 return Ok(());
             }
         } else if n >= lim.max_entries {
@@ -449,8 +477,8 @@ impl WebStorage {
         let a = areas.by_origin.entry(origin.to_string()).or_default();
         a.used = used;
         match pos {
-            Some(p) => a.items[p].1 = value.into(),
-            None => a.items.push((key.into(), value.into())),
+            Some(p) => a.items.list[p].2 = value.into(),
+            None => a.items.push(key, value),
         }
         a.units = a.units - old_units + new_units;
         areas.total = areas.total - old_units + new_units;
@@ -462,12 +490,12 @@ impl WebStorage {
         let mut areas = self.areas(session);
         let areas = &mut *areas;
         let Some(a) = areas.by_origin.get_mut(origin) else { return };
-        let Some(p) = a.items.iter().position(|(k, _)| **k == *key) else { return };
-        let (k, v) = a.items.remove(p);
-        a.units -= k.len() + v.len();
-        areas.total -= k.len() + v.len();
+        let Some(p) = a.items.find(key) else { return };
+        let gone = a.items.remove(p);
+        a.units -= gone;
+        areas.total -= gone;
         areas.rev += 1;
-        if a.items.is_empty() {
+        if a.items.list.is_empty() {
             areas.by_origin.remove(origin);
         }
     }
@@ -500,7 +528,7 @@ impl WebStorage {
         let mut out: OriginItems = a
             .by_origin
             .iter()
-            .map(|(o, a)| (o.clone(), a.items.iter().map(|(k, v)| (String::from_utf16_lossy(k), String::from_utf16_lossy(v))).collect()))
+            .map(|(o, a)| (o.clone(), a.items.list.iter().map(|(_, k, v)| (String::from_utf16_lossy(k), String::from_utf16_lossy(v))).collect()))
             .collect();
         out.sort_by(|x, y| x.0.cmp(&y.0));
         out
@@ -733,7 +761,7 @@ fn over<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, k: &[u16], who: &str, bound: 
 /// The write of `setItem` and of the named setter. `who` starts the quota message.
 fn store_set<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, session: bool, origin: &str, k: &[u16], v: &[u16], who: &str) -> Res<'s, ()> {
     let store = d.nav.s.borrow().store.clone();
-    s.charge(1 + store.len(session, origin) as u64 / 16)?;
+    s.charge(1)?;
     let watched = !session && store.watched();
     let old = if watched { store.get(false, origin, k) } else { None };
     match store.set(session, origin, k, v) {
@@ -796,7 +824,7 @@ pub(crate) fn get_item<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s
     let Some(k) = units(d, s, at(a, 0), "Failed to execute 'getItem' on 'Storage'")? else { return Ok(s.null()) };
     let origin = lift::<E, _>(s, origin_of(d))?;
     let store = d.nav.s.borrow().store.clone();
-    s.charge(1 + store.len(session, &origin) as u64 / 16)?;
+    s.charge(1)?;
     match store.get(session, &origin, &k) {
         Some(v) => s.string_utf16(&v),
         None => Ok(s.null()),
@@ -821,7 +849,7 @@ pub(crate) fn remove_item<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local
     let Some(k) = units(d, s, at(a, 0), "Failed to execute 'removeItem' on 'Storage'")? else { return Ok(s.undefined()) };
     let origin = lift::<E, _>(s, origin_of(d))?;
     let store = d.nav.s.borrow().store.clone();
-    s.charge(1 + store.len(session, &origin) as u64 / 16)?;
+    s.charge(1)?;
     store_remove(d, &store, session, &origin, &k);
     Ok(s.undefined())
 }
