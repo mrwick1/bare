@@ -165,6 +165,7 @@ pub(crate) fn has_motion(s: &ComputedStyle) -> bool {
 }
 
 /// One covered property of a style: the name that the events carry, the properties that it stands for, and the times in microseconds.
+#[derive(Clone)]
 struct Item {
     name: String,
     props: Vec<Property>,
@@ -372,8 +373,15 @@ impl<E: Eng> Dom<E> {
         for (n, name) in self.motion.s.borrow().transitions.keys() {
             moving.entry(*n).or_default().push(name.clone());
         }
-        // Many elements share one style: the answer of `unchanged` for each pair of an old and a new one, by address.
-        let mut same: HashMap<(*const ComputedStyle, *const ComputedStyle), bool> = HashMap::new();
+        let (new_calc, new_grid) = (|i: u32| styles.calc(i), |i: u32| Some(styles.grid(i)));
+        let (old_calc, old_grid) = (|i: u32| old.as_ref().map_or((0.0, 0.0), |o| o.calc(i)), |i: u32| old.as_ref().and_then(|o| o.grid(i)));
+        let differs = |item: &Item, before: &ComputedStyle, s: &ComputedStyle| {
+            // The same plain values: nothing changed.
+            !item.props.iter().all(|&p| as_before(s, before, p))
+                && matches!((read(item, before, &old_calc, &old_grid), read(item, s, &new_calc, &new_grid)), (Some(a), Some(b)) if a != b)
+        };
+        // Many elements share one style: what changed for each pair of an old and a new one, by address.
+        let mut pairs: HashMap<(*const ComputedStyle, *const ComputedStyle), Vec<Item>> = HashMap::new();
         let mut next = Some(doc.root());
         while let Some(n) = next {
             it.charge_o(1)?;
@@ -381,25 +389,18 @@ impl<E: Eng> Dom<E> {
             // Not rendered: its children are not either, and there is nothing to start.
             next = style.and_then(|_| doc.children(n).next()).or_else(|| after(&doc, n));
             let Some(s) = style.flatten().filter(|s| has_motion(s)) else { continue };
-            let new_calc = |i: u32| styles.calc(i);
-            let new_grid = |i: u32| Some(styles.grid(i));
             let before = old.as_ref().and_then(|o| o.style(n));
-            // Nearly all elements: they show what they showed, so nothing starts.
-            let running = moving.get(&n);
-            let items = if running.is_some() || before.is_some_and(|b| !*same.entry((b, s)).or_insert_with(|| unchanged(b, s))) { transition_items(styles, s, before, running.map_or(&[], |r| r)) } else { Vec::new() };
-            for item in items {
-                seen_props.insert((n, item.name.clone()));
-                let Some(before) = before else { continue };
-                // The same plain values: nothing changed.
-                if item.props.iter().all(|&p| as_before(s, before, p)) {
-                    continue;
+            if let Some(running) = moving.get(&n) {
+                for item in transition_items(styles, s, before, running) {
+                    seen_props.insert((n, item.name.clone()));
+                    if before.is_some_and(|b| differs(&item, b, s)) {
+                        starts.push((n, item));
+                    }
                 }
-                let old_calc = |i: u32| old.as_ref().map_or((0.0, 0.0), |o| o.calc(i));
-                let old_grid = |i: u32| old.as_ref().and_then(|o| o.grid(i));
-                let (Some(a), Some(b)) = (read(&item, before, &old_calc, &old_grid), read(&item, s, &new_calc, &new_grid)) else { continue };
-                if a != b {
-                    starts.push((n, item));
-                }
+            } else if let Some(b) = before {
+                // Nearly all elements: they show what they showed, so nothing starts.
+                let changed = pairs.entry((b, s)).or_insert_with(|| if unchanged(b, s) { Vec::new() } else { transition_items(styles, s, before, &[]).into_iter().filter(|i| differs(i, b, s)).collect() });
+                starts.extend(changed.iter().map(|i| (n, i.clone())));
             }
             for a in animation_items(styles, rules, s) {
                 seen_anims.insert((n, a.name.clone()));
