@@ -14,7 +14,9 @@ fn a_file_that_is_cut_in_its_pixels_has_a_size() {
             assert_eq!(size(&file[..cut]).unwrap(), want);
         }
     }
-    assert!(decode(&PNG[..PNG.len() - 20]).is_err());
+    // All pixels are there, and only the end is cut: Chrome draws it. A file that is cut in its pixels gives none.
+    assert_eq!(decode(&PNG[..PNG.len() - 14]).unwrap().pixels, decode(PNG).unwrap().pixels);
+    assert!(decode(&PNG[..PNG.len() * 3 / 4]).is_err());
 }
 
 #[test]
