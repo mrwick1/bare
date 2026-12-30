@@ -2486,9 +2486,10 @@ impl Realm {
     /// Define the own data property `key` of `o` (an object literal or a computed key): add it, or overwrite it.
     pub fn define(&mut self, o: Obj, key: Key, v: Value) -> R<()> {
         self.fn_props(o);
-        if o.has_flag(F_NOEXT | F_SLOWIDX | F_ELEMS_RO | F_ELEMS_FIXED | F_LEN_RO) {
+        if o.has_flag(F_NOEXT | F_SLOWIDX | F_ELEMS_RO | F_ELEMS_FIXED | F_LEN_RO) || o.is_kind(K_PROXY) {
             let d = crate::bi_object::Desc { value: Some(v), w: Some(true), e: Some(true), c: Some(true), ..Default::default() };
-            return if self.define_own(o, key, &d)? { Ok(()) } else { self.type_error("cannot define the property") };
+            let done = if o.is_kind(K_PROXY) { self.proxy_define(o, key, &d)? } else { self.define_own(o, key, &d)? };
+            return if done { Ok(()) } else { self.type_error("cannot define the property") };
         }
         match key {
             Key::Idx(i) if self.shapes.get(o.shape(&self.shapes)).layout == Layout::Indexed => {
@@ -2505,7 +2506,7 @@ impl Realm {
                 let id = o.shape(&self.shapes);
                 match self.shapes.find(id, k) {
                     Some(e) if e.attrs() & A_C == 0 => self.type_error("cannot redefine a property that is not configurable"),
-                    Some(e) if e.attrs() & A_ACC == 0 => {
+                    Some(e) if e.attrs() & (A_ACC | A_W | A_E) == A_W | A_E => {
                         o.set_slot(&self.shapes, e.slot(), v);
                         Ok(())
                     }

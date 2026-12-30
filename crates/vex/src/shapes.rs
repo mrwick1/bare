@@ -504,6 +504,15 @@ impl Shapes {
         root
     }
 
+    /// The prototype `proto` got a setter or a read-only property. A site may have a cached add of that name for the objects that `new` made
+    /// (`Realm::set_field_slow`), so the next objects get another root, with shapes that no site knows.
+    pub(crate) fn guarded(&mut self, proto: NonNull<u8>) {
+        let p = addr_bits(Some(proto));
+        if self.made.remove(&p).is_some() {
+            (0..=MAX_INLINE as u64).for_each(|n| drop(self.roots.remove(&(p | n << 48, Layout::Object as u8))));
+        }
+    }
+
     /// An object of the tree shape `id` gets `slots` slots, which is more than its cell has.
     pub(crate) fn outgrown(&mut self, id: ShapeId, slots: usize) {
         if slots <= MAX_INLINE as usize
