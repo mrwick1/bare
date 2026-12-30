@@ -26,7 +26,7 @@ Machine: archMachine (Ryzen 9 5900HX), shared with other builds. Release builds 
 | `forEach` of 1,000,000 elements | 469 | 479 (+2%) |
 | 1,000,000 x `s += i` | 150 | 151 (+1%) |
 
-Cost rows (38 rows: `interp_load`, `platform_load`, `browser_load`, `console_load`, `js_api`, `streams_load`): none over the rule, mean -1.4% under glibc. Jemalloc was not run, because it runs only for a row that is over. `streams_load flow 10` -3.1%, `many 10` -2.2%, `pending 10` -2.3%.
+Cost rows (38 rows: `platform_load`, `browser_load`, `console_load`, `streams_load`): none over the rule, mean -1.4% under glibc. Jemalloc was not run, because it runs only for a row that is over. `console_load flood 10` -6.8%, `streams_load flow 10` -3.1%, `many 10` -2.2%, `pending 10` -2.3%.
 
 ## Checks
 
