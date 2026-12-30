@@ -394,14 +394,15 @@ pub enum Str<'a> {
 
 /// The text of Latin-1 units. Most of it is ASCII, which is the same in UTF-8 and is copied in groups.
 pub fn latin1_text(b: &[u8]) -> String {
-    let mut out = String::with_capacity(b.len());
-    for c in b.chunks(64) {
-        match std::str::from_utf8(c) {
-            Ok(t) if c.is_ascii() => out.push_str(t),
-            _ => out.extend(c.iter().map(|&u| u as char)),
+    let mut out = Vec::with_capacity(b.len());
+    for c in b.chunks(128) {
+        if c.is_ascii() {
+            out.extend_from_slice(c);
+        } else {
+            c.iter().for_each(|&u| if u < 0x80 { out.push(u) } else { out.extend([0xc0 | u >> 6, 0x80 | u & 0x3f]) });
         }
     }
-    out
+    String::from_utf8(out).expect("each unit is one character")
 }
 
 impl Str<'_> {
