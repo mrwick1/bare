@@ -456,7 +456,11 @@ mod browser_query_item_tests;
 #[cfg(test)]
 mod browser_text_reads_tests;
 #[cfg(test)]
+mod browser_class_index_tests;
+#[cfg(test)]
 mod browser_style_media_tests;
+#[cfg(test)]
+mod browser_radio_group_tests;
 #[cfg(test)]
 mod browser_owner_document_tests;
 #[cfg(test)]

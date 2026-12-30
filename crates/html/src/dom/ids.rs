@@ -67,12 +67,13 @@ pub(super) fn retain(ix: &mut Option<Box<IdIndex>>, gone: &mut impl FnMut(u32) -
 }
 
 impl Document {
-    /// `el` got its attributes at once (the parser, a clone, an import): index its `id`, if the index exists.
+    /// `el` got its attributes at once (the parser, a clone, an import): index its `id` and its classes, if the indexes exist.
     #[inline(always)]
     pub(super) fn id_added(&mut self, el: NodeId) {
         if self.ids.get_mut().is_some() {
             self.id_added_slow(el);
         }
+        self.class_added(el);
     }
 
     #[inline(never)]
