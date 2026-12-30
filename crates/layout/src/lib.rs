@@ -272,8 +272,8 @@ fn placed(mut cx: Cx, viewport: (f32, f32), height: f32, kept: Option<keep::Kept
     if !cx.rel.is_empty() {
         for f in &mut cx.out {
             if f.kind == fragment::Kind::Box
-                && !matches!(cx.tree.kind(f.node), boxes::Kind::Inline)
                 && let Some(&(dx, dy)) = cx.rel.get(&(f.node.index() as u32))
+                && !matches!(cx.tree.kind(f.node), boxes::Kind::Inline)
             {
                 f.rect.x += dx;
                 f.rect.y += dy;

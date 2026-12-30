@@ -169,8 +169,8 @@ struct Item {
 }
 
 /// The transitions that `s` asks for, with duration + delay above 0. Each name once (the last item wins, as in the standard).
-/// `old`: the style before.
-fn transition_items(styles: &Styles, s: &ComputedStyle, old: Option<&ComputedStyle>) -> Vec<Item> {
+/// `old`: the style before. `changed`: of an `all`, only the properties that can have another value than in `old`.
+fn transition_items(styles: &Styles, s: &ComputedStyle, old: Option<&ComputedStyle>, changed: bool) -> Vec<Item> {
     let props = names(styles, s, Property::TransitionProperty).unwrap_or_else(|| vec!["all".into()]);
     let durs = times(styles, s, Property::TransitionDuration).unwrap_or_else(|| vec![0]);
     let delays = times(styles, s, Property::TransitionDelay).unwrap_or_else(|| vec![0]);
@@ -185,7 +185,7 @@ fn transition_items(styles: &Styles, s: &ComputedStyle, old: Option<&ComputedSty
         let mut found: Vec<(String, Vec<Property>)> = Vec::new();
         match lower.as_str() {
             "none" => {}
-            "all" => found.extend(Property::ALL[..Property::CORE].iter().copied().chain(s.pictures().iter().map(|p| p.0)).chain(old.into_iter().flat_map(|o| o.pictures().iter().map(|p| p.0))).filter(|&p| !discrete(p)).map(|p| (display_name(p).to_string(), vec![p]))),
+            "all" => found.extend(Property::ALL[..Property::CORE].iter().copied().chain(s.pictures().iter().map(|p| p.0)).chain(old.into_iter().flat_map(|o| o.pictures().iter().map(|p| p.0))).filter(|&p| !discrete(p) && !(changed && old.is_some_and(|o| as_before(s, o, p)))).map(|p| (display_name(p).to_string(), vec![p]))),
             _ => match (Property::from_name(&lower), all_longhands(&lower)) {
                 (Some(p), _) => found.push((display_name(p).to_string(), vec![p])),
                 (None, Some(list)) => found.extend(list.iter().map(|&p| (display_name(p).to_string(), vec![p]))),
@@ -205,6 +205,12 @@ fn transition_items(styles: &Styles, s: &ComputedStyle, old: Option<&ComputedSty
         }
     }
     out
+}
+
+/// Has `p` the same plain value in the two styles? A `calc()` and a list have a number that only their own cascade knows.
+fn as_before(s: &ComputedStyle, old: &ComputedStyle, p: Property) -> bool {
+    let v = s.value(p);
+    v == old.value(p) && !matches!(v, Cv::Grid(_) | Cv::Length(Length::Calc(_)))
 }
 
 /// The two halves of `transform` are one property for the page.
@@ -368,12 +374,13 @@ impl<E: Eng> Dom<E> {
             let new_grid = |i: u32| Some(styles.grid(i));
             let before = old.as_ref().and_then(|o| o.style(n));
             // Nearly all elements: they show what they showed, so nothing starts.
-            let items = if moving.contains(&n) || before.is_some_and(|b| !*same.entry((b, s)).or_insert_with(|| unchanged(b, s))) { transition_items(styles, s, before) } else { Vec::new() };
+            let moves = moving.contains(&n);
+            let items = if moves || before.is_some_and(|b| !*same.entry((b, s)).or_insert_with(|| unchanged(b, s))) { transition_items(styles, s, before, !moves) } else { Vec::new() };
             for item in items {
                 seen_props.insert((n, item.name.clone()));
                 let Some(before) = before else { continue };
                 // The same plain values: nothing changed.
-                if item.props.iter().all(|&p| s.value(p) == before.value(p) && !matches!(s.value(p), Cv::Grid(_) | Cv::Length(Length::Calc(_)))) {
+                if item.props.iter().all(|&p| as_before(s, before, p)) {
                     continue;
                 }
                 let old_calc = |i: u32| old.as_ref().map_or((0.0, 0.0), |o| o.calc(i));

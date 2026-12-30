@@ -755,12 +755,13 @@ pub fn out_of_flow(cx: &mut Cx, at: usize, pad: Rect, fixed: bool, abs: bool) {
                         found.push((f.node, Rect { x: x - pad.x, y: y - pad.y, ..f.rect }));
                     }
                 }
-                crate::fragment::Kind::Box if cx.tree.kind(f.node) == Kind::Inline && cx.tree.position(f.node) != Keyword::Static => {
+                // Few boxes are positioned, and the position costs much less to read than the kind.
+                crate::fragment::Kind::Box if cx.tree.position(f.node) != Keyword::Static && cx.tree.kind(f.node) == Kind::Inline => {
                     let r = Rect { x, y, ..f.rect };
                     inlines.entry(f.node.index() as u32).and_modify(|e| e.1 = r).or_insert((r, r));
                 }
                 crate::fragment::Kind::Box if f.end as usize > i + 1 => {
-                    let positioned = cx.tree.kind(f.node) != Kind::Inline && cx.tree.position(f.node) != Keyword::Static;
+                    let positioned = cx.tree.position(f.node) != Keyword::Static && cx.tree.kind(f.node) != Kind::Inline;
                     if positioned && !(fixed && cx.fixed) {
                         i = f.end as usize;
                         continue;
