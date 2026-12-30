@@ -5,6 +5,7 @@ use crate::lazy::{Ent, m};
 use crate::bi_array::len_of;
 use crate::builtins::arg;
 use crate::interp_rt::{ErrKind, Key, R, Realm};
+use crate::string::Chars;
 use crate::value::Value;
 
 impl Realm {
@@ -99,6 +100,20 @@ fn normalize(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
         let f = rt.to_str(args[0])?;
         rt.text(f)
     };
+    let known = |u: u16| match form.as_str() {
+        "NFC" => nfc_stays(u),
+        "NFD" => u < 0xC0,
+        "NFKC" | "NFKD" => u < 0xA0,
+        _ => false,
+    };
+    let s = rt.flat(s);
+    let same = match s.chars().expect("a flat string") {
+        Chars::One(b) => b.iter().all(|&c| known(c as u16)),
+        Chars::Two(u) => u.iter().all(|&c| known(c)),
+    };
+    if same && matches!(form.as_str(), "NFC" | "NFD" | "NFKC" | "NFKD") {
+        return Ok(s.value());
+    }
     let src = rt.units(s);
     let out = match form.as_str() {
         "NFC" => normalize_units(&src, true),
@@ -108,6 +123,12 @@ fn normalize(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
         _ => return Err(rt.error(ErrKind::Range, "the normalization form must be one of NFC, NFD, NFKC, NFKD")),
     };
     if out == src { Ok(s.value()) } else { Ok(rt.make_units(&out)) }
+}
+
+/// Is `u` a character that NFC never changes, alone or after any other? The common letters of most pages: Latin, Cyrillic without its marks,
+/// kana, the usual Chinese characters and Hangul syllables. A combining mark or a jamo is not here, so a text of these only stays as it is.
+pub(crate) fn nfc_stays(u: u16) -> bool {
+    matches!(u, 0..=0x2FF | 0x400..=0x482 | 0x2010..=0x2027 | 0x3001..=0x3029 | 0x3041..=0x3096 | 0x30A0..=0x30FE | 0x4E00..=0x9FFF | 0xAC00..=0xD7A3)
 }
 
 /// NFC or NFD of the units `src`. A run of well-formed text is normalized; a lone surrogate stays as it is.
@@ -141,32 +162,14 @@ fn normalize_segments(src: &[u16], first_change: u16, normalize: impl Fn(&str) -
     out
 }
 
-fn locale_case(rt: &mut Realm, this: Value, name: &str, f: fn(&str) -> String) -> R<Value> {
-    let s = rt.coerce_this(this, name)?;
-    let u = rt.units(s);
-    // A lone surrogate has no case: map each well-formed run, keep the others.
-    let mut out: Vec<u16> = Vec::with_capacity(u.len());
-    let mut seg = String::new();
-    for r in char::decode_utf16(u.iter().copied()) {
-        match r {
-            Ok(c) => seg.push(c),
-            Err(e) => {
-                out.extend(f(&seg).encode_utf16());
-                seg.clear();
-                out.push(e.unpaired_surrogate());
-            }
-        }
-    }
-    out.extend(f(&seg).encode_utf16());
-    Ok(rt.make_units(&out))
-}
-
 fn to_locale_lower(rt: &mut Realm, this: Value, _args: &[Value]) -> R<Value> {
-    locale_case(rt, this, "toLocaleLowerCase", |s| s.to_lowercase())
+    let s = rt.coerce_this(this, "toLocaleLowerCase")?;
+    Ok(crate::bi_string::to_case(rt, s, false))
 }
 
 fn to_locale_upper(rt: &mut Realm, this: Value, _args: &[Value]) -> R<Value> {
-    locale_case(rt, this, "toLocaleUpperCase", |s| s.to_uppercase())
+    let s = rt.coerce_this(this, "toLocaleUpperCase")?;
+    Ok(crate::bi_string::to_case(rt, s, true))
 }
 
 fn is_well_formed(rt: &mut Realm, this: Value, _args: &[Value]) -> R<Value> {

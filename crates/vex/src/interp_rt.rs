@@ -1466,7 +1466,7 @@ impl Realm {
         if let (Some(a), Some(b)) = (Realm::str_of(x), Realm::str_of(y)) {
             let (a, b) = (self.flat(a), self.flat(b));
             let (ca, cb) = (a.chars().expect("flat"), b.chars().expect("flat"));
-            return Ok(Some(ca.units().cmp(cb.units())));
+            return Ok(Some(ca.order(&cb)));
         }
         if let Some(a) = Realm::big_of(x) {
             return self.bigint_order(a, y);

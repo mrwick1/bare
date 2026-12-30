@@ -12,7 +12,7 @@ use crate::bi_symbol::{ITERATOR, SPECIES};
 use crate::builtins::{HIDDEN, NativeFn, arg};
 use crate::interp_rt::{ErrKind, Key, R, Realm};
 use crate::object::{F_ARGS, F_ELEMS_FIXED, F_ELEMS_RO, F_HOST, F_LAZYM, F_LEN_RO, F_NOEXT, F_SLOWIDX, K_PROXY, MAX_DENSE, Obj};
-use crate::string::{Chars, Str};
+use crate::string::Str;
 use crate::value::Value;
 
 /// The largest length of an array-like (2^53 - 1).
@@ -335,11 +335,7 @@ pub(crate) fn prelude_sort_default(rt: &mut Realm, _this: Value, args: &[Value])
     rt.fuel = rt.fuel.checked_sub(work).ok_or(crate::interp::STOP)?;
     let mut items: Vec<(Str, Value)> =
         (0..n).map(|i| (Realm::str_of(keys.get_element(i).expect("key")).expect("string"), vals.get_element(i).expect("element"))).collect();
-    items.sort_by(|a, b| match (a.0.chars().expect("flat"), b.0.chars().expect("flat")) {
-        (Chars::One(x), Chars::One(y)) => x.cmp(y),
-        (Chars::Two(x), Chars::Two(y)) => x.cmp(y),
-        (x, y) => x.units().cmp(y.units()),
-    });
+    items.sort_by(|a, b| a.0.chars().expect("flat").order(&b.0.chars().expect("flat")));
     for (i, (_, v)) in items.into_iter().enumerate() {
         vals.set_element(&mut rt.heap, i as u32, v).expect("memory");
     }

@@ -30,14 +30,16 @@ impl Realm {
     /// The units of a string.
     pub(crate) fn units(&mut self, s: Str) -> Vec<u16> {
         let s = self.flat(s);
-        s.chars().map(|c| c.units().collect()).unwrap_or_default()
+        s.chars().map(Chars::to_units).unwrap_or_default()
     }
 
     /// Add the units of `s` to `out`.
     pub(crate) fn push_units(&mut self, out: &mut Vec<u16>, s: Str) {
         let s = self.flat(s);
-        if let Some(c) = s.chars() {
-            out.extend(c.units());
+        match s.chars() {
+            Some(Chars::One(b)) => out.extend(b.iter().map(|&c| c as u16)),
+            Some(Chars::Two(u)) => out.extend_from_slice(u),
+            None => {}
         }
     }
 
@@ -196,16 +198,6 @@ fn at(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
     }
 }
 
-pub(crate) fn find(h: &[u16], n: &[u16], from: usize) -> Option<usize> {
-    if n.is_empty() {
-        return (from <= h.len()).then_some(from);
-    }
-    if n.len() > h.len() {
-        return None;
-    }
-    (from..=h.len() - n.len()).find(|&i| h[i..i + n.len()] == *n)
-}
-
 pub(crate) fn pattern(rt: &mut Realm, v: Value) -> R<Vec<u16>> {
     let s = rt.to_str(v)?;
     Ok(rt.units(s))
@@ -261,6 +253,27 @@ fn probe_str(h: Str, n: Str, op: Probe) -> Option<usize> {
         (Chars::Two(h), Chars::Two(n)) => probe(h, n, op),
         (Chars::Two(h), Chars::One(n)) => probe(h, &n.iter().map(|&c| c as u16).collect::<Vec<_>>(), op),
         (Chars::One(h), Chars::Two(n)) => probe(h, &n.iter().map(|&c| u8::try_from(c).ok()).collect::<Option<Vec<_>>>()?, op),
+    }
+}
+
+/// The places of the flat string `n` in the flat string `h` from left to right, at most `max`. Two places do not overlap, and an empty `n`
+/// is at each place.
+pub(crate) fn places(h: Str, n: Str, max: usize) -> Vec<u32> {
+    fn all<T: Copy + PartialEq>(h: &[T], n: &[T], max: usize) -> Vec<u32> {
+        let mut from = 0;
+        let next = || {
+            let i = (from <= h.len()).then(|| probe(h, n, Probe::First(from)))??;
+            from = i + n.len().max(1);
+            Some(i as u32)
+        };
+        std::iter::from_fn(next).take(max).collect()
+    }
+    let (h, n) = (h.chars().unwrap_or(Chars::One(&[])), n.chars().unwrap_or(Chars::One(&[])));
+    match (h, n) {
+        (Chars::One(h), Chars::One(n)) => all(h, n, max),
+        (Chars::Two(h), n) => all(h, &n.to_units(), max),
+        // A wide string has a unit above 0xFF.
+        (Chars::One(_), Chars::Two(_)) => Vec::new(),
     }
 }
 
@@ -369,43 +382,73 @@ fn split(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
         return Ok(value);
     }
     let s = rt.this_str(this, "split")?;
-    let u = rt.units(s);
-    let limit = split_limit(rt, limit)?;
+    let limit = split_limit(rt, limit)? as usize;
     let mut out: Vec<Value> = Vec::new();
     if sep.is_undefined() {
         out.push(s.value());
     } else {
-        let p = pattern(rt, sep)?;
+        let p = rt.to_str(sep)?;
+        let (s, p) = flat_pair(rt, s, p);
         if p.is_empty() {
-            for &c in u.iter().take(limit as usize) {
-                out.push(rt.make_units(&[c]));
-            }
+            out.extend((0..s.len().min(limit)).map(|i| rt.substring(s, i, i + 1)));
         } else {
             let mut at = 0;
-            while let Some(i) = find(&u, &p, at) {
-                out.push(rt.make_units(&u[at..i]));
-                at = i + p.len();
+            for i in places(s, p, limit) {
+                out.push(rt.substring(s, at, i as usize));
+                at = i as usize + p.len();
             }
-            out.push(rt.make_units(&u[at..]));
+            out.push(rt.substring(s, at, s.len()));
         }
     }
-    out.truncate(limit as usize);
+    out.truncate(limit);
     Ok(rt.new_array(&out))
 }
 
-fn map_text(rt: &mut Realm, this: Value, name: &str, f: fn(&str) -> String) -> R<Value> {
-    let s = rt.this_str(this, name)?;
-    let u = rt.units(s);
-    let t: Vec<u16> = f(&String::from_utf16_lossy(&u)).encode_utf16().collect();
-    Ok(rt.make_units(&t))
+/// `s` in upper or lower case. A string that has the case already is the result itself.
+pub(crate) fn to_case(rt: &mut Realm, s: Str, upper: bool) -> Value {
+    let s = rt.flat(s);
+    let lower_latin = |c: u8| matches!(c, 0xE0..=0xFE if c != 0xF7);
+    let upper_latin = |c: u8| matches!(c, 0xC0..=0xDE if c != 0xD7);
+    let u = match s.chars().expect("a flat string") {
+        // The upper case of three characters is not one Latin-1 character.
+        Chars::One(b) if !upper || !b.iter().fold(false, |any, c| any | matches!(c, 0xB5 | 0xDF | 0xFF)) => {
+            let other = |c: u8| if upper { c.is_ascii_lowercase() || lower_latin(c) } else { c.is_ascii_uppercase() || upper_latin(c) };
+            if !b.iter().fold(false, |any, &c| any | other(c)) {
+                return s.value();
+            }
+            let out: Vec<u8> = b.iter().map(|&c| if other(c) { c ^ 0x20 } else { c }).collect();
+            return Str::new(&mut rt.heap, Chars::One(&out)).expect("memory").value();
+        }
+        c => c.to_units(),
+    };
+    // A lone surrogate has no case: map each well-formed run, keep the others.
+    let mut out: Vec<u16> = Vec::with_capacity(u.len());
+    let mut run = String::new();
+    let mut end = |run: &mut String, out: &mut Vec<u16>| {
+        out.extend(if upper { run.to_uppercase() } else { run.to_lowercase() }.encode_utf16());
+        run.clear();
+    };
+    for r in char::decode_utf16(u) {
+        match r {
+            Ok(c) => run.push(c),
+            Err(e) => {
+                end(&mut run, &mut out);
+                out.push(e.unpaired_surrogate());
+            }
+        }
+    }
+    end(&mut run, &mut out);
+    rt.make_units(&out)
 }
 
 fn to_upper(rt: &mut Realm, this: Value, _args: &[Value]) -> R<Value> {
-    map_text(rt, this, "toUpperCase", |s| s.to_uppercase())
+    let s = rt.this_str(this, "toUpperCase")?;
+    Ok(to_case(rt, s, true))
 }
 
 fn to_lower(rt: &mut Realm, this: Value, _args: &[Value]) -> R<Value> {
-    map_text(rt, this, "toLowerCase", |s| s.to_lowercase())
+    let s = rt.this_str(this, "toLowerCase")?;
+    Ok(to_case(rt, s, false))
 }
 
 /// ECMAScript WhiteSpace and LineTerminator code units.

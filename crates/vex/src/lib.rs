@@ -77,6 +77,8 @@ mod bigint;
 mod bi_buffer;
 mod bi_typed;
 mod bi_text;
+#[cfg(test)]
+mod bi_text_ops_tests;
 mod bi_json;
 mod bi_date;
 pub use bi_date::{is_zone, set_zone};
