@@ -143,8 +143,8 @@ fn discrete(p: Property) -> bool {
         || matches!(
             p,
             Display | Float | Clear | WhiteSpace | TextAlign | TextDecoration | TextTransform | ListStyleType | BoxSizing | OverflowX | OverflowY | Position
-                | FlexDirection | FlexWrap | JustifyContent | AlignContent | AlignItems | AlignSelf | JustifyItems | JustifySelf | GridTemplateColumns
-                | GridTemplateRows | GridTemplateAreas | GridAutoColumns | GridAutoRows | GridAutoFlow | GridRowStart | GridRowEnd | GridColumnStart
+                | FlexDirection | FlexWrap | JustifyContent | AlignContent | AlignItems | AlignSelf | JustifyItems | JustifySelf
+                | GridTemplateAreas | GridAutoColumns | GridAutoRows | GridAutoFlow | GridRowStart | GridRowEnd | GridColumnStart
                 | GridColumnEnd | BorderCollapse | TableLayout | CaptionSide | Direction | Appearance | PointerEvents | Cursor | UserSelect | ObjectFit
                 | FontStyle | BorderTopStyle | BorderRightStyle | BorderBottomStyle | BorderLeftStyle
         )
@@ -251,6 +251,7 @@ fn norm<'g>(v: Cv, calc: &dyn Fn(u32) -> (f32, f32), grid: &dyn Fn(u32) -> Optio
     match v {
         Cv::Grid(i) => match grid(i) {
             Some(Grid::Transform(steps)) => Some(format!("{steps:?}")),
+            Some(g @ Grid::Tracks(_)) => bare_css::grid::text(g),
             _ => None,
         },
         Cv::Var(_) | Cv::Inherit | Cv::Initial | Cv::Unset => None,
