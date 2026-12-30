@@ -1,7 +1,7 @@
 //! Text between the UTF-8 of a host and the units of an engine. Most text is ASCII with a few other characters, so each function
 //! works on groups: a group with only ASCII is copied whole, and only the others are read by character.
 
-const GROUP: usize = 64;
+const GROUP: usize = 16;
 
 /// The text of Latin-1 units.
 pub fn latin1_text(b: &[u8]) -> String {
