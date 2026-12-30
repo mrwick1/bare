@@ -101,6 +101,9 @@ struct State {
     sampled: f64,
     /// The last sample after which an end told the page to look again (`animation_ended`).
     told: f64,
+    /// The time of the last task that looked at the page. All that was due by then happened in that step, as in a browser that updates its
+    /// animations once for a frame and then sends the events: a listener of one event does not take back the next one.
+    step: f64,
     next: u64,
     live: HashMap<u64, Live>,
     /// The transition of a property of an element, and the animation of a name (`None`: it finished).
@@ -423,6 +426,8 @@ impl<E: Eng> Dom<E> {
                 }
             }
         }
+        // In the order in which they started, not the order of the maps.
+        gone.sort_unstable();
         for id in gone {
             self.motion_cancel(id)?;
         }
@@ -556,7 +561,12 @@ impl<E: Eng> Dom<E> {
     fn motion_cancel(&self, id: u64) -> R<E, ()> {
         {
             let mut s = self.motion.s.borrow_mut();
+            let by = s.step;
             let Some(l) = s.live.get_mut(&id) else { return Ok(()) };
+            // It ended before this change, and its end event waits.
+            if l.paused.is_none() && !l.done && l.start + l.total() <= by {
+                return Ok(());
+            }
             if l.done {
                 s.live.remove(&id);
                 return Ok(());
@@ -593,10 +603,23 @@ impl<E: Eng> Dom<E> {
         // The element may be gone: the cascade finds it and cancels. That needs a change of the page, and the key says if there was one.
         // With no change the cascade would find nothing, and its sample of the animations would restyle all the animated elements: it is
         // due each 16 ms, so N start tasks at N elements cost N times that restyle. A read or a frame takes the sample.
-        if step != CANCEL && self.motion_key_changed(self.motion_key()) {
-            match self.cascade_now(it) {
-                Err(Fault::Unsupported(_)) => {}
-                r => r.map(|_| ())?,
+        // The first task of a time looks for all the tasks of that time (`State::step`).
+        let looked = {
+            let s = self.motion.s.borrow();
+            s.live.get(&id).is_none_or(|l| match step {
+                RUN => l.start - l.delay_ms,
+                START => l.start.max(l.start - l.delay_ms),
+                END => l.start + l.total(),
+                _ => f64::INFINITY,
+            } <= s.step)
+        };
+        if step != CANCEL && !looked {
+            self.motion.s.borrow_mut().step = self.now_ms();
+            if self.motion_key_changed(self.motion_key()) {
+                match self.cascade_now(it) {
+                    Err(Fault::Unsupported(_)) => {}
+                    r => r.map(|_| ())?,
+                }
             }
         }
         let (node, ty, name, elapsed, last) = {
@@ -637,14 +660,15 @@ impl<E: Eng> Dom<E> {
         if last {
             let mut s = self.motion.s.borrow_mut();
             let key = (node, name.clone());
-            if animation && step == END && s.live.get(&id).is_some_and(|l| l.fill.after && !l.tracks.is_empty()) {
+            let named = s.animations.get(&key) == Some(&Some(id));
+            if named && step == END && s.live.get(&id).is_some_and(|l| l.fill.after && !l.tracks.is_empty()) {
                 // It shows its last value while the element has the name.
                 s.live.get_mut(&id).expect("checked").done = true;
-            } else if animation {
+            } else if named {
                 // It stays "finished" while the element has the name; a cancelled one is forgotten.
                 if step == END {
                     s.animations.insert(key, None);
-                } else if s.animations.get(&key) == Some(&Some(id)) {
+                } else {
                     s.animations.remove(&key);
                 }
             } else if s.transitions.get(&key) == Some(&id) {
