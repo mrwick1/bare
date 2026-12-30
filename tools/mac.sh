@@ -7,6 +7,10 @@
 # are in ~/.cache/bare-mac there. Set BARE_MAC_DIR=bare-mac-NAME for a second worktree at the same time: two would overwrite each other. The Mac sleeps on battery: a timeout means asleep.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# On archMachine, wait for a place in the build queue, which limits the jobs on the Mac.
+if [[ -z ${BUILD_QUEUE_SLOT-} ]] && command -v build-queue >/dev/null; then
+    exec build-queue slot tools/mac.sh "$@"
+fi
 mac=${BARE_MAC:-arjun@macbook-pro}
 dir=${BARE_MAC_DIR:-bare-mac}
 [[ $dir =~ ^[A-Za-z0-9_-]+$ ]] || { echo 'mac: BARE_MAC_DIR is a plain folder name' >&2; exit 2; }
