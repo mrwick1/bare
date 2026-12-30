@@ -148,7 +148,7 @@ enum Cb {
 pub(crate) struct Ctx<'a> {
     pub(crate) doc: &'a Document,
     pub(crate) styles: &'a Styles,
-    tree: Tree<'a>,
+    pub(crate) tree: Tree<'a>,
     layout: &'a Layout,
     areas: &'a Areas,
     el: NodeId,

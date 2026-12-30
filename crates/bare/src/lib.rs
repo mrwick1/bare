@@ -454,7 +454,11 @@ mod browser_animation_time_tests;
 #[cfg(test)]
 mod browser_query_item_tests;
 #[cfg(test)]
+mod browser_class_index_tests;
+#[cfg(test)]
 mod browser_style_media_tests;
+#[cfg(test)]
+mod browser_radio_group_tests;
 #[cfg(test)]
 mod browser_owner_document_tests;
 #[cfg(test)]
@@ -738,6 +742,8 @@ mod browser_svg_flex_ratio_tests;
 mod browser_svg_em_size_tests;
 #[cfg(test)]
 mod browser_cssfix_tests;
+#[cfg(test)]
+mod browser_computed_num_tests;
 #[cfg(test)]
 mod browser_storage_tests;
 #[cfg(test)]

@@ -857,6 +857,8 @@ pub struct Dom<E: Eng = New> {
     /// `HTMLElement.dataset` and `DOMStringMap` (`browser_dataset.rs`).
     pub(crate) dataset: crate::browser_dataset::DatasetHost<E>,
     pub(crate) form_names: crate::browser_form_names::FormNames<E>,
+    /// The `input`s of the tree by their `name`, in tree order, and the `name_revision` that they are right for (`radio_group`).
+    pub(crate) named_inputs: RefCell<(Option<u64>, HashMap<Box<str>, Vec<NodeId>>)>,
     /// `AbortController` and `AbortSignal` (`browser_abort.rs`).
     pub(crate) abort: crate::browser_abort::AbortHost<E>,
     /// `XMLHttpRequest` and `ProgressEvent` (`browser_xhr.rs`).
@@ -2172,6 +2174,7 @@ impl<E: Eng> Browser<E> {
             sel: Default::default(),
             dataset: Default::default(),
             form_names: Default::default(),
+            named_inputs: Default::default(),
             abort: Default::default(),
             web: Default::default(),
             els: Default::default(),
