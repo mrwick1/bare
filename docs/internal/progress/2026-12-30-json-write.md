@@ -36,12 +36,12 @@ with no loop. "Rows" is 20,000 objects of five keys, with a list and an object i
 | Small arrays `[i, 'a']` | 374 | 279 |
 | `JSON.parse(JSON.stringify(rows))` | 1,521 | 663 (2.3x) |
 
-COSTROWS
+Cost rows (`browser_load`, `console_load`, `platform_load`, 30 rows): none over the rule, mean -0.004% under glibc. Jemalloc was not run, because it runs only for a row that is over.
 
 ## Checks
 
 - `bi_json_write_tests.rs`: 3,000 random values, with and without a gap, against a writer in plain JavaScript and against `JSON.parse`; objects that lose, gain or change a property, or get another prototype, while they are written;
   a `toJSON` that comes on `Object.prototype`, `Array.prototype` or a class during and between calls; all odd kinds of objects; cycles; 2,000 levels.
-- All 1,217 tests of `bare-vex` pass.
+- All tests of `bare-vex` pass.
 
 Not tested: test262 (it runs on main after the merge).
