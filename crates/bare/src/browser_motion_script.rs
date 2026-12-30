@@ -74,7 +74,7 @@ impl Script {
 }
 
 /// `wa(op, ...)` of the shim. 0: make or change an entry, gives its number (0: too many). 1: drop one. 2: the time of the page. 3: the values of
-/// one now, as a list of names and values. 4: is this a timing function? 5: its value at a progress.
+/// one now, as a list of names and values. 4: is this a timing function? 5: its value at a progress. 6 to 10: `browser_motion_list.rs`.
 pub(crate) fn host<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let mut num = |i: usize| match a.get(i) {
         Some(v) if matches!(s.type_of(v), Type::Number) => s.to_number(v).unwrap_or(f64::NAN),
@@ -115,6 +115,10 @@ pub(crate) fn host<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: A
                 out.push(d.js_str_s(s, &value)?);
             }
             s.new_array(&out)
+        }
+        6.. => {
+            let rest = [num(2), num(3), num(4), num(5)];
+            super::list::host(d, s, a, op, id, &rest)
         }
         5 => {
             let p = num(2);
@@ -162,7 +166,7 @@ impl<E: Eng> Dom<E> {
             l.kind = Kind::Script(Box::new(new));
             id
         } else {
-            let live = Live { node, kind: Kind::Script(Box::new(new)), start: 0.0, delay_ms: 0.0, dur_ms: 0.0, iter: 0, cancelled: false, tracks: Vec::new(), way: Way::default(), fill: Fill::default(), paused: None, started: true, done: false };
+            let live = Live { node, kind: Kind::Script(Box::new(new)), start: 0.0, delay_ms: 0.0, dur_ms: 0.0, iter: 0, cancelled: false, tracks: Vec::new(), way: Way::default(), fill: Fill::default(), paused: None, started: true, done: false, rate: 1.0, by: Default::default() };
             let Some(id) = self.motion_new(live) else { return Ok(0) };
             id
         };
