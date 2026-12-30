@@ -1137,12 +1137,12 @@ impl Vm {
         // Call the native function `$callee` (`builtins.rs`) with the `$argc` arguments at the stack index `$ab`; the result goes to
         // register `$dst`. A native may ask for a call (`Outcome::Enter`), which is a frame as for any call. Ends with `continue`.
         macro_rules! native_call {
-            ($callee:expr, $this:expr, $ab:expr, $argc:expr, $dst:expr, $next:expr) => {{
+            ($id:expr, $callee:expr, $this:expr, $ab:expr, $argc:expr, $dst:expr, $next:expr) => {{
                 gate!();
                 let (callee, this): (Value, Value) = ($callee, $this);
                 let (ab, argc) = ($ab as usize, $argc as usize);
                 publish!();
-                match tri!(realm.call_native(callee, this, &stack[ab..ab + argc])) {
+                match tri!(realm.call_native_id($id, callee, this, &stack[ab..ab + argc])) {
                     Outcome::Val(v) => {
                         r!($dst) = v;
                         pc = $next;
@@ -1186,8 +1186,8 @@ impl Vm {
             ($a:expr, $b:expr, $argbase:expr, $argc:expr, $this:expr, $next:expr) => {{
                 let callee: Value = r!($b);
                 let Some((ni, cctx)) = realm.function(callee) else {
-                    if realm.native_id(callee).is_some() {
-                        native_call!(callee, $this, fp + $argbase as usize, $argc, $a, $next)
+                    if let Some(id) = realm.native_id(callee) {
+                        native_call!(id, callee, $this, fp + $argbase as usize, $argc, $a, $next)
                     }
                     call_err!(callee, $b)
                 };
@@ -1793,10 +1793,10 @@ impl Vm {
                             std::hint::cold_path();
                             let callee = r!(b!());
                             let Some((ni, cctx)) = realm.function(callee) else {
-                                if realm.native_id(callee).is_some() {
+                                if let Some(id) = realm.native_id(callee) {
                                     gate!();
                                     let (nf, len) = stage_array!(r!(b!() + 2));
-                                    native_call!(callee, r!(b!() + 1), nf, len, a!(), next)
+                                    native_call!(id, callee, r!(b!() + 1), nf, len, a!(), next)
                                 }
                                 call_err!(callee, b!())
                             };
@@ -2282,6 +2282,16 @@ impl Vm {
                             continue;
                         }
                         gate!();
+                        let (recv, key) = (r!(b!()), if opv == Op::GetElemI { key } else { r!(c!()) });
+                        if let (Some(o), Some(i)) = (Realm::obj(recv), key.as_int())
+                            && i >= 0
+                            && o.is_kind(crate::object::K_TYPED)
+                            && !o.has_flag(F_HOST)
+                        {
+                            r!(a!()) = tri!(realm.typed_get(o, i as usize)).unwrap_or(undef);
+                            pc = next;
+                            continue;
+                        }
                         // The base is checked before the key is converted: a script `toString` of the key must not run first.
                         if recv.is_undefined() || recv.is_null() {
                             let e = realm.key_error(recv, key, "read", "reading");
@@ -2300,8 +2310,23 @@ impl Vm {
                         }
                     }
                     Op::SetElem => {
+                        let (recv, key, v) = (r!(a!()), r!(b!()), r!(c!()));
+                        if let (Some(o), Some(i)) = (Realm::obj(recv), key.as_int())
+                            && i >= 0
+                            && realm.put_element(o, i as u32, v)
+                        {
+                            pc = next;
+                            continue;
+                        }
                         gate!();
                         let (recv, key, v) = (r!(a!()), r!(b!()), r!(c!()));
+                        if let (Some(o), Some(i)) = (Realm::obj(recv), key.as_int())
+                            && i >= 0
+                            && tri!(realm.add_element(o, i as u32, v))
+                        {
+                            pc = next;
+                            continue;
+                        }
                         if recv.is_undefined() || recv.is_null() {
                             let e = realm.key_error(recv, key, "set", "setting");
                             throw!(e)

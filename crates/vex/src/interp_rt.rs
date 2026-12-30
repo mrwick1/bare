@@ -51,7 +51,7 @@ use crate::interp::LazyCompile;
 use crate::reenter::Machine;
 use crate::builtins::{Hint, Native};
 use crate::object::K_PROXY;
-use crate::object::{Ctx, F_ARGS, F_CLASS, F_ELEMS_FIXED, F_ELEMS_RO, F_HOST, F_LAZY, F_LAZYM, F_LEN_RO, F_NATIVE, F_NOEXT, F_PROTO, F_SLOWIDX, K_WRAP, Obj};
+use crate::object::{Ctx, F_ARGS, F_CLASS, F_ELEMS_FIXED, F_ELEMS_RO, F_HOST, F_LAZY, F_LAZYM, F_LEN_RO, F_NATIVE, F_NOEXT, F_PROTO, F_SLOWIDX, K_WRAP, ODD_ELEMS, Obj};
 use crate::shapes::{A_ACC, A_C, A_E, A_W, Entry, ShapeId, Shapes};
 use crate::string::{Chars, Str};
 use crate::value::{Kind, Value};
@@ -1537,6 +1537,29 @@ impl Realm {
         o.proto(&self.shapes).and_then(|p| Realm::obj(Value::pointer(Kind::Object, p)))
     }
 
+    /// `o[i] = v` when `o` is an array with plain elements and has element `i`. False: nothing changed.
+    #[inline]
+    pub(crate) fn put_element(&self, o: Obj, i: u32, v: Value) -> bool {
+        o.is_indexed() && !o.has_flag(ODD_ELEMS) && o.put_dense(i, v, false)
+    }
+
+    /// `o[i] = v` that no script and no prototype can see: a new element of a plain array (a hole, or the next one), or an element of a typed
+    /// array. False: nothing changed, and the caller takes all the steps.
+    #[inline(never)]
+    pub(crate) fn add_element(&mut self, o: Obj, i: u32, v: Value) -> R<bool> {
+        if o.is_indexed() {
+            return Ok(!o.has_flag(ODD_ELEMS)
+                && o.proto(&self.shapes) == Some(self.array_proto.cell())
+                && self.clean_array_push_prototypes()
+                && (o.put_dense(i, v, true) || (i == o.len() && o.append_dense(&mut self.heap, v).is_some())));
+        }
+        let typed = o.is_kind(crate::object::K_TYPED) && !o.has_flag(F_HOST) && !self.typed_immutable(o);
+        if typed {
+            self.typed_set(o, Some(i as usize), v)?;
+        }
+        Ok(typed)
+    }
+
     pub(crate) fn clean_array_push_prototypes(&mut self) -> bool {
         // Dense element writes and host flags can change without a shape transition.
         if !self.array_proto.is_empty() || self.array_proto.has_flag(F_HOST | F_LAZYM) || self.object_proto.has_flag(F_HOST | F_LAZYM) {
@@ -2692,6 +2715,9 @@ impl Realm {
             // SAFETY: an object of the shape `s_func` has its two slots at these places (found in `new`).
             let (code, ctx) = unsafe { (o.read_inline(self.loc_code), o.read_inline(self.loc_ctx)) };
             return Some((code.as_int()? as usize, ctx));
+        }
+        if Realm::obj(v).is_some_and(|o| o.has_flag(F_NATIVE)) {
+            return None;
         }
         self.function_other(v)
     }
