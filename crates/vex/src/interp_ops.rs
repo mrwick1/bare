@@ -431,6 +431,11 @@ impl Realm {
 
     /// `{...src}` into the object `dst`. `false` when `src` has an accessor and nothing was copied: the helper `H_SPREAD` does it.
     pub fn copy_props(&mut self, dst: Obj, src: Value) -> R<bool> {
+        if let Some(o) = Realm::obj(src)
+            && self.copy_plain(dst, o, false)?
+        {
+            return Ok(true);
+        }
         let Some(props) = self.own_enumerable(src, &[])? else {
             self.helper_args(&[dst.value(), src]);
             return Ok(false);
