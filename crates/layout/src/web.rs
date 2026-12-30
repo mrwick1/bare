@@ -22,6 +22,7 @@
 //! lookup for it. A style whose `font-family` is a keyword (`serif`, `monospace`, `sans-serif`) reads the registry only with installed fonts.
 
 use crate::face_tables::{FaceTables, Fx};
+use crate::face_wide::is_wide;
 use crate::font::{self, Face, Units, FINE};
 use bare_css::cascade::ComputedStyle;
 use bare_css::families;
@@ -750,6 +751,18 @@ impl Registry {
         if a == 1.0 { u } else { (u as f32 * a + 0.5) as Units }
     }
 
+    /// `kerning` of two letters of one face that no rule starts at: only the rounding of their widths.
+    fn wide_kerning(&self, chain: u16, a: char, b: char) -> Option<i32> {
+        let Pick::Web(n) = self.pick(chain, a) else { return None };
+        if self.pick(chain, b) != Pick::Web(n) {
+            return None;
+        }
+        let tables = self.insts.borrow()[n as usize].tables.clone();
+        let (a, b) = (tables.wide_adv(a)?, tables.wide_adv(b)?);
+        let width = |w| self.scaled(n, tables.units(w)) as i32;
+        Some(width(a + b) - width(a) - width(b))
+    }
+
     pub(crate) fn run_width(&self, chain: u16, text: &str, range: Range<usize>, pick: Pick) -> Units {
         match pick {
             Pick::Built => font::width(self.builtin(chain), &text[range]).saturating_mul(FINE),
@@ -880,6 +893,9 @@ pub fn width_of(chain: u16, c: char) -> Units {
 
 /// How much closer (below 0) or wider the letters `a` and `b` are next to each other.
 pub fn kerning(chain: u16, a: char, b: char) -> i32 {
+    if is_wide(a) && is_wide(b) && let Some(k) = with(|r| r.wide_kerning(chain, a, b)).flatten() {
+        return k;
+    }
     let mut both = String::with_capacity(8);
     both.extend([a, b]);
     width(chain, &both) as i32 - width_of(chain, a) as i32 - width_of(chain, b) as i32

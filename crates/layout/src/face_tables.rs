@@ -11,6 +11,7 @@
 //!
 //! The API takes font bytes and coordinates. It knows nothing about documents or loading. A broken font gives a `FontError`.
 
+use crate::face_wide::{is_wide, Wide};
 use crate::font::{Units, FINE};
 use crate::shape::with_buffer;
 use harfrust::{Direction, Script, ShapePlan, ShaperFont};
@@ -100,6 +101,8 @@ pub struct FaceTables {
     plans: Mutex<Vec<(Script, Direction, Arc<ShapePlan>)>>,
     /// The features that the style sets. With one of them, every word is shaped.
     features: Box<[harfrust::Feature]>,
+    /// The letters of Chinese, Japanese and Korean text, when the default rules decide.
+    wide: Option<Wide>,
 }
 
 /// The whole advances of a font, for a shaper that counts in `.1` parts of a font unit.
@@ -234,6 +237,7 @@ impl FaceTables {
             forb: forb.into(),
             rows: Mutex::new(vec![None; set.len()].into()),
             plans: Mutex::new(Vec::new()),
+            wide: (picture_adv.is_none() && features.is_empty()).then(|| Wide::read(&tables)).flatten(),
             features: features.iter().map(|(t, v)| harfrust::Feature::new(harfrust::Tag::new(t), *v, ..)).collect(),
             font,
         };
@@ -338,6 +342,16 @@ impl FaceTables {
         }
     }
 
+    /// The advance of a letter of Chinese, Japanese or Korean text that no rule starts at (`face_wide.rs`), in shaper units.
+    pub(crate) fn wide_adv(&self, c: char) -> Option<i32> {
+        let wide = self.wide.as_ref().filter(|_| is_wide(c))?;
+        *lock(&wide.known).entry(c).or_insert_with(|| {
+            let shaper = ShaperFont::new(&self.font);
+            let g = shaper.nominal_glyph(c as u32).filter(|g| !wide.touched(g.to_u32()))?;
+            Some(shaper.glyph_h_advance(g) * self.fine)
+        })
+    }
+
     /// The kerning between letter `a` and letter `b`, in shaper units: what the shaper gives for the pair, less the two advances.
     fn pair(&self, rows: &mut [Option<Box<[i16]>>], a: usize, b: usize) -> i32 {
         let n = self.adv.len();
@@ -396,6 +410,9 @@ impl FaceTables {
 
     /// The width of `text` in 1/65536 px, each advance rounded (`Scale::advance`), from the tables as in `table_width`. `None`: shape it.
     pub fn table_run(&self, text: &str, scale: &Scale) -> Option<i64> {
+        if text.starts_with(is_wide) {
+            return text.chars().map(|c| Some(scale.advance(self.wide_adv(c)?))).sum();
+        }
         let mut rows = lock(&self.rows);
         let (mut sum, mut last, mut check) = (0, None::<usize>, false);
         // The kerning of a pair is in the advance of its first letter.
@@ -486,6 +503,9 @@ impl FaceTables {
     /// The width of `text` in shaper units: the table path, else the cache, else the shaper.
     pub fn word_width(&self, text: &str) -> i32 {
         if let Some(w) = self.table_width(text) {
+            return w;
+        }
+        if let Some(w) = text.chars().map(|c| self.wide_adv(c)).sum() {
             return w;
         }
         let cacheable = text.len() <= MAX_WORD || text.chars().count() <= MAX_WORD;
