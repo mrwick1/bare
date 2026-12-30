@@ -62,7 +62,12 @@ pub(crate) fn list_from(rt: &mut Realm, v: Value) -> R<Vec<Value>> {
     if n > u32::MAX as u64 {
         return Err(rt.error(crate::interp_rt::ErrKind::Range, "invalid array length"));
     }
-    (0..n as u32).map(|i| rt.get_prop(v, Key::Idx(i))).collect()
+    // Elements that are plain data, with no hole: no code of the page can run.
+    let dense = crate::bi_array::dense_src(v).and_then(|o| o.with_dense(|d| (d.len() as u64 == n && !d.contains(&Value::HOLE)).then(|| d.to_vec())));
+    match dense.flatten() {
+        Some(all) => Ok(all),
+        None => (0..n as u32).map(|i| rt.get_prop(v, Key::Idx(i))).collect(),
+    }
 }
 
 fn apply(rt: &mut Realm, _this: Value, args: &[Value]) -> R<Value> {

@@ -199,7 +199,7 @@ fn put(rt: &mut Realm, a: Obj, i: f64, x: Value) -> R<()> {
 }
 
 /// An array or `arguments` object whose elements are data: the copy and search methods may read its dense record.
-fn dense_src(v: Value) -> Option<Obj> {
+pub(crate) fn dense_src(v: Value) -> Option<Obj> {
     Realm::obj(v).filter(|o| o.is_indexed() && !o.has_flag(F_SLOWIDX))
 }
 
