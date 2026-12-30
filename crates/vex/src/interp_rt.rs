@@ -19,7 +19,7 @@
 //! | `FRESH` | never ran | the slow path runs and the state becomes `SEEN`; no entry is made, so code that runs once costs no entry |
 //! | `SEEN` | ran once | the slow path runs; for a cacheable shape the record gets the entry and the state becomes `MONO` |
 //! | `MONO` | one entry in the record: (shape, place, shape after an add) | for another cacheable shape: the entries go to a pool, the record keeps the first, state `POLY` |
-//! | `POLY` | 2 to 4 entries; the pool holds all, the record the first | the pool is scanned in the slow path; a fifth shape makes the state `MEGA` |
+//! | `POLY` | 2 to 4 entries; the pool holds all, the record one of them | the pool is scanned in the slow path; a fifth shape makes the state `MEGA` |
 //! | `MEGA` | too many shapes | the lookup runs with no cache work. The record has shape 0, which no object has |
 //!
 //! A hit is the compare of the shape id of the receiver with `Cache::shape`, then one load or store at `Cache::loc` (`Obj::loc`).
@@ -172,6 +172,10 @@ impl ProtoHit {
 #[derive(Clone, Copy, Debug, Default)]
 struct Poly {
     n: u8,
+    /// How many times `last` missed the record with no miss of another shape between (see [`Poly::missed`]).
+    missed: u8,
+    /// The shape that missed the record last.
+    last: u32,
     e: [(u32, u32, u32); POLY_MAX],
 }
 
@@ -189,6 +193,19 @@ pub struct Feedback {
     /// The template object of each tagged template site (`GetTemplate`): the site and the object.
     pub tmpl: Vec<(u32, Value)>,
     pub ready: bool,
+}
+
+impl Poly {
+    /// `shape` missed the record of the site: must its entry go there? The next object of this shape then hits in the loop: a class whose
+    /// objects got more room (`Shapes::made_root`) leaves the old shape behind. Only after 16 misses with no other shape between, because the
+    /// move is lost work at a site whose shapes take turns.
+    fn missed(&mut self, shape: u32) -> bool {
+        if std::mem::replace(&mut self.last, shape) != shape {
+            self.missed = 0;
+        }
+        self.missed = (self.missed + 1) % 16;
+        self.missed == 0
+    }
 }
 
 impl Feedback {
@@ -270,16 +287,20 @@ impl Feedback {
 
     /// The index in `protos` of the prototype entry of the site for the receiver key `key` (a shape id or `K_STR`, ...).
     #[inline]
-    fn proto_idx(&self, site: usize, key: u32) -> Option<usize> {
-        let c = &self.caches[site];
+    fn proto_idx(&mut self, site: usize, key: u32) -> Option<usize> {
+        let c = &mut self.caches[site];
         if c.shape == 0 && c.to == key {
             return Some(c.loc as usize);
         }
         if c.state != POLY {
             return None;
         }
-        let p = &self.poly[c.poly as usize];
-        p.e[..p.n as usize].iter().find(|e| e.0 == key && e.2 & PROTO != 0).map(|e| (e.2 & !PROTO) as usize)
+        let p = &mut self.poly[c.poly as usize];
+        let i = p.e[..p.n as usize].iter().find(|e| e.0 == key && e.2 & PROTO != 0)?.2 & !PROTO;
+        if p.missed(key) {
+            (c.shape, c.loc, c.to) = (0, i, key);
+        }
+        Some(i as usize)
     }
 
     /// Record a prototype entry for the receiver key `key` of a site (the site is `SEEN` or has entries). A stale one is made again.
@@ -295,14 +316,18 @@ impl Feedback {
         }
     }
 
-    /// The pool entry of a `POLY` site for `shape`.
-    fn poly_find(&self, site: usize, shape: u32) -> Option<(u32, u32)> {
-        let c = &self.caches[site];
+    /// The pool entry of a `POLY` site for `shape`. It may go to the record (`Poly::missed`).
+    fn poly_find(&mut self, site: usize, shape: u32) -> Option<(u32, u32)> {
+        let c = &mut self.caches[site];
         if c.state != POLY {
             return None;
         }
-        let p = &self.poly[c.poly as usize];
-        p.e[..p.n as usize].iter().find(|e| e.0 == shape).map(|e| (e.1, e.2))
+        let p = &mut self.poly[c.poly as usize];
+        let e = *p.e[..p.n as usize].iter().find(|e| e.0 == shape)?;
+        if e.2 & PROTO == 0 && p.missed(shape) {
+            (c.shape, c.loc, c.to) = e;
+        }
+        Some((e.1, e.2))
     }
 }
 
@@ -2408,6 +2433,51 @@ impl Realm {
         self.set_prop_g(o.value(), Key::Name(name), v)
     }
 
+    /// A field of a class or of an object literal at a site. The site caches adds only.
+    #[inline(never)]
+    pub(crate) fn define_field(&mut self, fb: &mut Feedback, site: usize, name: Str, o: Obj, v: Value) -> R<()> {
+        let c = &fb.caches[site];
+        if c.shape == o.shape(&self.shapes).raw() {
+            // SAFETY: as in `set_field`; each entry of this site is an add (`define_field_slow`).
+            unsafe {
+                o.write_loc(c.loc, v);
+                if o.set_shape_id(c.to) {
+                    return Ok(());
+                }
+            }
+        }
+        self.define_field_slow(fb, site, name, o, v)
+    }
+
+    /// `define_field`: an add that the cache of the site did not answer.
+    fn define_field_slow(&mut self, fb: &mut Feedback, site: usize, name: Str, o: Obj, v: Value) -> R<()> {
+        let id = o.shape(&self.shapes);
+        let plain = !o.is_kind(K_PROXY) && !o.has_flag(F_HOST | F_LAZY | F_LAZYM | F_NOEXT) && self.shapes.cacheable(id) && self.shapes.get(id).layout == Layout::Object;
+        if !plain || o == self.global || self.shapes.find(id, name).is_some() {
+            return self.define(o, Key::Name(name), v);
+        }
+        if fb.caches[site].state == POLY
+            && let Some((loc, to)) = fb.poly_find(site, id.raw())
+        {
+            // SAFETY: as in `set_field_slow`.
+            unsafe {
+                o.write_loc(loc, v);
+                if o.set_shape_id(to) {
+                    return Ok(());
+                }
+            }
+        }
+        let slot = self.add_named(o, name, v)?;
+        let new = o.shape(&self.shapes);
+        if self.shapes.cacheable(new) {
+            let loc = o.loc(&self.shapes, slot);
+            if loc >> 9 == 0 {
+                fb.fill(site, id.raw(), loc, new.raw());
+            }
+        }
+        Ok(())
+    }
+
     /// `recv.name = v` at a site.
     pub fn set_field_slow(&mut self, fb: &mut Feedback, site: usize, name: Str, recv: Value, v: Value) -> R<Put> {
         let Some(o) = Realm::obj(recv) else { return self.set_prop_g(recv, Key::Name(name), v) };
@@ -2501,9 +2571,10 @@ impl Realm {
     /// Define the own data property `key` of `o` (an object literal or a computed key): add it, or overwrite it.
     pub fn define(&mut self, o: Obj, key: Key, v: Value) -> R<()> {
         self.fn_props(o);
-        if o.has_flag(F_NOEXT | F_SLOWIDX | F_ELEMS_RO | F_ELEMS_FIXED | F_LEN_RO) {
+        if o.has_flag(F_NOEXT | F_SLOWIDX | F_ELEMS_RO | F_ELEMS_FIXED | F_LEN_RO) || o.is_kind(K_PROXY) {
             let d = crate::bi_object::Desc { value: Some(v), w: Some(true), e: Some(true), c: Some(true), ..Default::default() };
-            return if self.define_own(o, key, &d)? { Ok(()) } else { self.type_error("cannot define the property") };
+            let done = if o.is_kind(K_PROXY) { self.proxy_define(o, key, &d)? } else { self.define_own(o, key, &d)? };
+            return if done { Ok(()) } else { self.type_error("cannot define the property") };
         }
         match key {
             Key::Idx(i) if self.shapes.get(o.shape(&self.shapes)).layout == Layout::Indexed => {
@@ -2520,7 +2591,7 @@ impl Realm {
                 let id = o.shape(&self.shapes);
                 match self.shapes.find(id, k) {
                     Some(e) if e.attrs() & A_C == 0 => self.type_error("cannot redefine a property that is not configurable"),
-                    Some(e) if e.attrs() & A_ACC == 0 => {
+                    Some(e) if e.attrs() & (A_ACC | A_W | A_E) == A_W | A_E => {
                         o.set_slot(&self.shapes, e.slot(), v);
                         Ok(())
                     }
@@ -2804,7 +2875,7 @@ impl Realm {
     pub fn new_this(&mut self, f: Value) -> R<Value> {
         let proto = Realm::obj(f).and_then(|fo| self.lookup(fo, self.k_prototype).ok().flatten()).and_then(Realm::obj);
         let shape = match proto {
-            Some(p) => self.shapes.root(Layout::Object, Some(p.cell()), 4),
+            Some(p) => self.shapes.made_root(p.cell()),
             None => {
                 let home = self.function_realm(f)?;
                 self.in_realm(home, |rt| rt.s_object)
