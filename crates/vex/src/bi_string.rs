@@ -407,16 +407,16 @@ fn split(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
 /// `s` in upper or lower case. A string that has the case already is the result itself.
 pub(crate) fn to_case(rt: &mut Realm, s: Str, upper: bool) -> Value {
     let s = rt.flat(s);
-    let lower_latin = |c: u8| matches!(c, 0xE0..=0xFE if c != 0xF7);
-    let upper_latin = |c: u8| matches!(c, 0xC0..=0xDE if c != 0xD7);
+    // The bit 0x20 when `c` is a letter of the other case. No branch, so that a loop takes many characters in one step.
+    let (a, latin, not) = if upper { (b'a', 0xE0, 0xF7) } else { (b'A', 0xC0, 0xD7) };
+    let flip = |c: u8| u8::from((c.wrapping_sub(a) < 26) | ((c.wrapping_sub(latin) < 31) & (c != not))) << 5;
     let u = match s.chars().expect("a flat string") {
         // The upper case of three characters is not one Latin-1 character.
-        Chars::One(b) if !upper || !b.iter().fold(false, |any, c| any | matches!(c, 0xB5 | 0xDF | 0xFF)) => {
-            let other = |c: u8| if upper { c.is_ascii_lowercase() || lower_latin(c) } else { c.is_ascii_uppercase() || upper_latin(c) };
-            if !b.iter().fold(false, |any, &c| any | other(c)) {
+        Chars::One(b) if !upper || !b.iter().fold(false, |any, &c| any | (c == 0xB5) | (c == 0xDF) | (c == 0xFF)) => {
+            if b.iter().fold(0, |any, &c| any | flip(c)) == 0 {
                 return s.value();
             }
-            let out: Vec<u8> = b.iter().map(|&c| if other(c) { c ^ 0x20 } else { c }).collect();
+            let out: Vec<u8> = b.iter().map(|&c| c ^ flip(c)).collect();
             return Str::new(&mut rt.heap, Chars::One(&out)).expect("memory").value();
         }
         c => c.to_units(),

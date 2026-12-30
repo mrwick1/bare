@@ -100,18 +100,19 @@ fn normalize(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
         let f = rt.to_str(args[0])?;
         rt.text(f)
     };
-    let known = |u: u16| match form.as_str() {
-        "NFC" => nfc_stays(u),
-        "NFD" => u < 0xC0,
-        "NFKC" | "NFKD" => u < 0xA0,
-        _ => false,
+    // The first unit that each form can change.
+    let first = match form.as_str() {
+        "NFC" => 0x300,
+        "NFD" => 0xC0,
+        "NFKC" | "NFKD" => 0xA0,
+        _ => return Err(rt.error(ErrKind::Range, "the normalization form must be one of NFC, NFD, NFKC, NFKD")),
     };
     let s = rt.flat(s);
     let same = match s.chars().expect("a flat string") {
-        Chars::One(b) => b.iter().all(|&c| known(c as u16)),
-        Chars::Two(u) => u.iter().all(|&c| known(c)),
+        Chars::One(b) => b.iter().fold(true, |all, &c| all & ((c as u16) < first)),
+        Chars::Two(u) => u.iter().all(|&c| c < first || first == 0x300 && nfc_stays(c)),
     };
-    if same && matches!(form.as_str(), "NFC" | "NFD" | "NFKC" | "NFKD") {
+    if same {
         return Ok(s.value());
     }
     let src = rt.units(s);
@@ -119,8 +120,7 @@ fn normalize(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
         "NFC" => normalize_units(&src, true),
         "NFD" => normalize_units(&src, false),
         "NFKC" => normalize_segments(&src, 0xA0, bare_unicode::nfkc),
-        "NFKD" => normalize_segments(&src, 0xA0, bare_unicode::nfkd),
-        _ => return Err(rt.error(ErrKind::Range, "the normalization form must be one of NFC, NFD, NFKC, NFKD")),
+        _ => normalize_segments(&src, 0xA0, bare_unicode::nfkd),
     };
     if out == src { Ok(s.value()) } else { Ok(rt.make_units(&out)) }
 }
