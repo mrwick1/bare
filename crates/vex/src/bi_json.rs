@@ -392,7 +392,6 @@ fn revive_child(rt: &mut Realm, holder: Obj, key: Key, callback: Value, depth: u
 // ---- stringify ----
 
 /// The text that `stringify` writes: one byte for each unit until the first unit above 0xFF.
-#[derive(Default)]
 struct Out {
     narrow: Vec<u8>,
     /// `Some`: the whole text.
@@ -775,7 +774,7 @@ fn stringify(rt: &mut Realm, _this: Value, args: &[Value]) -> R<Value> {
     };
     let replacer = if callable(replacer) { replacer } else { Value::UNDEFINED };
     let to_json = rt.intern("toJSON");
-    let mut w = Writer { out: Out::default(), gap, keys, replacer, stack: Vec::new(), shapes: [const { None }; SHAPES], array_no_json: None, to_json };
+    let mut w = Writer { out: Out { narrow: Vec::with_capacity(256), wide: None }, gap, keys, replacer, stack: Vec::new(), shapes: [const { None }; SHAPES], array_no_json: None, to_json };
     let key = rt.intern("");
     let value = arg(args, 0);
     let holder = if replacer.is_undefined() {
