@@ -756,6 +756,11 @@ impl Realm {
 
 /// The step of `iter_step` for the built-in iterators: `Some` when `next` is the original `next` of the iterator, which then runs with no result object.
 impl Realm {
+    /// Is `next` the native `f` of this realm? The `next` of another realm makes its entries with the `Array` of that realm.
+    pub(crate) fn is_native(&self, next: Value, f: NativeFn) -> bool {
+        self.native_id(next).is_some_and(|id| self.natives[id].f as usize == f as usize) && self.home_realm(next) == self.active_realm()
+    }
+
     pub(crate) fn coll_step(&mut self, it: Value, next: Value) -> R<Option<Option<Value>>> {
         let Some(o) = Realm::obj(it) else { return Ok(None) };
         let kind = o.kind();
@@ -765,9 +770,7 @@ impl Realm {
             K_ARRAY_ITER => crate::bi_typed::iterator_next,
             _ => return Ok(None),
         };
-        let Some(id) = self.native_id(next) else { return Ok(None) };
-        // The `next` of another realm makes its entries with the `Array` of that realm.
-        if self.natives[id].f as usize != own as usize || self.home_realm(next) != self.active_realm() {
+        if !self.is_native(next, own) {
             return Ok(None);
         }
         if kind == K_ARRAY_ITER {

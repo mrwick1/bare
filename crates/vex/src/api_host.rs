@@ -322,6 +322,12 @@ impl Realm {
         Ok(Some(self.hs_ask(o, hk, || h.indexed_len(&v, hk))? as f64))
     }
 
+    /// The member `i` of the indexed object `o`.
+    pub(crate) fn hs_member(&mut self, o: Obj, i: u32) -> R<Option<Value>> {
+        let Some((INDEXED, hk)) = self.hs_info(o) else { return Ok(None) };
+        self.hs_item(o, hk, i, true)
+    }
+
     /// The named property `key` of the named object `c`.
     fn hs_named(&mut self, c: Obj, hk: u32, key: Key, want: bool) -> R<Option<Value>> {
         let (Some(h), Some(u)) = (self.hs_host(), self.hs_units(key)) else { return Ok(None) };

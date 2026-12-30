@@ -118,6 +118,18 @@ impl Realm {
         self.iter_unpack(r)
     }
 
+    /// All values that the iterator still gives, for a caller that runs no script between two steps.
+    pub(crate) fn iter_rest(&mut self, it: Value, next: Value) -> R<Vec<Value>> {
+        let mut out = Vec::new();
+        while let Some(x) = self.iter_step(it, next)? {
+            out.push(x);
+            if out.len() == 1 {
+                crate::bi_typed::list_rest(self, it, next, &mut out)?;
+            }
+        }
+        Ok(out)
+    }
+
     /// The step of a record that is no array: a generator or a generic iterator.
     #[inline]
     pub(crate) fn iter_step_any(&mut self, it: Value, kind: Value) -> R<Option<Value>> {

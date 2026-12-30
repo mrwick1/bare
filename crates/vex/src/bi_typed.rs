@@ -1095,6 +1095,28 @@ pub(crate) fn iterator_next(rt: &mut Realm, this: Value, _args: &[Value]) -> R<V
     })
 }
 
+/// The array iterator `it` and its source, when `next` is the original one and the source is a list of the host.
+pub(crate) fn list_of(rt: &Realm, it: Value, next: Value) -> Option<(Obj, Obj)> {
+    let o = Realm::obj(it).filter(|o| o.is_kind(K_ARRAY_ITER) && rt.is_native(next, iterator_next))?;
+    Some((o, Realm::obj(buffer_slot(o, 0)).filter(|src| !rt.hs_first(*src))?))
+}
+
+/// After a step of `it`: when it is an array iterator over the values of a list of the host, push the members that are left. No script runs
+/// while the host gives them, so the list and its `length` stay as they are. The caller then does the step that finds the end.
+pub(crate) fn list_rest(rt: &mut Realm, it: Value, next: Value, out: &mut Vec<Value>) -> R<()> {
+    let Some((o, src)) = list_of(rt, it, next).filter(|&(o, src)| buffer_slot(o, 2).as_int() == Some(1) && rt.host_length(src)) else { return Ok(()) };
+    let mut i = buffer_slot(o, 1).as_f64().expect("index");
+    let n = rt.hs_len(src)?.unwrap_or(0.0);
+    while i < n
+        && let Some(v) = rt.hs_member(src, i as u32)?
+    {
+        out.push(v);
+        i += 1.0;
+    }
+    o.set_slot(&rt.shapes, 1, Realm::num(i));
+    Ok(())
+}
+
 /// The step of the array iterator `o`: the value, or `None` at the end.
 pub(crate) fn iterator_step(rt: &mut Realm, o: Obj) -> R<Option<Value>> {
     let source = buffer_slot(o, 0);

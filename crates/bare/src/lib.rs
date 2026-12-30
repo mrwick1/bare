@@ -460,6 +460,8 @@ mod browser_class_index_tests;
 #[cfg(test)]
 mod browser_name_index_tests;
 #[cfg(test)]
+mod browser_list_iter_tests;
+#[cfg(test)]
 mod browser_point_bounds_tests;
 #[cfg(test)]
 mod browser_style_media_tests;

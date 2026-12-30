@@ -415,8 +415,9 @@ pub struct Realm {
     /// The index in `consts` of [`Realm::nothing`] (0: not made yet).
     nothing: usize,
     /// The entry for the `length` of the last list of the host that an array iterator read: the shape of the list, where the getter is, and
-    /// whether the getter is the one of the host, so that the host can answer with no call.
-    list_len: Option<(u32, ProtoHit, bool)>,
+    /// the getter when it is the one of the host (else `undefined`), so that the host can answer with no call. The slot can get another getter
+    /// with no change of the epoch, so each use compares the two.
+    list_len: Option<(u32, ProtoHit, Value)>,
     /// Shapes that no object may have yet.
     pub(crate) pins: Vec<ShapeId>,
     /// The top frame when a collection runs: code index, frame pointer, `pc` of the safepoint.
@@ -2114,6 +2115,17 @@ impl Realm {
         Some(ProtoHit { holder, loc: holder.loc_now(&self.shapes, slot), epoch: self.shapes.proto_epoch() | acc, refills: 0 })
     }
 
+    /// Is `o` a list whose `length` is the one of the host now, by the entry of [`Realm::list_length`]?
+    pub(crate) fn host_length(&self, o: Obj) -> bool {
+        self.list_len.is_some_and(|(key, h, host)| {
+            key == o.shape(&self.shapes).raw()
+                && h.epoch & !ACC == self.shapes.proto_epoch()
+                && !host.is_undefined()
+                // SAFETY: the epoch is current, so `holder` lives and `loc` is right.
+                && unsafe { h.holder.read_loc(h.loc) } == host
+        })
+    }
+
     /// `o.length`. For a list of the host the getter is found once, and again only after a change of the epoch (`ProtoHit`): an iterator reads it
     /// at each step.
     pub(crate) fn list_length(&mut self, o: Obj) -> R<Value> {
@@ -2121,13 +2133,15 @@ impl Realm {
         if !o.has_flag(F_HOST) || self.hs_first(o) || !self.shapes.cacheable(id) {
             return self.get_prop(o.value(), Key::Name(name));
         }
-        if let Some((key, h, host)) = self.list_len
+        if self.host_length(o)
+            && let Some(n) = self.hs_len(o)?
+        {
+            return Ok(Realm::num(n));
+        }
+        if let Some((key, h, _)) = self.list_len
             && key == id.raw()
             && h.epoch & !ACC == self.shapes.proto_epoch()
         {
-            if host && let Some(n) = self.hs_len(o)? {
-                return Ok(Realm::num(n));
-            }
             // SAFETY: the epoch is current, so no object changed and no collection ran since `loc` was made for `holder`.
             return match h.got(unsafe { h.holder.read_loc(h.loc) }) {
                 Got::Val(v) => Ok(v),
@@ -2145,8 +2159,8 @@ impl Realm {
         {
             // SAFETY: `h` was made now.
             let host = match h.got(unsafe { h.holder.read_loc(h.loc) }) {
-                Got::Get(g) => self.native_id(g) == Some(self.api.natives[0]) && self.hs_len(o)? == v.as_f64(),
-                Got::Val(_) => false,
+                Got::Get(g) if self.native_id(g) == Some(self.api.natives[0]) && self.hs_len(o)? == v.as_f64() => g,
+                _ => Value::UNDEFINED,
             };
             self.list_len = Some((id.raw(), h, host));
         }
