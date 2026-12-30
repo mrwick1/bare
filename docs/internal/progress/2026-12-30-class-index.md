@@ -24,7 +24,9 @@ Machine: archMachine (Ryzen 9 5900HX), shared with other builds. Base f996d9430.
 
 The empty pages cost 55 M and 16 M.
 
-CIROWS
+Cost rows against f996d9430 (`browser_load`, `platform_load`, `nodelist_load`, `attr_load`, `fragment_load`, `dataset_load`, 52 rows): the mean change is -0.378% (glibc).
+`browser_load lookup` is -10.3% and -12.2%. Two rows are over the rule: `platform_load query 1` +1.83% / +1.19% and `query 10` +1.33% / +1.13% (glibc / jemalloc). This row walks
+past 32 nodes for classes on many elements, so it asks the index and then walks.
 
 ## Checks
 
