@@ -16,6 +16,9 @@ mod error_names;
 #[allow(unsafe_code)]
 mod error_stack;
 mod census;
+mod copy_plan;
+#[cfg(test)]
+mod copy_plan_tests;
 pub mod value;
 #[allow(unsafe_code)]
 pub mod cell;

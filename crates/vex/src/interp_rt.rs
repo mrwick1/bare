@@ -414,6 +414,8 @@ pub struct Realm {
     pub(crate) consts: Vec<Value>,
     /// The index in `consts` of [`Realm::nothing`] (0: not made yet).
     nothing: usize,
+    /// How copies between plain objects go (`copy_plan.rs`).
+    pub(crate) plans: crate::copy_plan::Plans,
     /// Shapes that no object may have yet.
     pub(crate) pins: Vec<ShapeId>,
     /// The top frame when a collection runs: code index, frame pointer, `pc` of the safepoint.
@@ -806,6 +808,7 @@ impl Realm {
             tnames,
             consts,
             nothing: 0,
+            plans: Default::default(),
             pins,
             cur: (0, 0, 0),
             es: Default::default(),
