@@ -324,18 +324,30 @@ pub(crate) fn load(client: &mut Client, url: &str, blob: Option<&[u8]>, used: &A
     let held = Held(used.clone(), need);
     let mut bytes = bytes.into_owned();
     bytes.shrink_to_fit();
-    let bad = AtomicBool::new(false);
+    let file = Arc::new((bytes, AtomicBool::new(false)));
+    let same = file.clone();
     // A file that is cut or damaged gives no pixels, and is not tried again. A decoder that panics on it must not stop the page.
-    let px = Pixels::file(move |halved| {
-        let _held = &held;
+    let whole = move |halved| {
+        let (_held, (bytes, bad)) = (&held, &*file);
         if bad.load(Ordering::Relaxed) {
             return Arc::default();
         }
         let _hold = (halved == 0).then(|| hold(w as usize * h as usize * 4));
-        let made = std::panic::catch_unwind(|| if halved > 0 { bare_image::decode_halved(&bytes, halved) } else { bare_image::decode(&bytes).ok().map(|i| i.pixels) });
+        let made = std::panic::catch_unwind(|| if halved > 0 { bare_image::decode_halved(bytes, halved) } else { bare_image::decode(bytes).ok().map(|i| i.pixels) });
         let made = made.ok().flatten();
         bad.fetch_or(made.is_none() && halved == 0, Ordering::Relaxed);
         made.unwrap_or_default()
+    };
+    let px = Pixels::file_rows(whole, move |each| {
+        let (bytes, bad) = &*same;
+        if bad.load(Ordering::Relaxed) {
+            return false;
+        }
+        // The planes of a WebP; a PNG needs less.
+        let _hold = hold(w as usize * h as usize * 3 / 2);
+        let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| bare_image::rows(bytes, each)));
+        bad.fetch_or(!matches!(made, Ok(Ok(_))), Ordering::Relaxed);
+        matches!(made, Ok(Ok(true)))
     });
     // A page in a window is painted soon: decode now, beside the other workers, when there is room for the pixels (`Pixels::reserve`).
     if early && let Some(room) = Pixels::reserve(w as usize * h as usize) {

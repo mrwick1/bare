@@ -652,11 +652,15 @@ type UpMap = HashMap<NodeId, (Option<NodeId>, HashSet<NodeId, BuildHasherDefault
 #[derive(Clone)]
 pub struct Pixels(std::sync::Arc<LazyPixels>, Option<Own>);
 
+type Rows = Box<dyn Fn(&mut dyn FnMut(&[u32])) -> bool + Send + Sync>;
+
 struct LazyPixels {
     px: std::sync::OnceLock<std::sync::Arc<[u32]>>,
     make: Option<Box<dyn Fn() -> Vec<u32> + Send + Sync>>,
     /// Decodes the file of a picture that is kept as its file (the closure owns the file). See `Pixels::halved` for the number.
     file: Option<Box<dyn Fn(u32) -> std::sync::Arc<[u32]> + Send + Sync>>,
+    /// Decodes that file and gives each row of it, from the top, and never holds them all. `false`: it cannot, or not all rows came.
+    rows: Option<Rows>,
     /// The text of a picture of shapes, and what draws it.
     draw: Option<(std::sync::Arc<str>, Draw)>,
     /// The size of a picture of shapes, as its file gives it.
@@ -779,7 +783,7 @@ type Draw = fn(&str, (u32, u32), (f32, f32)) -> Vec<u32>;
 impl Pixels {
     /// Pixels that `make` gives, called once, at the first read.
     pub fn lazy(make: impl Fn() -> Vec<u32> + Send + Sync + 'static) -> Pixels {
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(make)), file: None, draw: None, own: None }), None)
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(make)), file: None, rows: None, draw: None, own: None }), None)
     }
 
     /// A name for the pixels that does not keep them.
@@ -790,7 +794,7 @@ impl Pixels {
     /// `lazy` for a picture of shapes: `draw` gives the pixels of `text` at any size, and `(w, h)` is its own size.
     pub fn vector((w, h): (u32, u32), own: Own, text: std::sync::Arc<str>, draw: Draw) -> Pixels {
         let make = text.clone();
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(move || draw(&make, (w, h), (w as f32, h as f32)))), file: None, draw: Some((text, draw)), own: Some(own) }), None)
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(move || draw(&make, (w, h), (w as f32, h as f32)))), file: None, rows: None, draw: Some((text, draw)), own: Some(own) }), None)
     }
 
     /// The size that the file of a picture of shapes gives, or the size of a picture with a density (`dense`).
@@ -837,7 +841,17 @@ impl Pixels {
     /// A picture that is kept as its file. `decode` makes the pixels at a read, and again after they went from the list. Its number is how many
     /// times the file makes the picture half as large (`halved`), 0 for the pixels as they are.
     pub fn file(decode: impl Fn(u32) -> std::sync::Arc<[u32]> + Send + Sync + 'static) -> Pixels {
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: None, file: Some(Box::new(decode)), draw: None, own: None }), None)
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: None, file: Some(Box::new(decode)), rows: None, draw: None, own: None }), None)
+    }
+
+    /// `file`, for a file that also gives its rows one by one.
+    pub fn file_rows(decode: impl Fn(u32) -> std::sync::Arc<[u32]> + Send + Sync + 'static, rows: impl Fn(&mut dyn FnMut(&[u32])) -> bool + Send + Sync + 'static) -> Pixels {
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: None, file: Some(Box::new(decode)), rows: Some(Box::new(rows)), draw: None, own: None }), None)
+    }
+
+    /// Decode the file of the picture and give each row of it to `each`, from the top. `false`: it cannot, or not all rows came.
+    pub fn rows(&self, each: &mut dyn FnMut(&[u32])) -> bool {
+        self.0.rows.as_ref().is_some_and(|rows| rows(each))
     }
 
     /// Reserve room in the list of kept pixels for the `n` pixels of a decode that starts now, or `None` when there is no room. Decodes that run
@@ -914,7 +928,7 @@ impl Pixels {
 
 impl From<std::sync::Arc<[u32]>> for Pixels {
     fn from(px: std::sync::Arc<[u32]>) -> Pixels {
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::from(px), make: None, file: None, draw: None, own: None }), None)
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::from(px), make: None, file: None, rows: None, draw: None, own: None }), None)
     }
 }
 
