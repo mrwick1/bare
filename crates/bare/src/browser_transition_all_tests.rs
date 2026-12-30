@@ -17,7 +17,7 @@ fn all_starts_what_changed() {
     step("var log = [], $ = i => document.getElementById(i); for (const i of 'abc') $(i).addEventListener('transitionrun', e => log.push(i + ':' + e.propertyName)); document.body.offsetWidth");
     assert_eq!(step("$('a').style.opacity = .5; $('b').style.transform = 'translateY(9px)'"), "a:opacity b:transform");
     assert_eq!(step("$('a').style.transform = 'translate(3px, 4px)'; $('b').style.left = '7px'"), "a:transform b:left");
-    assert_eq!(step("$('a').style.color = 'red'; $('b').style.width = 'calc(50% + 1px)'; $('c').style.opacity = 0"), "a:color b:width c:opacity");
+    assert_eq!(step("$('a').style.marginTop = '3px'; $('b').style.width = 'calc(50% + 1px)'; $('c').style.opacity = 0"), "a:margin-top b:width c:opacity");
     // Nothing that shows changed.
     assert_eq!(step("$('a').title = 'x'; $('b').style.cursor = 'pointer'; $('c').className = 'n'"), "");
     // It goes on from a running one, and a stop of it is seen.
