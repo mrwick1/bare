@@ -2262,10 +2262,21 @@ impl Vm {
                     Op::SetFieldI => set_field!(r!(a!()), Value::int(sb!()), c!(), next),
                     Op::SetFieldA => set_field!(r!(a!()), code.atoms[b!()].value(), c!(), next),
                     Op::DefField => {
+                        let (o, site) = (Realm::obj(r!(a!())).expect("an object literal"), c!());
+                        let c = &fb.caches[site];
+                        if c.shape == o.shape(&realm.shapes).raw() {
+                            // SAFETY: as in `set_field`; each entry of this site is an add (`define_field_slow`).
+                            unsafe {
+                                o.write_loc(c.loc, r!(b!()));
+                                if o.set_shape_id(c.to) {
+                                    pc = next;
+                                    continue;
+                                }
+                            }
+                        }
                         gate!();
-                        let n = name!(c!());
-                        let o = Realm::obj(r!(a!())).expect("an object literal");
-                        tri!(realm.define(o, Key::Name(n), r!(b!())));
+                        let n = name!(site);
+                        tri!(realm.define_field_slow(fb, site, n, o, r!(b!())));
                         pc = next;
                     }
                     Op::GetElem | Op::GetElemI | Op::GetElemRef => {

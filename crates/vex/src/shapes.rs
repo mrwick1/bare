@@ -348,6 +348,16 @@ pub struct Stats {
     pub edge_bytes: usize,
 }
 
+/// The objects that `new` made with one prototype.
+struct Made {
+    /// The shape of the next object.
+    root: u32,
+    /// The objects since `root` was chosen.
+    news: u32,
+    /// `[n]`: how many of them got `n` slots when their cell had fewer.
+    got: [u16; MAX_INLINE as usize + 1],
+}
+
 pub struct Shapes {
     /// `nodes[0]` is a sentinel: shape 0 is no shape (a string).
     nodes: Vec<Shape>,
@@ -357,6 +367,8 @@ pub struct Shapes {
     free_tables: Vec<u32>,
     /// `(proto, inline)` and layout to root.
     roots: Map<(u64, u8), u32>,
+    /// What `new` learned about the objects of each prototype (see [`Shapes::made_root`]).
+    made: Map<u64, Made>,
     /// One bit per id: some marked cell has this shape.
     live: Vec<u64>,
     scratch: Vec<bool>,
@@ -371,7 +383,7 @@ pub struct Shapes {
 
 impl Default for Shapes {
     fn default() -> Self {
-        Shapes { nodes: vec![Shape::new(Layout::OneByte, 0, 0)], tables: vec![Some(Table::new(Vec::new(), false))], free_nodes: Vec::new(), free_tables: Vec::new(), roots: Map::default(), live: vec![0], scratch: Vec::new(), epoch: 0, watch: 0, watch_tag: Cell::new(WATCH_TAG0), proto_epoch: 1 }
+        Shapes { nodes: vec![Shape::new(Layout::OneByte, 0, 0)], tables: vec![Some(Table::new(Vec::new(), false))], free_nodes: Vec::new(), free_tables: Vec::new(), roots: Map::default(), made: Map::default(), live: vec![0], scratch: Vec::new(), epoch: 0, watch: 0, watch_tag: Cell::new(WATCH_TAG0), proto_epoch: 1 }
     }
 }
 
@@ -468,6 +480,37 @@ impl Shapes {
         let id = self.push(Shape::new(layout, p, inline));
         self.roots.insert((p | (inline as u64) << 48, layout as u8), id.0);
         id
+    }
+
+    /// The shape of the next object that `new` makes with the prototype `proto`. It starts with room for 4 properties. After 8 objects, and then
+    /// each time their number doubles, it gets room for the most properties that at least half of them have: a property in the cell needs no
+    /// second record, and a site can cache the add. One large object does not make the others wide.
+    pub(crate) fn made_root(&mut self, proto: NonNull<u8>) -> ShapeId {
+        let p = addr_bits(Some(proto));
+        if let Some(m) = self.made.get_mut(&p) {
+            m.news = m.news.saturating_add(1);
+            if m.news < 8 || !m.news.is_power_of_two() {
+                return ShapeId(m.root);
+            }
+            let half = (m.news / 2).min(u16::MAX as u32) as u16;
+            let Some(n) = m.got.iter().rposition(|&g| g >= half) else { return ShapeId(m.root) };
+            (m.news, m.got) = (0, [0; MAX_INLINE as usize + 1]);
+            let root = self.root(Layout::Object, Some(proto), n as u16);
+            self.made.get_mut(&p).expect("the entry above").root = root.0;
+            return root;
+        }
+        let root = self.root(Layout::Object, Some(proto), 4);
+        self.made.insert(p, Made { root: root.0, news: 1, got: [0; MAX_INLINE as usize + 1] });
+        root
+    }
+
+    /// An object of the tree shape `id` gets `slots` slots, which is more than its cell has.
+    pub(crate) fn outgrown(&mut self, id: ShapeId, slots: usize) {
+        if slots <= MAX_INLINE as usize
+            && let Some(m) = self.made.get_mut(&self.nodes[id.0 as usize].proto)
+        {
+            m.got[slots] = m.got[slots].saturating_add(1);
+        }
     }
 
     /// The shape that `from` has after `key` is added with `attrs`, in the next slot. `None`: the object goes to dictionary mode (it would
@@ -877,6 +920,7 @@ impl Shapes {
             }
         }
         self.roots.retain(|_, r| keep[*r as usize]);
+        self.made.retain(|_, m| keep[m.root as usize]);
         // Tables: free the unused ones, cut the entries that only freed shapes used, and mark the keys of the rest.
         for (ti, slot) in self.tables.iter_mut().enumerate() {
             let Some(t) = slot else { continue };
@@ -947,7 +991,7 @@ impl Shapes {
             entry_room: tables.clone().map(|t| t.entries.capacity()).sum(),
             node_bytes: self.table_bytes() + self.tables.capacity() * size_of::<Option<Table>>(),
             table_bytes: tables.map(Table::bytes).sum(),
-            edge_bytes: self.nodes.iter().filter_map(|s| s.children.as_ref()).map(|m| size_of::<Edges>() + m.capacity() * (size_of::<(u64, u32)>() + 1)).sum::<usize>() + self.roots.capacity() * (size_of::<((u64, u8), u32)>() + 1),
+            edge_bytes: self.nodes.iter().filter_map(|s| s.children.as_ref()).map(|m| size_of::<Edges>() + m.capacity() * (size_of::<(u64, u32)>() + 1)).sum::<usize>() + self.roots.capacity() * (size_of::<((u64, u8), u32)>() + 1) + self.made.capacity() * (size_of::<(u64, Made)>() + 1),
         }
     }
 }

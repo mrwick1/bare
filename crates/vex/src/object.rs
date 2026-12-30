@@ -790,7 +790,11 @@ impl Obj {
         let id = shapes.id_of(self.head());
         let s = shapes.get(id);
         let (slots, dict) = (s.slots, s.is_dict());
-        self.reserve(heap, shapes, slots as usize + vals.len())?;
+        let (to, cap) = (slots as usize + vals.len(), geometry(s.layout, s.inline()).1);
+        self.reserve(heap, shapes, to)?;
+        if to > cap && !dict {
+            shapes.outgrown(id, to);
+        }
         let (new, slot) = if dict {
             (id, shapes.dict_add(id, key, attrs).slot())
         } else if let Some(n) = shapes.add(id, key, attrs) {

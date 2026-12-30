@@ -2364,6 +2364,35 @@ impl Realm {
         self.set_prop_g(o.value(), Key::Name(name), v)
     }
 
+    /// A field of a class or of an object literal at a site: an add that the cache of the site did not answer. The site caches adds only.
+    pub(crate) fn define_field_slow(&mut self, fb: &mut Feedback, site: usize, name: Str, o: Obj, v: Value) -> R<()> {
+        let id = o.shape(&self.shapes);
+        let plain = !o.is_kind(K_PROXY) && !o.has_flag(F_HOST | F_LAZY | F_LAZYM | F_NOEXT) && self.shapes.cacheable(id) && self.shapes.get(id).layout == Layout::Object;
+        if !plain || o == self.global || self.shapes.find(id, name).is_some() {
+            return self.define(o, Key::Name(name), v);
+        }
+        if fb.caches[site].state == POLY
+            && let Some((loc, to)) = fb.poly_find(site, id.raw())
+        {
+            // SAFETY: as in `set_field_slow`.
+            unsafe {
+                o.write_loc(loc, v);
+                if o.set_shape_id(to) {
+                    return Ok(());
+                }
+            }
+        }
+        let slot = self.add_named(o, name, v)?;
+        let new = o.shape(&self.shapes);
+        if self.shapes.cacheable(new) {
+            let loc = o.loc(&self.shapes, slot);
+            if loc >> 9 == 0 {
+                fb.fill(site, id.raw(), loc, new.raw());
+            }
+        }
+        Ok(())
+    }
+
     /// `recv.name = v` at a site.
     pub fn set_field_slow(&mut self, fb: &mut Feedback, site: usize, name: Str, recv: Value, v: Value) -> R<Put> {
         let Some(o) = Realm::obj(recv) else { return self.set_prop_g(recv, Key::Name(name), v) };
@@ -2760,7 +2789,7 @@ impl Realm {
     pub fn new_this(&mut self, f: Value) -> R<Value> {
         let proto = Realm::obj(f).and_then(|fo| self.lookup(fo, self.k_prototype).ok().flatten()).and_then(Realm::obj);
         let shape = match proto {
-            Some(p) => self.shapes.root(Layout::Object, Some(p.cell()), 4),
+            Some(p) => self.shapes.made_root(p.cell()),
             None => {
                 let home = self.function_realm(f)?;
                 self.in_realm(home, |rt| rt.s_object)
