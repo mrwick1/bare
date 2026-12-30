@@ -1979,7 +1979,9 @@ impl<'a> Fc<'a> {
         };
         // Polarity: the equalities have one op for each, the order tests need the `Jn` forms for "not".
         let eq = matches!(op, Eq | StrictEq | Ne | StrictNe);
-        let strict = matches!(op, StrictEq | StrictNe);
+        // `typeof x == 'text'` compares two strings, so `==` and `===` are the same.
+        let strict = matches!(op, StrictEq | StrictNe)
+            || matches!(konst, Some(K::Str(_))) && matches!(self.expr_kind(l), ExprKind::Unary { op: UnaryOp::Typeof, .. });
         let positive = matches!(op, Eq | StrictEq | Lt | Le | Gt | Ge);
         let want_eq = positive == jump_if; // for the equalities: jump when equal
         let a = self.any_before(l, r)?;

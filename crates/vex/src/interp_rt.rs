@@ -1500,6 +1500,13 @@ impl Realm {
 
     /// `==`.
     pub fn loose_eq(&mut self, mut x: Value, mut y: Value) -> R<bool> {
+        // The usual cases first: two numbers, or two strings.
+        if let (Some(a), Some(b)) = (x.as_f64(), y.as_f64()) {
+            return Ok(a == b);
+        }
+        if Realm::str_of(x).is_some() && Realm::str_of(y).is_some() {
+            return Ok(self.strict_eq(x, y));
+        }
         let nullish = |v: Value| v.is_undefined() || v.is_null();
         if nullish(x) || nullish(y) {
             return Ok(nullish(x) && nullish(y));
