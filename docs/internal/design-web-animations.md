@@ -1,6 +1,6 @@
 # Design: `element.animate()` that plays
 
-Status: accepted by the owner (2026-12-30). Build in progress.
+Status: accepted by the owner (2026-12-30). Step 1 is built (`progress/2026-12-30-web-animations.md`). Step 2 is open.
 
 ## 1. Problem
 
@@ -112,4 +112,4 @@ A finite animation now takes its real time. The settle rule waits for the end of
 | New row: 10,000 `animate()` calls with `fill: 'forwards'` on one element | Memory stays level |
 | The 8 bug tasks, Opus with only Bare | At least as many fixed as with Chrome (23 of 24) |
 
-Hypothesis, not measured: a page that calls `animate()` pays less than 1 M instructions more for the longer shim source.
+A page that calls `animate()` pays 5.3 M instructions more for the longer shim source, once (measured).

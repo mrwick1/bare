@@ -108,6 +108,9 @@ struct State {
     time: f64,
     /// A script moved, stopped or dropped an animation since the last sample.
     stale: bool,
+    /// A script started an animation whose steps have no values yet, and the page did not change: the next look finds them with no look at the
+    /// other elements.
+    fresh: bool,
     /// The function of `shims/animation.js` that takes the number of an animation that ended.
     fire: Option<bare_js_api::Persistent>,
     /// The last sample after which an end told the page to look again (`animation_ended`).
@@ -369,6 +372,7 @@ impl<E: Eng> Dom<E> {
     pub(crate) fn motion_seen(&self, it: &mut E::Vm, styles: Rc<Styles>) -> R<E, ()> {
         let styles = &styles;
         self.motion.steps.borrow_mut().take();
+        self.motion.s.borrow_mut().fresh = false;
         let cache = self.computed.cache.borrow();
         let rules = &cache.as_ref().expect("checked").rules;
         let now = self.now_ms();
@@ -517,7 +521,8 @@ impl<E: Eng> Dom<E> {
         // The steps are styled in styles of their own: the ones of the page are in use.
         let mut own = self.motion.steps.borrow_mut();
         let doc = self.doc.borrow();
-        let own = own.get_or_insert_with(|| Rc::new(built.rules.compute_kept(&doc)));
+        let page = built.last[0].as_ref().map(|l| &l.2).filter(|s| s.keeps_cache());
+        let own = own.get_or_insert_with(|| Rc::new(page.map_or_else(|| built.rules.compute_kept(&doc), |s| Styles::clone(s))));
         it.charge_o(steps.len() as u64 * 32)?;
         let texts: Vec<&str> = steps.iter().map(|s| &*s.text).collect();
         let Some(with) = Rc::get_mut(own).and_then(|s| built.rules.style_steps(&doc, s, n, &texts)) else { return Ok(None) };

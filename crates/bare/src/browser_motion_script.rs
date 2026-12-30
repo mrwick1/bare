@@ -175,8 +175,12 @@ impl<E: Eng> Dom<E> {
         let mut s = self.motion.s.borrow_mut();
         s.stale = true;
         if fresh {
-            // The next look goes through `motion_seen`, which finds the values of the steps.
-            s.last_key = None;
+            // The next look finds the values of the steps. Under what the element shows now they need its own values: `motion_seen` looks at those.
+            if s.shown.contains(&node) {
+                s.last_key = None;
+            } else {
+                s.fresh = true;
+            }
         }
         Ok(id)
     }
@@ -206,6 +210,17 @@ impl<E: Eng> Dom<E> {
         self.motion_look_again();
         let Some(f) = f else { return Ok(()) };
         it.call_o(f, E::undef(), &[E::num(id as f64)]).map(|_| ())
+    }
+
+    /// After a cascade of a page that did not change: is there a new animation to look at?
+    pub(crate) fn motion_script_new(&self, it: &mut E::Vm, styles: &Rc<Styles>) -> R<E, bool> {
+        if !std::mem::take(&mut self.motion.s.borrow_mut().fresh) {
+            return Ok(false);
+        }
+        self.motion.steps.borrow_mut().take();
+        self.motion_script_tracks(it, styles)?;
+        self.motion.steps.borrow_mut().take();
+        Ok(true)
     }
 
     /// Find the values of the steps of the animations that started since the last look. `styles`: the cascade of the page.

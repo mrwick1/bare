@@ -244,3 +244,22 @@ fn an_effect_with_no_element_has_a_time_and_a_pseudo_element_is_checked() {
     assert_eq!(throws(&mut b, "d.animate(null, { pseudoElement: 'before' })"), "SyntaxError");
     assert_eq!(js(&mut b, "d.animate(null, { duration: 9, pseudoElement: ':before' }).effect.pseudoElement + d.getAnimations().length"), "::before0");
 }
+
+/// A start on a page that did not change looks at its own element only, and gives the same values as a look at the whole page.
+#[test]
+fn a_start_on_a_page_that_did_not_change() {
+    for change in ["", "p.className = 'x';"] {
+        let mut b = page("#p{width:50%;font-size:20px} body{width:400px;margin:0} .x{color:red}");
+        js(&mut b, "var p = document.getElementById('p'); g('width'); d.animate({ height: ['0px', '40px'] }, 100); g('height'); 0");
+        run(&mut b, 50.0);
+        assert_eq!(js(&mut b, "g('height')"), "20px");
+        js(&mut b, &format!("{change} p.animate({{ width: '10em', opacity: 0 }}, 100); 0"));
+        assert_eq!(js(&mut b, "getComputedStyle(p).opacity + g('height')"), "120px");
+        run(&mut b, 25.0);
+        assert_eq!(js(&mut b, "[getComputedStyle(p).width, getComputedStyle(p).opacity, g('height')].join()"), "200px,0.75,30px", "{change}");
+        // One more on an element that shows an animation.
+        js(&mut b, "p.animate({ width: '0px' }, { duration: 100, composite: 'replace' }); 0");
+        run(&mut b, 75.0);
+        assert_eq!(js(&mut b, "[getComputedStyle(p).width, getComputedStyle(p).opacity, g('height')].join()"), "50px,1,10px", "{change}");
+    }
+}
