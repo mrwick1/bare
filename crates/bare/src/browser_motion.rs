@@ -99,6 +99,8 @@ struct State {
     /// The elements that have declarations of `motion_sample`, and the time of the last one.
     shown: Vec<NodeId>,
     sampled: f64,
+    /// The last sample after which an end told the page to look again (`animation_ended`).
+    told: f64,
     next: u64,
     live: HashMap<u64, Live>,
     /// The transition of a property of an element, and the animation of a name (`None`: it finished).
@@ -169,8 +171,9 @@ struct Item {
 }
 
 /// The transitions that `s` asks for, with duration + delay above 0. Each name once (the last item wins, as in the standard).
-/// `old`: the style before.
-fn transition_items(styles: &Styles, s: &ComputedStyle, old: Option<&ComputedStyle>) -> Vec<Item> {
+/// `old`: the style before. `running`: the names that run on the element now. Of an `all`, it gives only these and the properties that can have another
+/// value than in `old`: the others start nothing and end nothing.
+fn transition_items(styles: &Styles, s: &ComputedStyle, old: Option<&ComputedStyle>, running: &[String]) -> Vec<Item> {
     let props = names(styles, s, Property::TransitionProperty).unwrap_or_else(|| vec!["all".into()]);
     let durs = times(styles, s, Property::TransitionDuration).unwrap_or_else(|| vec![0]);
     let delays = times(styles, s, Property::TransitionDelay).unwrap_or_else(|| vec![0]);
@@ -185,7 +188,7 @@ fn transition_items(styles: &Styles, s: &ComputedStyle, old: Option<&ComputedSty
         let mut found: Vec<(String, Vec<Property>)> = Vec::new();
         match lower.as_str() {
             "none" => {}
-            "all" => found.extend(Property::ALL[..Property::CORE].iter().copied().chain(s.pictures().iter().map(|p| p.0)).chain(old.into_iter().flat_map(|o| o.pictures().iter().map(|p| p.0))).filter(|&p| !discrete(p)).map(|p| (display_name(p).to_string(), vec![p]))),
+            "all" => found.extend(Property::ALL[..Property::CORE].iter().copied().chain(s.pictures().iter().map(|p| p.0)).chain(old.into_iter().flat_map(|o| o.pictures().iter().map(|p| p.0))).filter(|&p| !discrete(p) && (old.is_some_and(|o| !as_before(s, o, p)) || running.iter().any(|r| r == display_name(p)))).map(|p| (display_name(p).to_string(), vec![p]))),
             _ => match (Property::from_name(&lower), all_longhands(&lower)) {
                 (Some(p), _) => found.push((display_name(p).to_string(), vec![p])),
                 (None, Some(list)) => found.extend(list.iter().map(|&p| (display_name(p).to_string(), vec![p]))),
@@ -196,6 +199,8 @@ fn transition_items(styles: &Styles, s: &ComputedStyle, old: Option<&ComputedSty
             let item = Item { name, props, dur, delay, ease: eases[i % eases.len()].clone() };
             match out.iter_mut().find(|o| o.name == item.name) {
                 Some(o) => {
+                    // The two halves of a `transform`: each can be the one that changed.
+                    o.props.extend(item.props.into_iter().filter(|p| !o.props.contains(p)).collect::<Vec<_>>());
                     o.dur = dur;
                     o.delay = delay;
                     o.ease = item.ease;
@@ -205,6 +210,12 @@ fn transition_items(styles: &Styles, s: &ComputedStyle, old: Option<&ComputedSty
         }
     }
     out
+}
+
+/// Has `p` the same plain value in the two styles? A `calc()` and a list have a number that only their own cascade knows.
+fn as_before(s: &ComputedStyle, old: &ComputedStyle, p: Property) -> bool {
+    let v = s.value(p);
+    v == old.value(p) && !matches!(v, Cv::Grid(_) | Cv::Length(Length::Calc(_)))
 }
 
 /// The two halves of `transform` are one property for the page.
@@ -354,7 +365,10 @@ impl<E: Eng> Dom<E> {
         let mut starts: Vec<(NodeId, Item)> = Vec::new();
         let mut begins: Vec<(NodeId, Anim)> = Vec::new();
         // The elements whose transitions can end here: the list of theirs is read at each change.
-        let moving: HashSet<NodeId> = self.motion.s.borrow().transitions.keys().map(|k| k.0).collect();
+        let mut moving: HashMap<NodeId, Vec<String>> = HashMap::new();
+        for (n, name) in self.motion.s.borrow().transitions.keys() {
+            moving.entry(*n).or_default().push(name.clone());
+        }
         // Many elements share one style: the answer of `unchanged` for each pair of an old and a new one, by address.
         let mut same: HashMap<(*const ComputedStyle, *const ComputedStyle), bool> = HashMap::new();
         let mut next = Some(doc.root());
@@ -368,12 +382,13 @@ impl<E: Eng> Dom<E> {
             let new_grid = |i: u32| Some(styles.grid(i));
             let before = old.as_ref().and_then(|o| o.style(n));
             // Nearly all elements: they show what they showed, so nothing starts.
-            let items = if moving.contains(&n) || before.is_some_and(|b| !*same.entry((b, s)).or_insert_with(|| unchanged(b, s))) { transition_items(styles, s, before) } else { Vec::new() };
+            let running = moving.get(&n);
+            let items = if running.is_some() || before.is_some_and(|b| !*same.entry((b, s)).or_insert_with(|| unchanged(b, s))) { transition_items(styles, s, before, running.map_or(&[], |r| r)) } else { Vec::new() };
             for item in items {
                 seen_props.insert((n, item.name.clone()));
                 let Some(before) = before else { continue };
                 // The same plain values: nothing changed.
-                if item.props.iter().all(|&p| s.value(p) == before.value(p) && !matches!(s.value(p), Cv::Grid(_) | Cv::Length(Length::Calc(_)))) {
+                if item.props.iter().all(|&p| as_before(s, before, p)) {
                     continue;
                 }
                 let old_calc = |i: u32| old.as_ref().map_or((0.0, 0.0), |o| o.calc(i));
@@ -635,12 +650,25 @@ impl<E: Eng> Dom<E> {
             } else if s.transitions.get(&key) == Some(&id) {
                 s.transitions.remove(&key);
             }
+            // Many end at one time. The first one takes a sample, which shows nothing of all that ended by then: the others have nothing to do.
+            let gone = s.live.get(&id).is_some_and(|l| l.cancelled || s.sampled >= l.start + l.total());
             if !s.live.get(&id).is_some_and(|l| l.done) {
                 s.live.remove(&id);
             }
             drop(s);
-            self.motion_sample(true);
-            self.doc.borrow_mut().animation_ended();
+            if !gone {
+                self.motion_sample(true);
+            }
+            let mut s = self.motion.s.borrow_mut();
+            if s.told != s.sampled {
+                s.told = s.sampled;
+                // This is no change that starts or ends another one: the next task needs no cascade of the page for it.
+                let seen = s.last_key == Some(self.motion_key());
+                self.doc.borrow_mut().animation_ended();
+                if seen {
+                    s.last_key = Some(self.motion_key());
+                }
+            }
         } else if animation {
             self.motion_next_iteration(id)?;
         }

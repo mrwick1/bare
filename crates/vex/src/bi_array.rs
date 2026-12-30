@@ -150,6 +150,9 @@ fn del_at(rt: &mut Realm, v: Value, i: f64) -> R<()> {
 
 /// Create the result of an array method, using the original array's species when present.
 fn species_create(rt: &mut Realm, o: Value, n: f64) -> R<Obj> {
+    if Realm::obj(o).is_some_and(|o| rt.has_stock_species(o)) {
+        return array_create(rt, n);
+    }
     if rt.is_array_value(o)? {
         let mut c = rt.get_prop(o, Key::Name(rt.k_constructor))?;
         if Realm::obj(c).is_some() {
@@ -359,6 +362,8 @@ impl Realm {
         self.keep(c.value());
         let get = self.new_native(array_species_get, false, 0, "get [Symbol.species]");
         self.define_accessor(c, Key::Name(self.wk[SPECIES]), get.value(), false, false).expect("define");
+        self.array_species = get.value();
+        self.keep(get.value());
         static ARRAY_STATICS: &[Ent] = &[m("of", 0, array_of), m("from", 1, array_from), script("fromAsync", "array_fromAsync"), m("isArray", 1, is_array)];
         self.lazy_table(c, ARRAY_STATICS);
         c.value()

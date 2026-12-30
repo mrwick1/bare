@@ -2698,6 +2698,17 @@ impl Vm {
                     }
                     Op::In => {
                         std::hint::cold_path();
+                        // An element of an array: the loops of the array methods ask for each index.
+                        if let (Some(o), Some(i)) = (Realm::obj(r!(c!())), r!(b!()).as_int())
+                            && i >= 0
+                            && o.is_indexed()
+                            && !o.has_flag(F_ARGS | F_HOST | F_LAZYM | F_SLOWIDX)
+                            && o.get_element(i as u32).is_some()
+                        {
+                            r!(a!()) = Value::TRUE;
+                            pc = next;
+                            continue;
+                        }
                         if Realm::obj(r!(c!())).is_none() {
                             err!(ErrKind::Type, "cannot use 'in' on a non-object")
                         }

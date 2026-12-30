@@ -454,6 +454,8 @@ mod browser_animation_time_tests;
 #[cfg(test)]
 mod browser_query_item_tests;
 #[cfg(test)]
+mod browser_text_reads_tests;
+#[cfg(test)]
 mod browser_class_index_tests;
 #[cfg(test)]
 mod browser_style_media_tests;
@@ -984,6 +986,8 @@ mod browser_rellist_tests;
 mod browser_sandbox_tests;
 #[cfg(test)]
 mod browser_transition_tests;
+#[cfg(test)]
+mod browser_transition_all_tests;
 #[cfg(test)]
 mod browser_scroll_snap_tests;
 #[cfg(test)]
