@@ -1699,6 +1699,13 @@ impl Page {
         true
     }
 
+    /// Would `history_go(-1)` and `history_go(1)` go anywhere?
+    pub(crate) fn history_ends(&mut self) -> (bool, bool) {
+        let n = self.browser().map(|b| b.navigation_stats()).unwrap_or_default();
+        let past = |d| matches!(&self.source, Source::Session(s) if s.has_document(d));
+        (n.history_index > 0 || past(-1), n.history_index + 1 < n.history_len || past(1))
+    }
+
     /// Send the `scroll` events that a scroll queued, now (one for each target), instead of at the next task.
     pub(crate) fn send_scroll_events(&mut self) {
         if self.browser().is_some_and(|b| b.scroll_pending()) {
