@@ -5,7 +5,6 @@ use crate::page::Page;
 use crate::profile::Profile;
 use crate::resources::test_server::{Reply, Server, serve};
 use crate::shell::Shell;
-use crate::shell_chrome;
 use bare_net::http::Client;
 use bare_window::{App, Control, Event, Mods};
 use std::path::PathBuf;
@@ -102,7 +101,8 @@ fn a_click_on_the_star_adds_the_page() {
         let server = site();
         let p = Profile::open(&dir("star")).unwrap();
         let mut s = shell(&server.url("/cars"), &p);
-        let star = shell_chrome::places(800, 1).star;
+        s.event(Event::PointerMove { x: 300.0, y: 1.0, buttons: 0, mods: NO }, &mut Control::default());
+        let star = s.edge_places().star;
         click(&mut s, (star.x0 + star.x1) / 2, (star.y0 + star.y1) / 2);
         assert!(s.is_bookmark());
         assert_eq!(p.load_bookmarks().len(), 1);
@@ -117,10 +117,13 @@ fn bookmarks_come_first_in_the_suggestions() {
         p.save_bookmarks(&[pair(&server.url("/cars"), "All about cars")]).unwrap();
         let mut s = shell(&server.url("/cats"), &p);
         for _ in 0..3 {
-            s.open(&server.url("/cats"), true).unwrap();
+            s.open(&server.url("/cats"), false).unwrap();
             s.page().wait_load(LIMIT).unwrap();
             s.tick(&mut Control::default());
         }
+        s.open(&server.url("/"), false).unwrap();
+        s.page().wait_load(LIMIT).unwrap();
+        s.tick(&mut Control::default());
         key(&mut s, "l", true);
         for c in "about".chars() {
             key(&mut s, &c.to_string(), false);

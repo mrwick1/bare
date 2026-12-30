@@ -78,6 +78,8 @@ pub struct Control {
     pub(crate) set_clipboard: Option<Vec<(String, std::sync::Arc<[u8]>)>>,
     pub(crate) read_clipboard: Option<Vec<Vec<String>>>,
     pub(crate) title: Option<String>,
+    pub(crate) buttons: Option<bool>,
+    pub(crate) drag: bool,
 }
 
 impl Control {
@@ -99,6 +101,17 @@ impl Control {
     /// Set the title of the window. The backend with no window ignores it.
     pub fn set_title(&mut self, title: String) {
         self.title = Some(title);
+    }
+
+    /// Draw under the title bar of the window from now on, and show or hide its buttons (close, minimize, zoom). Only a Mac has such a title bar:
+    /// the Wayland backend ignores the call.
+    pub fn title_buttons(&mut self, show: bool) {
+        self.buttons = Some(show);
+    }
+
+    /// The press of this event moves the window (a second click zooms it). For a program that draws under the title bar; only on a Mac.
+    pub fn drag_window(&mut self) {
+        self.drag = true;
     }
 
     /// Own the clipboard with this data, one entry for each MIME type. `text/plain` is offered under all the text names. The data

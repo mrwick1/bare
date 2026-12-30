@@ -305,7 +305,7 @@ impl Painter {
             let look = bars::Look::new(&v.areas.page_bar, s);
             let bar = look.width;
             if v.bars.0 && v.bars.1 {
-                canvas.fill(IRect { x0: w - bar, y0: h - bar, x1: w, y1: h }, look.track);
+                canvas.fill(IRect { x0: w - bar, y0: h - bar, x1: w, y1: h }.intersect(all), look.track);
             }
             if v.bars.0 {
                 let strip = IRect { x0: w - bar, y0: 0, x1: w, y1: h - if v.bars.1 { bar } else { 0 } };

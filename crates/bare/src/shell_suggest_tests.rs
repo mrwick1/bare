@@ -36,7 +36,7 @@ fn site() -> Server {
     })
 }
 
-/// A shell with the band whose history has the cats and dogs pages, back on the home page.
+/// A shell with the edge whose history has the cats and dogs pages, back on the home page.
 fn shell(server: &Server) -> Shell {
     let mut p = Page::open_cfg(SessionConfig::new(&server.url("/")), (800, 600)).unwrap();
     p.wait_load(LIMIT).unwrap();
@@ -81,7 +81,7 @@ fn typed_text_lists_the_matching_pages() {
         let server = site();
         let mut s = shell(&server);
         key(&mut s, "l", true);
-        assert!(s.suggestions().is_empty(), "the selected URL lists nothing");
+        assert_eq!(s.suggestions(), vec![server.url("/dogs"), server.url("/cats")], "the open pages, the last shown first");
         typed(&mut s, "about");
         assert_eq!(s.suggestions().len(), 2);
         typed(&mut s, " cat");
@@ -98,6 +98,7 @@ fn down_then_enter_opens_the_suggestion() {
         let mut s = shell(&server);
         key(&mut s, "l", true);
         typed(&mut s, "dogs");
+        // Row 0 is the typed text.
         key(&mut s, "ArrowDown", false);
         key(&mut s, "Enter", false);
         until_url(&mut s, "/dogs");
@@ -111,7 +112,8 @@ fn a_click_on_a_suggestion_opens_it() {
         let mut s = shell(&server);
         key(&mut s, "l", true);
         typed(&mut s, "cats");
-        let r = s.suggestion_rect(0).unwrap();
+        s.suggestions();
+        let r = crate::shell_view::box_row(800, 600, 1);
         let (x, y) = (((r.x0 + r.x1) / 2) as f64, ((r.y0 + r.y1) / 2) as f64);
         let mut ctl = Control::default();
         for pressed in [true, false] {

@@ -1,4 +1,4 @@
-//! The address bar of the chrome band (`shell_keys.rs`, `shell.rs`): editing the URL in the field, and the keys of other browsers.
+//! The box (`shell_keys.rs`, `shell.rs`): editing the URL in the field, and the keys of other browsers.
 
 use crate::browser_session::SessionConfig;
 use crate::page::Page;
@@ -113,13 +113,14 @@ fn until(s: &mut Shell, what: &str, done: impl Fn(&mut Shell) -> bool) {
 }
 
 #[test]
-fn a_click_on_the_field_then_typing_opens_the_url() {
+fn a_click_on_the_site_then_typing_opens_the_url() {
     big(|| {
         let server = site();
         let mut s = shell(&server.url("/"));
-        let f = crate::shell_chrome::places(800, 1).field;
-        let (x, y) = ((f.x0 + 50) as f64, ((f.y0 + f.y1) / 2) as f64);
         let mut ctl = Control::default();
+        s.event(Event::PointerMove { x: 300.0, y: 1.0, buttons: 0, mods: NO }, &mut ctl);
+        let f = s.edge_places().site;
+        let (x, y) = ((f.x0 + 10) as f64, ((f.y0 + f.y1) / 2) as f64);
         for pressed in [true, false] {
             s.event(Event::PointerButton { x, y, button: 0, buttons: 0, pressed, mods: NO }, &mut ctl);
         }
@@ -134,12 +135,15 @@ fn a_click_on_the_field_then_typing_opens_the_url() {
 }
 
 #[test]
-fn ctrl_t_opens_a_tab_and_starts_the_bar() {
+fn ctrl_t_asks_for_an_address_and_opens_it_in_a_new_page() {
     big(|| {
         let server = site();
         let mut s = shell(&server.url("/"));
         key(&mut s, "t", true);
-        assert_eq!((s.len(), s.current(), s.mode()), (2, 1, Mode::Command));
+        assert_eq!((s.len(), s.mode()), (1, Mode::Command), "no page before the answer");
+        key(&mut s, "Escape", false);
+        assert_eq!((s.len(), s.mode()), (1, Mode::Normal));
+        key(&mut s, "t", true);
         for c in server.url("/two").chars() {
             key(&mut s, &c.to_string(), false);
         }

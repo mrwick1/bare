@@ -10,7 +10,8 @@
 //! `--paint=out.png page.html` paints a local file into a PNG of the window size, with no network (see `paint_file`).
 //! `--window page.html` opens a window (Wayland, or Cocoa on a Mac) that shows the painted page (see `show_window`). `--window http://...` opens an
 //! interactive one: scripts run, and the pointer and the keyboard work (see `page.rs`).
-//! The interactive window shows tabs, back, forward, reload and an address bar above the page; `--no-chrome` hides them.
+//! The page has the whole window. The top edge, a box and a strip of the pages come over it when asked for (`shell.rs`); `--no-chrome`: no edge and
+//! no strip.
 //! `--window` with no URL opens the tabs of the last window of the profile; with a URL, the URL opens after them in a new tab.
 //! `--width=900` sets the width of the window (1280 if not given).
 //! `--profile NAME` (or a path): the interactive window keeps its cookies and `localStorage` in that profile (`profile.rs`). The
@@ -422,7 +423,7 @@ fn show_interactive(url: Option<&str>, viewport: (f32, f32), profile: Option<&st
         if url == "about:blank" {
             shell.ask_address();
         }
-        // `--no-chrome`: the keyboard-only window, with no band of tabs and tools.
+        // `--no-chrome`: the keyboard-only window, with no edge and no strip.
         shell.set_chrome(!std::env::args().any(|a| a == "--no-chrome"));
         let config = bare_window::Config { title: format!("bare: {url}"), app_id: "bare".into(), size };
         let opened = bare_window::Window::open(&config).inspect(|w| {

@@ -62,7 +62,7 @@ pub mod visit_log;
 pub mod shell_keys;
 mod shell_page;
 mod shell_draw;
-mod shell_chrome;
+mod shell_view;
 mod images;
 pub mod fonts;
 #[cfg(test)]
@@ -140,7 +140,7 @@ mod page_live_slow_script_tests;
 #[cfg(test)]
 mod shell_pages_tests;
 #[cfg(test)]
-mod shell_chrome_tests;
+mod shell_view_tests;
 #[cfg(test)]
 mod shell_address_tests;
 #[cfg(test)]
