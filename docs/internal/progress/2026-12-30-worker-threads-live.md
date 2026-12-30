@@ -29,6 +29,17 @@ rotation. Medians, with the range.
 | CPU time until the chat is open | 11.9 s | 12.4 s |
 | PSS when the chat is open | 649 MB | 690 MB |
 
+The same measurement on main `851fa94e8`, 5 runs of each build, in rotation:
+
+| Teams on `851fa94e8` | Before | After |
+|---|---:|---:|
+| Chat list shows | 13.8 s (13.0 to 17.3) | 8.8 s (7.8 to 14.8) |
+| A chat is open | 15.2 s (14.3 to 18.6) | 10.8 s (9.6 to 16.3) |
+| CPU time until the chat is open | 11.7 s | 11.2 s |
+| PSS when the chat is open | 616 MB | 626 MB |
+
+One run of the new build took 14.8 s. The cause is not known. The network was slower than in the first set, so compare the two columns of one table only.
+
 The total CPU does not fall: the work moves to a second core. Idle CPU after 45 s was 3.3% of a core after, and 1.5% and 3.8% before (1 run each, so no conclusion).
 
 Two builds from the same base file, 5 runs each, gave 10.3 s and 10.5 s for the chat list. That is the noise of this method.
