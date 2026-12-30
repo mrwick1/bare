@@ -1,18 +1,32 @@
-//! A lazy index of the class names, so a query for a rare or an absent class needs no walk of the tree.
+//! A lazy index of the class names, the attribute names and the tag names, so a query for a rare or an absent name needs no walk of the tree.
 //!
-//! The index maps the hash of a class name to the elements that may carry it. It holds every element that had the name since the index was made, in
-//! the tree or not, so it needs no hook for a node that joins, leaves or moves. A write of `class` only puts the element in a list (`dirty`); the next
-//! look-up reads the names of these elements. A name that goes is not removed: the caller checks each candidate. A name of more than `MAX` elements is
-//! not kept (`Bucket::Many`), and the caller walks. A page that never walks far for a class pays no memory, and one test of a `None` at a write.
+//! The index maps the key of a name (`Named`) to the elements that may carry it. It holds every element that had the name since the index was made, in
+//! the tree or not, so it needs no hook for a node that joins, leaves or moves. A write of `class`, or of an attribute that the element did not have, only puts the element in a list (`dirty`); the next
+//! look-up reads the names of these elements, and of the nodes that came at the end of the arena since the last one (`seen`). A name that goes is not removed: the caller checks each candidate. A name of more than `MAX` elements is
+//! not kept (`Bucket::Many`), and the caller walks. A page that never walks far for a name pays no memory, and one test of a `None` at a write.
 
 use super::*;
 
 /// Smaller arenas are walked.
 const MIN_NODES: usize = 512;
-/// The index is made when the queries for a class walked this many times the nodes of the document: the build costs about three walks.
+/// The index is made when the queries for a name walked this many times the nodes of the document: the build costs about three walks.
 const WALKS: usize = 4;
 /// The most elements kept for one name.
 const MAX: usize = 64;
+
+/// A name that the index knows. An `[attr]` test of any kind needs an element with the attribute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Named {
+    Class(ClassId),
+    Attr(Atom),
+    Tag(Atom),
+}
+
+/// The key of a tag name (`kind` 1) or an attribute name (2). The key of a class is the hash of its name. A key that is equal for two names only gives
+/// more candidates.
+fn atom_key(kind: u64, name: Atom) -> u64 {
+    kind << 32 | u64::from(name.0)
+}
 
 enum Bucket {
     One(NodeId),
@@ -23,8 +37,10 @@ enum Bucket {
 #[derive(Default)]
 pub(super) struct ClassIndex {
     names: HashMap<u64, Bucket, BuildHasherDefault<NameHash>>,
-    /// The elements that got a `class` since the last look-up.
+    /// The elements that got a `class` or a new attribute since the last look-up.
     dirty: Vec<NodeId>,
+    /// The nodes of the arena before this place were read.
+    seen: usize,
 }
 
 /// Forget the elements that a reclaim found dead (`gone` says it for a slot number).
@@ -43,7 +59,7 @@ pub(super) fn retain(ix: &mut Option<Box<ClassIndex>>, gone: &mut impl FnMut(u32
 }
 
 impl Document {
-    /// `el` got a `class`, or got its attributes at once.
+    /// `el` got a `class` or an attribute that it did not have, or got its attributes at once, or took the slot of a dead node.
     #[inline(always)]
     pub(super) fn class_added(&mut self, el: NodeId) {
         if self.classes.get_mut().is_some() {
@@ -55,7 +71,7 @@ impl Document {
     fn class_added_slow(&mut self, el: NodeId) {
         let slot = self.classes.get_mut();
         let Some(ix) = slot else { return };
-        if ix.dirty.last() == Some(&el) {
+        if el.index() >= ix.seen || ix.dirty.last() == Some(&el) {
             return;
         }
         ix.dirty.push(el);
@@ -66,14 +82,13 @@ impl Document {
         }
     }
 
-    /// A query for a class walked `steps` nodes.
+    /// A query for a name walked `steps` nodes.
     pub fn class_walked(&self, steps: usize) {
         self.class_walks.set(self.class_walks.get().saturating_add(steps));
     }
 
-    /// The elements that can have the class `name`: all that have it, and maybe others, in no order. `None` when the caller must walk the tree: the
-    /// name is on many elements, or there is no index. `work` gets the steps done.
-    pub fn class_candidates(&self, name: &str, work: &mut u64) -> Option<Vec<NodeId>> {
+    /// The index, with every change read. `None`: there is none (yet), and the caller must walk the tree. `work` gets the steps done.
+    fn name_index(&self, work: &mut u64) -> Option<std::cell::RefMut<'_, Box<ClassIndex>>> {
         if self.cuts > 0 {
             return None;
         }
@@ -82,62 +97,101 @@ impl Document {
             if self.nodes.len() < MIN_NODES || self.class_walks.get() < WALKS * self.nodes.len() {
                 return None;
             }
-            *work += self.nodes.len() as u64;
-            let mut ix = Box::<ClassIndex>::default();
-            for i in 1..self.nodes.len() {
-                if matches!(self.nodes[i].data, NodeData::Element { attrs, .. } if attrs.len > 0) {
-                    self.index_classes(&mut ix, NodeId::from_index(i));
-                }
-            }
-            *slot = Some(ix);
+            *slot = Some(Box::default());
         }
         let ix = slot.as_mut()?;
+        if ix.seen < self.nodes.len() {
+            *work += (self.nodes.len() - ix.seen) as u64;
+            for i in std::mem::replace(&mut ix.seen, self.nodes.len())..self.nodes.len() {
+                self.index_names(ix, NodeId::from_index(i));
+            }
+        }
         if !ix.dirty.is_empty() {
             let mut dirty = std::mem::take(&mut ix.dirty);
             dirty.sort_unstable_by_key(|n| n.index());
             dirty.dedup();
             *work += dirty.len() as u64;
             for el in dirty.drain(..) {
-                self.index_classes(ix, el);
+                self.index_names(ix, el);
             }
             ix.dirty = dirty;
         }
-        match ix.names.get(&ClassTable::hash(name)) {
-            None => Some(Vec::new()),
-            Some(Bucket::One(n)) => Some(vec![*n]),
-            Some(Bucket::Few(v)) => Some(v.clone()),
+        std::cell::RefMut::filter_map(slot, |s| s.as_mut()).ok()
+    }
+
+    /// The elements that can have the class `name`: all that have it, and maybe others, in no order. `None` when the caller must walk the tree: the
+    /// name is on many elements, or there is no index. `work` gets the steps done.
+    pub fn class_candidates(&self, name: &str, work: &mut u64) -> Option<Vec<NodeId>> {
+        self.name_index(work)?.list(ClassTable::hash(name)).map(<[_]>::to_vec)
+    }
+
+    /// `class_candidates` for an element that must have all of `names`: the elements of the rarest one.
+    pub fn name_candidates(&self, names: impl Iterator<Item = Named>, work: &mut u64) -> Option<Vec<NodeId>> {
+        let ix = self.name_index(work)?;
+        names.filter_map(|n| ix.list(self.name_key(n))).min_by_key(|l| l.len()).map(<[_]>::to_vec)
+    }
+
+    /// Does the index say that no element has one of `names`? `false` is maybe.
+    pub fn name_absent(&self, mut names: impl Iterator<Item = Named>, work: &mut u64) -> bool {
+        self.name_index(work).is_some_and(|ix| names.any(|n| !ix.names.contains_key(&self.name_key(n))))
+    }
+
+    fn name_key(&self, name: Named) -> u64 {
+        match name {
+            Named::Class(c) => CLASSES.with(|t| ClassTable::hash(t.borrow().name(c.0 as usize))),
+            Named::Tag(a) => atom_key(1, a),
+            Named::Attr(a) => atom_key(2, a),
+        }
+    }
+
+    fn index_names(&self, ix: &mut ClassIndex, el: NodeId) {
+        let NodeData::Element { name, attrs } = self.nodes[el.index()].data else { return };
+        // The name of an element never changes.
+        ix.add(atom_key(1, name), el, |_| true);
+        for a in self.attrs(attrs) {
+            ix.add(atom_key(2, a.name), el, |n| self.attr_span(n, a.name).is_some());
+            if a.name == Atom::CLASS {
+                for word in self.text(a.value).split_ascii_whitespace() {
+                    ix.add(ClassTable::hash(word), el, |n| self.attr(n, Atom::CLASS).is_some_and(|c| c.split_ascii_whitespace().any(|w| w == word)));
+                }
+            }
+        }
+    }
+}
+
+impl ClassIndex {
+    /// The elements of a key. `None`: too many to keep.
+    fn list(&self, key: u64) -> Option<&[NodeId]> {
+        match self.names.get(&key) {
+            None => Some(&[]),
+            Some(Bucket::One(n)) => Some(std::slice::from_ref(n)),
+            Some(Bucket::Few(v)) => Some(v),
             Some(Bucket::Many) => None,
         }
     }
 
-    /// `class_candidates` for the name of a selector.
-    pub fn class_id_candidates(&self, class: ClassId, work: &mut u64) -> Option<Vec<NodeId>> {
-        CLASSES.with(|t| self.class_candidates(t.borrow().name(class.0 as usize), work))
-    }
-
-    fn index_classes(&self, ix: &mut ClassIndex, el: NodeId) {
+    /// `el` has the name of `key`. `has` says if an element still has it.
+    fn add(&mut self, key: u64, el: NodeId, has: impl Fn(NodeId) -> bool) {
         use std::collections::hash_map::Entry;
-        for word in self.attr(el, Atom::CLASS).unwrap_or("").split_ascii_whitespace() {
-            let bucket = match ix.names.entry(ClassTable::hash(word)) {
-                Entry::Vacant(v) => {
-                    v.insert(Bucket::One(el));
-                    continue;
-                }
-                Entry::Occupied(o) => o.into_mut(),
-            };
-            match bucket {
-                Bucket::One(n) if *n == el => {}
-                Bucket::One(n) => *bucket = Bucket::Few(vec![*n, el]),
-                Bucket::Few(v) if v.contains(&el) => {}
-                Bucket::Few(v) => {
-                    // A class that goes from element to element (`selected`) leaves the old ones here.
-                    if v.len() == MAX {
-                        v.retain(|&n| self.attr(n, Atom::CLASS).is_some_and(|c| c.split_ascii_whitespace().any(|w| w == word)));
-                    }
-                    if v.len() == MAX { *bucket = Bucket::Many } else { v.push(el) }
-                }
-                Bucket::Many => {}
+        let bucket = match self.names.entry(key) {
+            Entry::Vacant(v) => {
+                v.insert(Bucket::One(el));
+                return;
             }
+            Entry::Occupied(o) => o.into_mut(),
+        };
+        match bucket {
+            Bucket::One(n) if *n == el => {}
+            Bucket::One(n) => *bucket = Bucket::Few(vec![*n, el]),
+            Bucket::Few(v) if v.contains(&el) => {}
+            Bucket::Few(v) => {
+                // A class that goes from element to element (`selected`) leaves the old ones here.
+                if v.len() == MAX {
+                    v.retain(|&n| has(n));
+                }
+                if v.len() == MAX { *bucket = Bucket::Many } else { v.push(el) }
+            }
+            Bucket::Many => {}
         }
     }
 }

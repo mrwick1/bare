@@ -53,6 +53,7 @@ mod pixels_file_tests;
 #[cfg(test)]
 mod pixels_mark_tests;
 mod classes;
+pub use classes::Named;
 mod ids;
 #[cfg(test)]
 mod ids_tests;
@@ -2922,6 +2923,7 @@ impl Document {
         if self.watcher.is_some() {
             self.notify(Change::Attr { el, name, old: None, new: Some(span) });
         }
+        self.class_added(el);
         let new_start = if start + len == self.attrs.len() {
             start
         } else {

@@ -9,7 +9,7 @@ use crate::eng::{Eng, Fault};
 use crate::browser::*;
 use bare_css::matching::{HasMeter, matches, subject_matches};
 use bare_css::selector::{Combinator, Compound, Selector, Simple};
-use bare_html::dom::{Atom, ClassId, Document, NodeData, NodeId};
+use bare_html::dom::{Atom, ClassId, Document, Named, NodeData, NodeId};
 use crate::browser_scoped::*;
 use bare_js_api::{Args, Local, Type};
 pub(crate) use crate::browser_dom_old::*;
@@ -43,7 +43,7 @@ pub(crate) fn first_with_id<E: Eng>(it: &mut E::Vm, doc: &Document, root: NodeId
     Ok(None)
 }
 
-/// A query for a class walks this many nodes before it asks the class index: most scopes are small, and most hits are near.
+/// A query walks this many nodes before it asks the index of names: most scopes are small, and most hits are near.
 pub(crate) const NEAR: usize = 32;
 
 /// Those of `candidates` that are under `root` and that `keep` takes (it gets the depth under `root` and the steps done), in tree order.
@@ -133,16 +133,28 @@ pub(crate) fn next_composed(doc: &Document, root: NodeId, cur: NodeId, depth: us
     }
 }
 
-/// A class that each match of `sel` has.
-fn subject_class(sel: &Selector) -> Option<ClassId> {
-    sel.compounds.first()?.simples.iter().find_map(|s| if let Simple::Class(c) = s { Some(*c) } else { None })
+/// The names that an element must have to match `c`, those that the index of names knows (`bare_html::dom::Named`).
+fn names_of(c: &Compound) -> impl Iterator<Item = Named> + '_ {
+    c.simples.iter().filter_map(|s| match s {
+        Simple::Class(c) => Some(Named::Class(*c)),
+        Simple::Attr { name, .. } => Some(Named::Attr(*name)),
+        Simple::Tag(t) => Some(Named::Tag(*t)),
+        _ => None,
+    })
 }
 
-/// The matches of `sels` under `scope` from the class index. `None`: walk the tree.
-fn by_class_index(doc: &Document, scope: NodeId, base: usize, sels: &[Selector], work: &mut u64) -> Option<Vec<NodeId>> {
+/// Can no element match `sel`, because one of its compounds needs an id or a name that no element of the document has? `false` is maybe.
+fn absent(doc: &Document, sel: &Selector, work: &mut u64) -> bool {
+    sel.compounds.iter().flat_map(|c| &c.simples).any(|s| matches!(s, Simple::Id(id) if !doc.may_have_name(id.chars()))) || doc.name_absent(sel.compounds.iter().flat_map(names_of), work)
+}
+
+/// The matches of `sels` under `scope` from the index of names. `None`: walk the tree.
+fn by_name_index(doc: &Document, scope: NodeId, base: usize, sels: &[Selector], work: &mut u64) -> Option<Vec<NodeId>> {
     let mut candidates = Vec::new();
     for sel in sels {
-        candidates.extend(doc.class_id_candidates(subject_class(sel)?, work)?);
+        if !absent(doc, sel, work) {
+            candidates.extend(doc.name_candidates(names_of(sel.compounds.first()?), work)?);
+        }
     }
     Some(pick(doc, scope, candidates, work, |n, depth, work| {
         sels.iter().any(|sel| {
@@ -327,7 +339,7 @@ impl<E: Eng> Dom<E> {
         while let Some((c, cd)) = next_in(&doc, scope, cur, d) {
             if steps == NEAR && !has {
                 let mut work = 0;
-                let found = by_class_index(&doc, scope, base, &sels, &mut work);
+                let found = by_name_index(&doc, scope, base, &sels, &mut work);
                 s.charge(work)?;
                 if let Some(mut found) = found {
                     found.truncate(if all { usize::MAX } else { 1 });
@@ -362,7 +374,7 @@ impl<E: Eng> Dom<E> {
                 }
             }
         }
-        if steps > NEAR && sels.iter().any(|s| subject_class(s).is_some()) {
+        if steps > NEAR && sels.iter().any(|s| s.compounds.first().is_some_and(|c| names_of(c).next().is_some())) {
             doc.class_walked(steps);
         }
         Ok(out)
