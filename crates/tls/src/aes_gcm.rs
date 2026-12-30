@@ -5,12 +5,15 @@
 //! - NIST SP 800-38D (GCM): <https://csrc.nist.gov/pubs/sp/800/38/d/final>
 //! - RFC 8446 section 5.3 (TLS 1.3 per-record nonce).
 //!
-//! Two backends give the same bytes:
+//! The backends give the same bytes:
 //! - Portable: no table lookup and no branch on secret data. The S-box is computed
 //!   as a GF(2^8) inverse (x^254) plus the affine map, 16 bytes at a time with
 //!   integer lanes in a `u128`. GHASH is a masked bit-by-bit GF(2^128) multiply.
 //! - x86_64: AES-NI and PCLMULQDQ through `std::arch`, chosen at run time by
-//!   feature detection. Other CPUs use the portable backend.
+//!   feature detection.
+//! - arm64: the AES and PMULL instructions, chosen in the same way (`aes_gcm_arm.rs`).
+//!
+//! Other CPUs use the portable backend.
 //!
 //! Rules for callers:
 //! - A (key, nonce) pair must never seal two different messages. This module
@@ -56,7 +59,7 @@ fn check_lens(aad_len: u64, data_len: u64) -> Result<(), Error> {
 pub struct Aes128Gcm {
     rk: [[u8; 16]; 11],
     h: u128,
-    /// H^1..H^8 in the byte-reflected form used by the PCLMUL code. Zero when `hw` is false.
+    /// H^1..H^8 in the form that `hw` uses. Zero when `hw` is false.
     hpow: [[u8; 16]; 8],
     hw: bool,
 }
@@ -74,10 +77,10 @@ impl Drop for Aes128Gcm {
 }
 
 impl Aes128Gcm {
-    /// Uses AES-NI and PCLMULQDQ when the CPU has them, else the portable code.
+    /// Uses the AES instructions when the CPU has them, else the portable code.
     pub fn new(key: &[u8; KEY_LEN]) -> Self {
         let s = Self::new_portable(key);
-        #[cfg(all(target_arch = "x86_64", not(feature = "force-portable")))]
+        #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(feature = "force-portable")))]
         if hw::available() {
             let mut s = s;
             // SAFETY: `available` checked the CPU features.
@@ -148,7 +151,7 @@ impl Aes128Gcm {
     /// XOR the CTR keystream, starting at counter value `ctr`, into `buf`.
     /// Callers keep `ctr + blocks <= 2^32` (see `MAX_DATA_LEN`), so it never wraps.
     fn ctr(&self, nonce: &[u8; NONCE_LEN], ctr: u32, buf: &mut [u8]) {
-        #[cfg(all(target_arch = "x86_64", not(feature = "force-portable")))]
+        #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(feature = "force-portable")))]
         if self.hw {
             // SAFETY: `hw` is only set after `hw::available()` returned true.
             return unsafe { hw::ctr_xor(&self.rk, nonce, ctr, buf) };
@@ -157,7 +160,7 @@ impl Aes128Gcm {
     }
 
     fn ghash(&self, aad: &[u8], ct: &[u8]) -> [u8; 16] {
-        #[cfg(all(target_arch = "x86_64", not(feature = "force-portable")))]
+        #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(feature = "force-portable")))]
         if self.hw {
             // SAFETY: as in `ctr`.
             return unsafe { hw::ghash(&self.hpow, aad, ct) };
@@ -345,6 +348,10 @@ fn ghash_portable(h: u128, aad: &[u8], ct: &[u8]) -> [u8; 16] {
     let lens = ((aad.len() as u128 * 8) << 64) | (ct.len() as u128 * 8);
     gf_mul(y ^ lens, h).to_be_bytes()
 }
+
+#[cfg(all(target_arch = "aarch64", not(feature = "force-portable")))]
+#[path = "aes_gcm_arm.rs"]
+pub(crate) mod hw;
 
 // ------------------------------------------------------------------- x86_64 HW
 
@@ -550,6 +557,10 @@ pub(crate) mod hw {
         out
     }
 }
+
+#[cfg(test)]
+#[path = "aes_gcm_accel_tests.rs"]
+mod accel_tests;
 
 #[cfg(test)]
 mod tests {
