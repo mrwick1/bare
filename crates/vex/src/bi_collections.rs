@@ -37,7 +37,7 @@ use crate::bi_symbol::{ITERATOR, SPECIES, TO_STRING_TAG};
 use crate::cell::Layout;
 use crate::heap::Heap;
 use crate::interp_rt::{Key, R, Realm};
-use crate::object::{Ctx, K_MAP, K_MITER, K_SET, K_SITER, K_WMAP, K_WSET, Obj};
+use crate::object::{Ctx, K_ARRAY_ITER, K_MAP, K_MITER, K_SET, K_SITER, K_WMAP, K_WSET, Obj};
 use crate::shapes::{A_C, ShapeId};
 use crate::string::Str;
 use crate::value::Value;
@@ -756,21 +756,24 @@ impl Realm {
 
 /// The step of `iter_step` for the built-in iterators: `Some` when `next` is the original `next` of the iterator, which then runs with no result object.
 impl Realm {
-    pub(crate) fn coll_step(&mut self, it: Value, next: Value) -> Option<Option<Value>> {
-        let o = Realm::obj(it)?;
+    pub(crate) fn coll_step(&mut self, it: Value, next: Value) -> R<Option<Option<Value>>> {
+        let Some(o) = Realm::obj(it) else { return Ok(None) };
         let kind = o.kind();
-        if kind != K_MITER && kind != K_SITER {
-            return None;
-        }
-        let f = self.natives[self.native_id(next)?].f as usize;
-        if f != if kind == K_MITER { map_iter_next as NativeFn as usize } else { set_iter_next as NativeFn as usize } {
-            return None;
-        }
+        let own = match kind {
+            K_MITER => map_iter_next as NativeFn,
+            K_SITER => set_iter_next,
+            K_ARRAY_ITER => crate::bi_typed::iterator_next,
+            _ => return Ok(None),
+        };
+        let Some(id) = self.native_id(next) else { return Ok(None) };
         // The `next` of another realm makes its entries with the `Array` of that realm.
-        if self.home_realm(next) != self.active_realm() {
-            return None;
+        if self.natives[id].f as usize != own as usize || self.home_realm(next) != self.active_realm() {
+            return Ok(None);
         }
-        Some(self.coll_next(o, kind))
+        if kind == K_ARRAY_ITER {
+            return crate::bi_typed::iterator_step(self, o).map(Some);
+        }
+        Ok(Some(self.coll_next(o, kind)))
     }
 }
 

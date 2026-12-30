@@ -421,6 +421,13 @@ impl Realm {
     /// properties first (an index of an indexed object, a name of a closed named object), then the ordinary own property, then a lazy
     /// member. After the chain: the names of open named objects, then the aliases of indexed objects.
     pub(crate) fn hs_walk(&mut self, o: Obj, key: Key, want: bool) -> R<Walk> {
+        // The member of a list: the host answers before all that the walk below reads.
+        if let Key::Idx(i) = key
+            && let Some((INDEXED, hk)) = self.hs_info(o)
+            && let Some(v) = self.hs_item(o, hk, i, want)?
+        {
+            return Ok(Walk::Hit(Got::Val(v)));
+        }
         if !self.hs_chain_hosty(o) {
             return Ok(Walk::NoHost);
         }

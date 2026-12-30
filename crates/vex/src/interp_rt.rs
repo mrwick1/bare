@@ -414,6 +414,8 @@ pub struct Realm {
     pub(crate) consts: Vec<Value>,
     /// The index in `consts` of [`Realm::nothing`] (0: not made yet).
     nothing: usize,
+    /// The entry for the `length` of the last list of the host that an array iterator read: the shape of the list, and where the getter is.
+    list_len: Option<(u32, ProtoHit)>,
     /// Shapes that no object may have yet.
     pub(crate) pins: Vec<ShapeId>,
     /// The top frame when a collection runs: code index, frame pointer, `pc` of the safepoint.
@@ -806,6 +808,7 @@ impl Realm {
             tnames,
             consts,
             nothing: 0,
+            list_len: None,
             pins,
             cur: (0, 0, 0),
             es: Default::default(),
@@ -2108,6 +2111,32 @@ impl Realm {
             p = next;
         }
         Some(ProtoHit { holder, loc: holder.loc_now(&self.shapes, slot), epoch: self.shapes.proto_epoch() | acc, refills: 0 })
+    }
+
+    /// `o.length`. For a list of the host the getter is found once, and again only after a change of the epoch (`ProtoHit`): an iterator reads it
+    /// at each step.
+    pub(crate) fn list_length(&mut self, o: Obj) -> R<Value> {
+        let (name, id) = (self.k_length, o.shape(&self.shapes));
+        if !o.has_flag(F_HOST) || self.hs_first(o) || !self.shapes.cacheable(id) {
+            return self.get_prop(o.value(), Key::Name(name));
+        }
+        if self.list_len.is_none_or(|(key, h)| key != id.raw() || h.epoch & !ACC != self.shapes.proto_epoch()) {
+            let v = self.get_prop(o.value(), Key::Name(name))?;
+            // The read can run script, so the shape is read again.
+            let id = o.shape(&self.shapes);
+            self.list_len = if self.shapes.cacheable(id) && self.shapes.find(id, name).is_none() {
+                self.proto_target(self.proto_of(o), name, false).filter(|h| self.nothing == 0 || h.holder != self.nothing()).map(|h| (id.raw(), h))
+            } else {
+                None
+            };
+            return Ok(v);
+        }
+        let (_, h) = self.list_len.expect("checked");
+        // SAFETY: the epoch is current, so no object changed and no collection ran since `loc` was made for `holder`.
+        match h.got(unsafe { h.holder.read_loc(h.loc) }) {
+            Got::Val(v) => Ok(v),
+            Got::Get(g) => self.call_function(g, o.value(), &[]),
+        }
     }
 
     /// Is a read of `name` that no shape of the chain from `start` has `undefined`, now and until the next change of the epoch? Not for the

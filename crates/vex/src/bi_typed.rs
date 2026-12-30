@@ -1089,10 +1089,16 @@ pub(crate) fn iterator_next(rt: &mut Realm, this: Value, _args: &[Value]) -> R<V
     let Some(o) = Realm::obj(this).filter(|o| o.is_kind(K_ARRAY_ITER)) else {
         return rt.type_error("receiver is not an array iterator");
     };
+    Ok(match iterator_step(rt, o)? {
+        Some(v) => rt.iter_result(v, false),
+        None => rt.iter_result(Value::UNDEFINED, true),
+    })
+}
+
+/// The step of the array iterator `o`: the value, or `None` at the end.
+pub(crate) fn iterator_step(rt: &mut Realm, o: Obj) -> R<Option<Value>> {
     let source = buffer_slot(o, 0);
-    let Some(src) = Realm::obj(source) else {
-        return Ok(rt.iter_result(Value::UNDEFINED, true));
-    };
+    let Some(src) = Realm::obj(source) else { return Ok(None) };
     let i = buffer_slot(o, 1);
     let index = i.as_f64().expect("index");
     let typed = View::of(src).filter(|v| v.elem.is_some());
@@ -1100,12 +1106,12 @@ pub(crate) fn iterator_next(rt: &mut Realm, this: Value, _args: &[Value]) -> R<V
         v.len(rt)
             .ok_or_else(|| rt.error(ErrKind::Type, "typed array is out of bounds"))? as f64
     } else {
-        let length = rt.get_prop(source, Key::Name(rt.k_length))?;
+        let length = rt.list_length(src)?;
         integer(rt, length)?.clamp(0.0, 9_007_199_254_740_991.0)
     };
     if index >= len {
         o.set_slot(&rt.shapes, 0, Value::UNDEFINED);
-        return Ok(rt.iter_result(Value::UNDEFINED, true));
+        return Ok(None);
     }
     o.set_slot(&rt.shapes, 1, Realm::num(index + 1.0));
     let kind = buffer_slot(o, 2).as_int().expect("iterator kind");
@@ -1120,7 +1126,7 @@ pub(crate) fn iterator_next(rt: &mut Realm, this: Value, _args: &[Value]) -> R<V
         };
         if kind == 1 { element } else { rt.new_array(&[i, element]) }
     };
-    Ok(rt.iter_result(value, false))
+    Ok(Some(value))
 }
 
 #[cfg(test)]

@@ -111,7 +111,7 @@ impl Realm {
 
     /// The step of a generic iterator: `next.call(it)`, then `done` and `value` of the result. `None` at the end.
     pub(crate) fn iter_step(&mut self, it: Value, next: Value) -> R<Option<Value>> {
-        if let Some(step) = self.coll_step(it, next) {
+        if let Some(step) = self.coll_step(it, next)? {
             return Ok(step);
         }
         let r = self.call_function(next, it, &[])?;
