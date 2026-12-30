@@ -960,6 +960,48 @@ impl Obj {
         Some(())
     }
 
+    /// Add `values` at the end of the array, whose caller has checked the property rules. On a miss (as for `set_dense`, a sparse array or a hole
+    /// at the end that is not stored) the array stays as it was.
+    pub(crate) fn append_block(self, heap: &mut Heap, values: &[Value]) -> Option<()> {
+        let old = self.elems();
+        let (at, cap) = old.map_or((0, 0), |r| (r.len() as usize, r.cap()));
+        let n = at + values.len();
+        if n > MAX_DENSE || at > cap || old.is_some_and(Rec::sparse) {
+            return None;
+        }
+        if values.is_empty() {
+            return Some(());
+        }
+        // Room for one more: `[...a, x]` is common.
+        let r = if n <= cap { old? } else { self.regrow(heap, old, (n + 1).max(cap + cap / 2).max(MIN_ELEMS))? };
+        // SAFETY: `at..n` is inside the capacity of `r`, a private record that `values` does not share: it was taken before a `regrow`, and a
+        // borrow of the elements of this array itself ends before the call.
+        unsafe { ptr::copy(values.as_ptr(), r.vals().add(at), values.len()) };
+        r.set_len(n as u32);
+        Some(())
+    }
+
+    /// Make a dense array store all its elements, also the holes at the end (`new Array(n)`). `None`: it is sparse, or too long.
+    pub(crate) fn reserve_dense(self, heap: &mut Heap) -> Option<()> {
+        let old = self.elems()?;
+        let n = old.len() as usize;
+        if old.sparse() || n > MAX_DENSE {
+            return None;
+        }
+        if n > old.cap() {
+            self.regrow(heap, Some(old), n)?;
+        }
+        Some(())
+    }
+
+    /// Run `f` on the elements `0..len` of a dense array that stores them all (a hole is [`Value::HOLE`]). `None`: it does not. `f` must not
+    /// use the array.
+    pub(crate) fn with_dense_mut<T>(self, f: impl FnOnce(&mut [Value]) -> T) -> Option<T> {
+        let r = self.elems().filter(|r| !r.sparse() && r.len() as usize <= r.cap())?;
+        // SAFETY: a dense record has `cap` initialized values.
+        Some(f(unsafe { std::slice::from_raw_parts_mut(r.vals(), r.len() as usize) }))
+    }
+
     /// Append to a dense array whose caller has checked the property rules. On a miss the elements and length stay unchanged.
     pub(crate) fn append_dense(self, heap: &mut Heap, v: Value) -> Option<u32> {
         let old = self.elems();

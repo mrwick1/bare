@@ -1279,8 +1279,10 @@ impl Vm {
                 let len = arr.len() as usize;
                 let nf = fp + code.nregs as usize + REC;
                 ensure!(nf + len + 8);
-                for i in 0..len {
-                    stack[nf + i] = arr.get_element(i as u32).unwrap_or(undef);
+                if arr.with_dense(|v| v.len() == len && !v.contains(&Value::HOLE) && { stack[nf..nf + len].copy_from_slice(v); true }) != Some(true) {
+                    for i in 0..len {
+                        stack[nf + i] = arr.get_element(i as u32).unwrap_or(undef);
+                    }
                 }
                 (nf, len)
             }};
@@ -1773,8 +1775,10 @@ impl Vm {
                             gate!();
                             let vals = tri!(realm.iter_values(r!(b!())));
                             let o = Realm::obj(r!(a!())).expect("an array");
-                            for v in vals {
-                                o.set_element(&mut realm.heap, o.len(), v).expect("memory");
+                            if o.append_block(&mut realm.heap, &vals).is_none() {
+                                for v in vals {
+                                    o.set_element(&mut realm.heap, o.len(), v).expect("memory");
+                                }
                             }
                             pc = next;
                         }
