@@ -111,11 +111,24 @@ impl Realm {
 
     /// The step of a generic iterator: `next.call(it)`, then `done` and `value` of the result. `None` at the end.
     pub(crate) fn iter_step(&mut self, it: Value, next: Value) -> R<Option<Value>> {
-        if let Some(step) = self.coll_step(it, next) {
+        if let Some(step) = self.coll_step(it, next)? {
             return Ok(step);
         }
         let r = self.call_function(next, it, &[])?;
         self.iter_unpack(r)
+    }
+
+    /// All values that the iterator still gives, for a caller that runs no script between two steps.
+    pub(crate) fn iter_rest(&mut self, it: Value, next: Value) -> R<Vec<Value>> {
+        let mut out = Vec::new();
+        while let Some(x) = self.iter_step(it, next)? {
+            self.fuel = self.fuel.checked_sub(1).ok_or(crate::interp::STOP)?;
+            out.push(x);
+            if out.len() == 1 {
+                crate::bi_typed::list_rest(self, it, next, &mut out)?;
+            }
+        }
+        Ok(out)
     }
 
     /// The step of a record that is no array: a generator or a generic iterator.

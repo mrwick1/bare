@@ -493,6 +493,11 @@ fn array_from(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
         result = factory_result(rt, this, None)?;
         let array = Realm::obj(items).filter(|o| rt.plain_array_iterator(*o) && method == rt.args_iter);
         let (iter, next) = if array.is_some() { (items, Value::UNDEFINED) } else { rt.iter_open_method(items, method)? };
+        // No script can run between two steps: read all, then make the array.
+        if array.is_none() && !mapping && (this == rt.array_ctor || !rt.is_constructor(this)) && crate::bi_typed::list_of(rt, iter, next).is_some() {
+            let vals = rt.iter_rest(iter, next)?;
+            return Ok(rt.new_array(&vals));
+        }
         loop {
             rt.fuel = rt.fuel.checked_sub(1).ok_or(crate::interp::STOP)?;
             if i == MAX_LEN {
