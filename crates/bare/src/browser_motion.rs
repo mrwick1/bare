@@ -63,7 +63,8 @@ pub(crate) const CANCEL: u8 = 5;
 const MAX_LIVE: usize = 8192;
 
 enum Kind {
-    Transition { name: String, to: String },
+    /// `from` and `part`: the "reversing-adjusted start value" and the "reversing shortening factor" of the standard.
+    Transition { name: String, to: String, from: String, part: f64 },
     Animation { name: String, dur_ms: f64, count: i64 },
 }
 
@@ -435,7 +436,8 @@ impl<E: Eng> Dom<E> {
         for (n, item) in starts {
             let end = |styles: &Rc<Styles>| styles.style(n).and_then(|s| text_of(styles, s, item.props[0]));
             let (Some(mut from), Some(to)) = (old.as_ref().and_then(end), end(styles)) else { continue };
-            let mut part = 1.0;
+            // The value that a way back goes to, and the part of the time that this way takes.
+            let mut back: Option<(String, f64)> = None;
             let existing = self.motion.s.borrow().transitions.get(&(n, item.name.clone())).copied();
             if let Some(id) = existing {
                 let same = self.motion.s.borrow().live.get(&id).is_some_and(|l| matches!(&l.kind, Kind::Transition { to: t, .. } if *t == to));
@@ -446,8 +448,10 @@ impl<E: Eng> Dom<E> {
                 if let Some(l) = self.motion.s.borrow().live.get(&id)
                     && let Some((value, done)) = l.now(now)
                 {
-                    if matches!(&l.tracks[0].points[0], p if p.1 == to) {
-                        part = done.clamp(0.0, 1.0);
+                    if let Kind::Transition { to: end, from, part, .. } = &l.kind
+                        && *from == to
+                    {
+                        back = Some((end.clone(), (done * part + 1.0 - part).abs().clamp(0.0, 1.0)));
                     }
                     from = value;
                 }
@@ -458,7 +462,7 @@ impl<E: Eng> Dom<E> {
             if from == to || bare_css::mix::mix(&item.name, &from, &to, 0.5, 0.5).is_none() {
                 continue;
             }
-            self.motion_start_transition(n, &item, from, to, part, now)?;
+            self.motion_start_transition(n, &item, from, to, back, now)?;
         }
         for (n, a) in begins {
             let known = self.motion.s.borrow().animations.get(&(n, a.name.clone())).copied();
@@ -534,12 +538,13 @@ impl<E: Eng> Dom<E> {
         Some(id)
     }
 
-    fn motion_start_transition(&self, node: NodeId, item: &Item, from: String, to: String, part: f64, now: f64) -> R<E, ()> {
+    fn motion_start_transition(&self, node: NodeId, item: &Item, from: String, to: String, back: Option<(String, f64)>, now: f64) -> R<E, ()> {
+        let (start_value, part) = back.unwrap_or_else(|| (from.clone(), 1.0));
         let (dur_ms, delay_ms) = (item.dur as f64 / 1000.0 * part, item.delay as f64 / 1000.0);
         let delay_ms = if delay_ms < 0.0 { delay_ms * part } else { delay_ms };
         let tracks = vec![Track::between(&item.name, from, to.clone(), Ease::read(&item.ease).unwrap_or(Ease::EASE))];
         let start = now + delay_ms.max(0.0);
-        let Some(id) = self.motion_new(Live { node, kind: Kind::Transition { name: item.name.clone(), to }, start: now + delay_ms, delay_ms, dur_ms, iter: 0, cancelled: false, tracks, way: Way::default(), fill: Fill::default(), paused: None, started: false, done: false }) else { return Ok(()) };
+        let Some(id) = self.motion_new(Live { node, kind: Kind::Transition { name: item.name.clone(), to, from: start_value, part }, start: now + delay_ms, delay_ms, dur_ms, iter: 0, cancelled: false, tracks, way: Way::default(), fill: Fill::default(), paused: None, started: false, done: false }) else { return Ok(()) };
         self.motion.s.borrow_mut().transitions.insert((node, item.name.clone()), id);
         self.schedule(now, Task::Motion(id, RUN))?;
         self.schedule(start, Task::Motion(id, START))?;

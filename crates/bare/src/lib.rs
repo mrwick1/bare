@@ -264,6 +264,10 @@ mod browser_nodelist_tests;
 #[cfg(test)]
 mod browser_motion_start_tests;
 #[cfg(test)]
+mod browser_motion_time_tests;
+#[cfg(test)]
+mod browser_aria_tests;
+#[cfg(test)]
 mod browser_has_work_tests;
 #[cfg(test)]
 mod browser_dataset_tests;
@@ -638,6 +642,7 @@ mod browser_scoped;
 mod browser_scoped_tests;
 mod browser_face;
 mod browser_geom;
+mod browser_aria;
 mod browser_basics;
 mod browser_fontface; mod browser_fonts; mod fonts_link;
 #[cfg(test)] mod browser_fonts_tests;
