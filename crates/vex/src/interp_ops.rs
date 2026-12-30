@@ -194,6 +194,12 @@ impl Realm {
         })
     }
 
+    /// The address of the slot of the global lexical binding `name`, which exists.
+    pub(crate) fn lex_addr(&self, name: Str) -> *mut Value {
+        let (_, ctx, slot, _) = self.lex[&name.value().bits()];
+        Realm::ctx(ctx).expect("a context").slot_addr(1 + slot as usize)
+    }
+
     /// `name = v` for a global lexical binding. `None`: there is none. A TypeError for a `const`, a ReferenceError in the dead zone.
     pub fn lex_put(&mut self, name: Str, v: Value) -> Option<R<()>> {
         let &(_, ctx, slot, konst) = self.lex.get(&name.value().bits())?;

@@ -987,13 +987,14 @@ impl Realm {
                 // SAFETY: the keys of a live table are live cells.
                 self.coll_rechain(o, (h.flags() & crate::object::F_KIND) >> crate::object::KIND_SHIFT, |c| unsafe { crate::heap::moved(c) });
             }
-            // A global cache holds the address of a slot: of the inline slots of the global object, or of its slot record.
+            // A global cache holds the address of a slot: of the inline slots of the global object, of its slot record, or of the context
+            // of a global lexical binding.
             let g = self.state.global;
             // SAFETY: a live cell starts with its header.
             let n = self.shapes.of(unsafe { g.cell().cast::<crate::cell::CellHeader>().read() }).slots;
             // SAFETY: the global object and its slot record are live cells; `moved` reads the header of their block.
             let moved = |a: *mut Value| unsafe { crate::heap::moved(std::ptr::NonNull::new(a.cast::<u8>()).expect("a slot")) };
-            if unsafe { crate::heap::moved(g.cell()) } || (n > 0 && (moved(g.slot_addr(&self.shapes, 0)) || moved(g.slot_addr(&self.shapes, n - 1)))) {
+            if unsafe { crate::heap::moved(g.cell()) } || !self.lex.is_empty() || (n > 0 && (moved(g.slot_addr(&self.shapes, 0)) || moved(g.slot_addr(&self.shapes, n - 1)))) {
                 self.shapes.watch(g.cell().as_ptr() as usize);
                 self.shapes.changed(g.cell().as_ptr() as usize);
             }
@@ -2254,31 +2255,33 @@ impl Realm {
         }
     }
 
-    /// Make the entry of the global site `site` for the own data property in slot `slot` of the global object. The first run only marks
-    /// the site (as for a property site), the second makes the entry.
-    fn fill_global(&mut self, fb: &mut Feedback, site: usize, slot: u32) {
+    /// Make the entry of the global site `site` for the value at `slot`: an own data property of the global object, or a global lexical binding
+    /// that has its value. The first run only marks the site (as for a property site), the second makes the entry.
+    fn fill_global(&mut self, fb: &mut Feedback, site: usize, slot: *mut Value) {
         let c = &mut fb.caches[site];
         if c.state == FRESH {
             c.state = SEEN;
         } else {
-            *c = Cache::global_entry(self.shapes.watch_tag(), self.global.slot_addr(&self.shapes, slot));
+            *c = Cache::global_entry(self.shapes.watch_tag(), slot);
         }
     }
 
-    /// `GetGlobal`: the property of the global object, or a `ReferenceError` when it is not there. A global lexical binding comes first and
-    /// has no entry (`declare_lex` changes the tag). The global is an ordinary object. Its own data properties come before lazy
+    /// `GetGlobal`: the property of the global object, or a `ReferenceError` when it is not there. A global lexical binding comes first; its
+    /// entry has the address of its slot in the context (`declare_lex` and a collection that moves cells change the tag). The global is an ordinary object. Its own data properties come before lazy
     /// and inherited host properties. The cache guards the slot address with the global mutation tag, which also covers changes
     /// to a dictionary shape in place. Accessors and inherited properties use the slow lookup.
     pub fn get_global_slow(&mut self, fb: &mut Feedback, site: usize, name: Str) -> R<Got> {
         if let Some(v) = self.lex_get(name) {
-            return Ok(Got::Val(v?));
+            let v = v?;
+            self.fill_global(fb, site, self.lex_addr(name));
+            return Ok(Got::Val(v));
         }
         let o = self.global;
         let id = o.shape(&self.shapes);
         if let Some(e) = self.shapes.find(id, name)
             && e.attrs() & A_ACC == 0
         {
-            self.fill_global(fb, site, e.slot());
+            self.fill_global(fb, site, o.slot_addr(&self.shapes, e.slot()));
             return Ok(Got::Val(o.slot(&self.shapes, e.slot())));
         }
         if self.is_lazy_regexp(name) {
@@ -2303,6 +2306,7 @@ impl Realm {
     pub fn set_global_slow(&mut self, fb: &mut Feedback, site: usize, name: Str, v: Value, strict: bool) -> R<Put> {
         if let Some(res) = self.lex_put(name, v) {
             res?;
+            self.fill_global(fb, site, self.lex_addr(name));
             return Ok(Put::Done);
         }
         let o = self.global;
@@ -2311,7 +2315,7 @@ impl Realm {
             && e.attrs() & (A_ACC | A_W) == A_W
         {
             o.set_slot(&self.shapes, e.slot(), v);
-            self.fill_global(fb, site, e.slot());
+            self.fill_global(fb, site, o.slot_addr(&self.shapes, e.slot()));
             return Ok(Put::Done);
         }
         if strict && !self.has_prop(o.value(), Key::Name(name))? {

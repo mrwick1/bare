@@ -1211,6 +1211,12 @@ impl Ctx {
         Rec(self.0).cap()
     }
 
+    /// The address of slot `i`, for a cache: it is right while the context is live and no collection has moved it. Panics when there is no such slot.
+    pub(crate) fn slot_addr(self, i: usize) -> *mut Value {
+        assert!(i < self.len(), "slot {i} is not in the context");
+        Rec(self.0).slots().wrapping_add(i)
+    }
+
     pub fn is_empty(self) -> bool {
         self.len() == 0
     }
