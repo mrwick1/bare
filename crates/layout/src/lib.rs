@@ -57,6 +57,7 @@ mod shape_outside_tests;
 pub mod face_tables;
 pub mod outline;
 mod face_analysis;
+mod face_wide;
 #[cfg(test)]
 mod face_analysis_work_tests;
 pub mod floats;
