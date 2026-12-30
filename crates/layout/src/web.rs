@@ -21,7 +21,7 @@
 //! and the host read a face from a style, and most have no `Cx`. A page with no `@font-face` installs nothing, and `Face::of` pays no
 //! lookup for it. A style whose `font-family` is a keyword (`serif`, `monospace`, `sans-serif`) reads the registry only with installed fonts.
 
-use crate::face_tables::FaceTables;
+use crate::face_tables::{FaceTables, Fx};
 use crate::font::{self, Face, Units, FINE};
 use bare_css::cascade::ComputedStyle;
 use bare_css::families;
@@ -31,6 +31,7 @@ use bare_css::rare::font_list;
 use bare_css::values::{Keyword, Property, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -306,6 +307,8 @@ struct Chain {
     ascii: Cell<Option<Option<u16>>>,
     /// The instances for letters that no family of the list has.
     others: RefCell<HashMap<(char, bool), Option<u16>>>,
+    /// The answers of `Registry::pick_in`. An answer that asked for the file of a face is not kept.
+    picks: RefCell<HashMap<char, Pick, BuildHasherDefault<Fx>>>,
     weight: f32,
     slope: Slope,
     look: Rc<Look>,
@@ -510,7 +513,7 @@ impl Registry {
             }
         }
         fams.extend(SYSTEM.get().and_then(|s| s.generic("serif")).map(installed));
-        (!fams.is_empty() && self.chains.borrow().len() < Face::MAX_CHAINS).then(|| Chain { builtin, fams, ascii: Cell::new(None), others: RefCell::default(), weight, slope, look, size, plain, primary: Cell::new(None) })
+        (!fams.is_empty() && self.chains.borrow().len() < Face::MAX_CHAINS).then(|| Chain { builtin, fams, ascii: Cell::new(None), others: RefCell::default(), picks: RefCell::default(), weight, slope, look, size, plain, primary: Cell::new(None) })
     }
 
     /// The instance of face `face` for the request of `chain`, made on first use. `None` when the file is not good.
@@ -630,12 +633,25 @@ impl Registry {
     }
 
     fn pick_in(&self, ch: &Chain, c: char) -> Pick {
+        if let Some(&p) = ch.picks.borrow().get(&c) {
+            return p;
+        }
+        let (p, asked) = self.find_pick(ch, c);
+        if !asked {
+            ch.picks.borrow_mut().insert(c, p);
+        }
+        p
+    }
+
+    /// The face for a letter, and if it asked for the file of another face.
+    fn find_pick(&self, ch: &Chain, c: char) -> (Pick, bool) {
+        let mut asked = false;
         let has = |n: u16| self.insts.borrow()[n as usize].tables.has(c);
         for fam in &ch.fams {
             match fam {
                 Fam::Installed { name, slot } => {
                     if let Some(n) = self.installed_for(name, slot, ch).filter(|&n| has(n)) {
-                        return Pick::Web(n);
+                        return (Pick::Web(n), asked);
                     }
                 }
                 Fam::Rules { faces, slots } => {
@@ -644,6 +660,7 @@ impl Registry {
                     let Some((k, wf)) = faces.iter().enumerate().find_map(|(k, &f)| set.face(f).filter(|w| covers(&w.face, c)).map(|w| (k, w))) else { continue };
                     match &wf.state {
                         State::Unloaded => {
+                            asked = true;
                             let mut w = self.wanted.borrow_mut();
                             if !w.contains(&faces[k]) {
                                 w.push(faces[k]);
@@ -651,7 +668,7 @@ impl Registry {
                         }
                         State::Loaded(_) | State::Installed(..) => {
                             if let Some(n) = self.loaded_for(faces[k], &slots[k], ch).filter(|&n| has(n)) {
-                                return Pick::Web(n);
+                                return (Pick::Web(n), asked);
                             }
                         }
                         State::Loading | State::Failed => {}
@@ -659,7 +676,7 @@ impl Registry {
                 }
             }
         }
-        self.other(ch, c, false).map_or(Pick::Built, Pick::Web)
+        (self.other(ch, c, false).map_or(Pick::Built, Pick::Web), asked)
     }
 
     /// The instance of an installed font for a letter that no family of the list has.

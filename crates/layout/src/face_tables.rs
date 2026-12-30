@@ -112,7 +112,7 @@ impl harfrust::FontFuncs for Whole<'_> {
 }
 
 #[derive(Default)]
-struct Fx(u64);
+pub(crate) struct Fx(u64);
 
 impl Hasher for Fx {
     fn finish(&self) -> u64 {
