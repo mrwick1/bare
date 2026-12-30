@@ -1,5 +1,5 @@
-//! Raster pictures are kept as their file and decode when something reads their pixels (`images.rs`). The load says the same as when it decoded
-//! at once: a cut or damaged file fails, a good one loads. A page of large photos loads all of them.
+//! Raster pictures are kept as their file and decode when something reads their pixels (`images.rs`). The load reads the size only: a file that
+//! is cut or damaged after its header loads and draws nothing, as in Chrome. A page of large photos loads all of them.
 
 use crate::browser_doc_file_tests::{shared_root, url_of};
 use crate::browser_fetch_tests::big;
@@ -18,34 +18,35 @@ fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/fixtures/img").join(name)).unwrap()
 }
 
-/// What the load answered before: the file decodes.
-fn decodes(b: &[u8]) -> bool {
-    bare_image::size(b).is_ok() && bare_image::decode(b).is_ok()
-}
-
 /// The answer of `load` for the bytes `b` (as a `blob:` URL gives them), and what it left in the budget when its picture went.
 fn loads(b: &[u8], used: &Arc<AtomicUsize>) -> bool {
-    load(&mut bare_net::http::Client::new(), "blob:x", Some(b), used, None).is_some()
+    load(&mut bare_net::http::Client::new(), "blob:x", Some(b), used, None, false).is_some()
 }
 
 #[test]
-fn a_cut_or_damaged_file_gets_the_answer_that_it_got_when_the_load_decoded() {
+fn a_cut_or_damaged_file_loads_when_it_has_a_size_and_its_pixels_never_panic() {
     let used = Arc::<AtomicUsize>::default();
     for name in FIXTURES {
         let file = fixture(name);
-        let mut cases = 0;
+        let check = |b: &[u8], how: &str| {
+            let got = load(&mut bare_net::http::Client::new(), "blob:x", Some(b), &used, None, false);
+            assert_eq!(got.is_some(), bare_image::size(b).is_ok(), "{name} {how}");
+            let Some((w, h, px)) = got else { return };
+            assert!(!px.is_ready(), "{name} {how}: the load decodes nothing");
+            // All of the pixels or none, and the same again.
+            let n = px.read().len();
+            assert!(n == 0 || n == w as usize * h as usize, "{name} {how}");
+            assert_eq!(px.read().len(), n);
+        };
         for n in (0..file.len()).step_by(3).chain([file.len() - 1, file.len()]) {
-            assert_eq!(loads(&file[..n], &used), decodes(&file[..n]), "{name} cut at {n}");
-            cases += 1;
+            check(&file[..n], &format!("cut at {n}"));
         }
         let mut c = file.clone();
         for at in (0..file.len()).step_by(5) {
             c[at] ^= 0x10;
-            assert_eq!(loads(&c, &used), decodes(&c), "{name} byte {at} damaged");
+            check(&c, &format!("byte {at} damaged"));
             c[at] ^= 0x10;
-            cases += 1;
         }
-        assert!(cases > 20, "{name}");
         assert!(loads(&file, &used), "{name} is a good file");
     }
     // No picture is alive: the budget is whole again.
@@ -53,10 +54,21 @@ fn a_cut_or_damaged_file_gets_the_answer_that_it_got_when_the_load_decoded() {
 }
 
 #[test]
+fn a_window_page_decodes_at_the_load_and_any_other_page_at_the_first_read() {
+    let file = fixture("photo.png");
+    for early in [false, true] {
+        let used = Arc::<AtomicUsize>::default();
+        let (_, _, px) = load(&mut bare_net::http::Client::new(), "blob:x", Some(&file), &used, None, early).unwrap();
+        assert_eq!(px.is_ready(), early);
+        assert_eq!(px.shared()[..], bare_image::decode(&file).unwrap().pixels[..]);
+    }
+}
+
+#[test]
 fn a_picture_holds_its_file_in_the_budget_until_it_goes() {
     let used = Arc::<AtomicUsize>::default();
     let file = fixture("photo.png");
-    let (w, h, px) = load(&mut bare_net::http::Client::new(), "blob:x", Some(&file), &used, None).expect("a picture");
+    let (w, h, px) = load(&mut bare_net::http::Client::new(), "blob:x", Some(&file), &used, None, false).expect("a picture");
     assert_eq!((w, h, used.load(Ordering::Relaxed)), (40, 30, file.len()));
     let clone = px.clone();
     drop(px);
@@ -73,7 +85,7 @@ fn files_over_the_budget_fail_as_before_and_give_nothing_back() {
     assert!(!loads(&file, &used));
     assert_eq!(used.load(Ordering::Relaxed), crate::images::BUDGET - file.len() + 1);
     let used = Arc::new(AtomicUsize::new(crate::images::BUDGET - file.len()));
-    let kept = load(&mut bare_net::http::Client::new(), "blob:x", Some(&file), &used, None);
+    let kept = load(&mut bare_net::http::Client::new(), "blob:x", Some(&file), &used, None, false);
     assert!(kept.is_some() && used.load(Ordering::Relaxed) == crate::images::BUDGET);
 }
 
@@ -159,7 +171,7 @@ fn two_elements_with_one_url_share_one_picture() {
 }
 
 #[test]
-fn the_load_and_error_events_are_the_ones_of_the_decode() {
+fn a_damaged_picture_sends_load_and_a_file_that_is_no_picture_sends_error() {
     big(|| {
         let good = png_of(100, 80, [0, 0, 255]);
         let cut = good[..good.len() - 20].to_vec();
@@ -169,11 +181,11 @@ fn the_load_and_error_events_are_the_ones_of_the_decode() {
             <img src=cut.png onload=\"log.push('cut:load')\" onerror=\"log.push('cut:error')\">\
             <img src=junk.png onload=\"log.push('junk:load')\" onerror=\"log.push('junk:error')\">";
         let mut p = open("lazy-events", &files, html);
-        assert_eq!((p.images.done, p.images.failed), (1, 2));
+        assert_eq!((p.images.done, p.images.failed), (2, 1));
         let mut seen: Vec<String> = eval(&mut p, "log.join()").split(',').map(String::from).collect();
         seen.sort();
-        assert_eq!(seen, ["cut:error", "good:load", "junk:error"]);
-        assert_eq!(eval(&mut p, "[...document.images].map(i => i.complete + ':' + i.naturalWidth).join()"), "true:100,true:0,true:0");
+        assert_eq!(seen, ["cut:load", "good:load", "junk:error"]);
+        assert_eq!(eval(&mut p, "[...document.images].map(i => i.complete + ':' + i.naturalWidth).join()"), "true:100,true:100,true:0");
     });
 }
 
@@ -247,12 +259,12 @@ fn a_broken_file_and_an_animated_gif_are_what_they_were() {
     big(|| {
         let good = png_of(100, 80, [0, 0, 255]);
         let files = vec![
-            ("cut.png".to_string(), good[..good.len() - 20].to_vec()),
+            ("cut.png".to_string(), good[..good.len() - 40].to_vec()),
             ("anim.gif".to_string(), fixture("animated.gif")),
         ];
         let mut p = open("lazy-broken", &files, "<body style='margin:0'><img id=a src=cut.png width=50><img id=g src=anim.gif width=64>");
-        assert_eq!((p.images.done, p.images.failed), (1, 1));
-        assert_eq!(eval(&mut p, "[a.complete, a.naturalWidth, g.complete, g.naturalWidth, g.naturalHeight].join()"), "true,0,true,16,12");
+        assert_eq!((p.images.done, p.images.failed), (2, 0));
+        assert_eq!(eval(&mut p, "[a.complete, a.naturalWidth, g.complete, g.naturalWidth, g.naturalHeight].join()"), "true,100,true,16,12");
         // The broken file draws nothing. The GIF draws what the decoder gives (its picture is 16 by 12, drawn at 64 by 48).
         let want = bare_image::decode(&fixture("animated.gif")).unwrap().pixels;
         assert_eq!(color(&mut p, 10, 10), 0xffffff);

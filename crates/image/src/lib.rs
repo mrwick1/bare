@@ -2,7 +2,7 @@
 //!
 //! Each format has two steps. `size` reads the header only and allocates nothing. `decode` checks the same limits, then reads the
 //! pixels. A file over a limit fails with an error before any pixel buffer exists: a bad image cannot use the memory of the page.
-//! The crates are `png`, `image-webp` and `gif` (pure Rust); JPEG is in `jpeg.rs`. Animation is not supported: the first frame of an
+//! The crates are `png`, `image-webp` and `gif` (pure Rust); JPEG is in `jpeg.rs`, and the lossy WebP with no alpha in `vp8.rs`. Animation is not supported: the first frame of an
 //! animated WebP or GIF is decoded and the rest is not read. A GIF frame is put at its place on a clear screen of the size of the
 //! file; the decoder gives that frame in its own buffer first.
 
@@ -11,6 +11,10 @@ use std::sync::Arc;
 
 mod jpeg;
 mod profile;
+#[cfg(test)]
+mod rows_tests;
+mod vp8;
+mod vp8_tables;
 #[cfg(test)]
 mod profile_tests;
 
@@ -64,7 +68,8 @@ fn check(w: u32, h: u32) -> Result<(u32, u32), Error> {
     if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_PIXELS { Err(Error::Pixels) } else { Ok((w, h)) }
 }
 
-/// The size of the picture, from the header only.
+/// The size of the picture, from what the file has in front of its pixels. It decodes no pixel: a file that is cut or damaged after that is a
+/// picture (as in Chrome), and only `decode` fails.
 pub fn size(b: &[u8]) -> Result<(u32, u32), Error> {
     if b.len() > MAX_BYTES {
         return Err(Error::TooLarge);
@@ -84,64 +89,116 @@ pub fn size(b: &[u8]) -> Result<(u32, u32), Error> {
             let (w, h) = d.dimensions();
             check(w, h)
         }
-        // The logical screen: two little-endian 16 bit numbers after the signature.
-        Kind::Gif => match b.get(6..10) {
-            Some(s) => check(u32::from(u16::from_le_bytes([s[0], s[1]])), u32::from(u16::from_le_bytes([s[2], s[3]]))),
-            None => Err(Error::Corrupt),
-        },
-    }
-}
-
-/// The end of the header of the scan of a baseline JPEG that ends with its end marker (the start of its entropy data), or `None` for any
-/// other file. The decoder reads what it can of the entropy data and fills the rest, so a damaged scan does not fail: the tables and the
-/// frame in front of it are what can, and the markers inside it and at its end. A file that is cut at this point is the proof that the tables are good.
-fn tables_end(b: &[u8]) -> Option<usize> {
-    if kind(b) != Some(Kind::Jpeg) {
-        return None;
-    }
-    // The first start-of-frame says how the file is coded: 0xC0 baseline and 0xC1 extended sequential, both with Huffman tables, with 1 or 3
-    // components (the decoder is asked for RGBA).
-    let mut at = 2;
-    let mut sequential = false;
-    // The bytes of the segment at `at`: the marker and its length (which counts its own two bytes).
-    let segment = |at: usize| Some(2 + usize::from(u16::from_be_bytes([*b.get(at + 2)?, *b.get(at + 3)?])));
-    // Each step moves `at` by 1 or more bytes, so the walk ends.
-    while let (Some(&0xff), Some(&m)) = (b.get(at), b.get(at + 1)) {
-        match m {
-            0xc0 | 0xc1 => {
-                sequential = matches!(b.get(at + 9), Some(1 | 3));
-                at += segment(at)?;
-            }
-            // Another start of frame, or a restart interval (the decoder checks the numbers of the restart markers).
-            0xc2..=0xcf if !matches!(m, 0xc4 | 0xc8 | 0xcc) => return None,
-            0xdd => return None,
-            // The start of the data: its header ends after its length.
-            0xda => {
-                let end = at + segment(at)?;
-                // In the entropy data a 0xFF byte has a 0x00 after it. Another marker there, a fill byte, or a damaged end marker makes the
-                // decoder fail, and it is not looked for here.
-                let clean = || b[end..b.len() - 1].windows(2).all(|w| w[0] != 0xff || w[1] == 0);
-                return (sequential && end < b.len() && b.ends_with(&[0xff, 0xd9]) && clean()).then_some(end);
-            }
-            // A marker with no length, or a fill byte.
-            0x01 | 0xd0..=0xd8 => at += 2,
-            0xff => at += 1,
-            _ => at += segment(at)?,
+        // The logical screen: two little-endian 16 bit numbers after the signature. A file with no frame is not a picture.
+        Kind::Gif => {
+            let mut d = gif::DecodeOptions::new().read_info(Cursor::new(b)).map_err(|_| Error::Corrupt)?;
+            d.next_frame_info().map_err(|_| Error::Corrupt)?.ok_or(Error::Corrupt)?;
+            check(d.width().into(), d.height().into())
         }
     }
-    None
 }
 
-/// Say whether `decode(b)` works, with as little work as the answer allows: the pixels when it had to decode in full, and `None` when it
-/// proved the answer from the tables of a baseline JPEG (a cut or damaged scan does not fail there: the tests damage every byte of each format
-/// to show that this gives the answer of `decode`). It allocates the buffer of a decode, so the caller makes room for `4 * width * height` bytes.
-pub fn verify(b: &[u8]) -> Result<Option<Arc<[u32]>>, Error> {
-    if let Some(end) = tables_end(b)
-        && decode(&b[..end]).is_ok()
-    {
-        return Ok(None);
+fn png_reader(b: &[u8]) -> Result<png::Reader<Cursor<&[u8]>>, Error> {
+    let mut d = png::Decoder::new(Cursor::new(b));
+    d.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    d.read_info().map_err(|_| Error::Corrupt)
+}
+
+/// The bytes of a pixel that the reader gives, and the colors that the file names.
+fn png_colors(r: &png::Reader<Cursor<&[u8]>>) -> Result<(usize, Option<profile::Profile>), Error> {
+    let i = r.info();
+    // `sRGB` says it all. A picture with no word about its colors is sRGB too.
+    let profile = match (&i.icc_profile, i.gama_chunk, i.chrm_chunk) {
+        (Some(icc), ..) => profile::Profile::icc(icc),
+        (None, Some(g), c) if i.srgb.is_none() => {
+            profile::Profile::png(g.into_value(), c.map(|c| [c.white, c.red, c.green, c.blue].map(|(x, y)| (x.into_value(), y.into_value()))))
+        }
+        _ => None,
+    };
+    let channels = match r.output_color_type().0 {
+        png::ColorType::Rgba => 4,
+        png::ColorType::Rgb => 3,
+        png::ColorType::GrayscaleAlpha => 2,
+        png::ColorType::Grayscale => 1,
+        png::ColorType::Indexed => return Err(Error::Corrupt),
+    };
+    Ok((channels, profile))
+}
+
+fn png_pixel(p: &[u8]) -> u32 {
+    match *p {
+        [r, g, b, a] => argb(a, r, g, b),
+        [r, g, b] => argb(255, r, g, b),
+        [g, a] => argb(a, g, g, g),
+        _ => argb(255, p[0], p[0], p[0]),
     }
-    decode(b).map(|i| Some(i.pixels))
+}
+
+/// The frame of a lossy WebP file with one picture and no alpha.
+fn webp_frame(b: &[u8]) -> Option<&[u8]> {
+    let mut at = 12;
+    loop {
+        let head = b.get(at..at + 8)?;
+        let size = u32::from_le_bytes(head[4..].try_into().ok()?) as usize;
+        match &head[..4] {
+            // A file that is cut gives what it has.
+            b"VP8 " => return b[at + 8..].get(..size).or(Some(&b[at + 8..])),
+            b"VP8X" | b"ICCP" | b"EXIF" | b"XMP " => at = at.checked_add(8 + size + size % 2)?,
+            _ => return None,
+        }
+    }
+}
+
+/// Decode a file and give each row of its pixels, from the top, so the picture is never in memory as a whole. `false`, with no row: this
+/// kind of file cannot. After an error, some rows may have been given.
+pub fn rows(b: &[u8], mut each: impl FnMut(&[u32])) -> Result<bool, Error> {
+    let (width, height) = size(b)?;
+    let mut line = vec![0; width as usize];
+    match kind(b) {
+        Some(Kind::Png) => {
+            let mut r = png_reader(b)?;
+            if r.info().interlaced {
+                return Ok(false);
+            }
+            let (channels, profile) = png_colors(&r)?;
+            for _ in 0..height {
+                let row = r.next_row().map_err(|_| Error::Corrupt)?.ok_or(Error::Corrupt)?;
+                let row = row.data();
+                if row.len() != line.len() * channels {
+                    return Err(Error::Corrupt);
+                }
+                match channels {
+                    4 => line.iter_mut().zip(row.as_chunks::<4>().0).for_each(|(o, p)| *o = png_pixel(p)),
+                    3 => line.iter_mut().zip(row.as_chunks::<3>().0).for_each(|(o, p)| *o = png_pixel(p)),
+                    _ => line.iter_mut().zip(row.chunks_exact(channels)).for_each(|(o, p)| *o = png_pixel(p)),
+                }
+                if let Some(p) = &profile {
+                    p.apply(&mut line);
+                }
+                each(&line);
+            }
+        }
+        Some(Kind::Webp) => {
+            let Some(frame) = webp_frame(b) else { return Ok(false) };
+            // The crate reads the header, so the same files are pictures as before.
+            let mut d = image_webp::WebPDecoder::new(Cursor::new(b)).map_err(|_| Error::Corrupt)?;
+            if d.has_alpha() || d.is_animated() {
+                return Ok(false);
+            }
+            let profile = d.icc_profile().ok().flatten().and_then(|icc| profile::Profile::icc(&icc));
+            let f = vp8::decode(frame, (width as usize, height as usize)).ok_or(Error::Corrupt)?;
+            f.rows(|row| match &profile {
+                Some(p) => {
+                    line.copy_from_slice(row);
+                    p.apply(&mut line);
+                    each(&line);
+                }
+                None => each(row),
+            });
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
 }
 
 /// Decode a file. The pixels are made in their final buffer: the decoder writes its output (3 or 4 bytes for each pixel) into the
@@ -155,43 +212,31 @@ pub fn decode(b: &[u8]) -> Result<Image, Error> {
     // SAFETY: all bits zero is a valid `u32`.
     let mut pixels = unsafe { pixels.assume_init() };
     let words = Arc::get_mut(&mut pixels).ok_or(Error::Corrupt)?;
+    let mut left = &mut words[..];
+    let made = rows(b, |row| {
+        let (to, rest) = std::mem::take(&mut left).split_at_mut(row.len());
+        to.copy_from_slice(row);
+        left = rest;
+    })?;
+    if made {
+        return Ok(Image { width, height, pixels });
+    }
     // SAFETY: the same memory as `words`, which is not used while `bytes` lives. `u8` has alignment 1 and takes any bit pattern.
     let bytes = unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), n * 4) };
     let mut profile = None;
     // The bytes that the decoder gave for each pixel.
     let channels = match kind(b).ok_or(Error::Unsupported)? {
+        // Interlaced: `rows` makes the others.
         Kind::Png => {
-            let mut d = png::Decoder::new(Cursor::new(b));
-            d.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-            let mut r = d.read_info().map_err(|_| Error::Corrupt)?;
+            let mut r = png_reader(b)?;
             let size = r.output_buffer_size().ok_or(Error::Pixels)?;
             let out = bytes.get_mut(..size).ok_or(Error::Pixels)?;
             let f = r.next_frame(out).map_err(|_| Error::Corrupt)?;
-            let i = r.info();
-            // `sRGB` says it all. A picture with no word about its colors is sRGB too.
-            let profile = match (&i.icc_profile, i.gama_chunk, i.chrm_chunk) {
-                (Some(icc), ..) => profile::Profile::icc(icc),
-                (None, Some(g), c) if i.srgb.is_none() => {
-                    profile::Profile::png(g.into_value(), c.map(|c| [c.white, c.red, c.green, c.blue].map(|(x, y)| (x.into_value(), y.into_value()))))
-                }
-                _ => None,
-            };
-            let channels = match f.color_type {
-                png::ColorType::Rgba => 4,
-                png::ColorType::Rgb => 3,
-                png::ColorType::GrayscaleAlpha => 2,
-                png::ColorType::Grayscale => 1,
-                png::ColorType::Indexed => return Err(Error::Corrupt),
-            };
+            let (channels, profile) = png_colors(&r)?;
             if f.buffer_size() != n * channels {
                 return Err(Error::Corrupt);
             }
-            widen(bytes, n, channels, |p| match *p {
-                [r, g, b, a] => argb(a, r, g, b),
-                [r, g, b] => argb(255, r, g, b),
-                [g, a] => argb(a, g, g, g),
-                _ => argb(255, p[0], p[0], p[0]),
-            });
+            widen(bytes, n, channels, |p| png_pixel(p));
             if let Some(p) = profile {
                 p.apply(words_of(&mut pixels)?);
             }
@@ -229,6 +274,9 @@ pub fn decode(b: &[u8]) -> Result<Image, Error> {
             let w = width as usize;
             for y in 0..fh.min((height as usize).saturating_sub(top)) {
                 let cols = fw.min(w.saturating_sub(left));
+                if cols == 0 {
+                    break;
+                }
                 let at = ((top + y) * w + left) * 4;
                 bytes[at..at + cols * 4].copy_from_slice(&f.buffer[y * fw * 4..(y * fw + cols) * 4]);
             }
@@ -287,7 +335,7 @@ fn argb(a: u8, r: u8, g: u8, b: u8) -> u32 {
 }
 
 #[cfg(test)]
-mod scan_tests;
+mod damaged_tests;
 #[cfg(test)]
 mod webp_alpha_tests;
 #[cfg(test)]

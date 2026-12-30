@@ -47,6 +47,8 @@ pub mod raster2d;
 mod resize;
 #[cfg(test)]
 mod resize_tests;
+#[cfg(test)]
+mod resize_rows_tests;
 mod edges;
 mod hair;
 mod round;
