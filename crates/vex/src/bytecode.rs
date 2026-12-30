@@ -469,6 +469,7 @@ ops! {
     ForInNext AsBxX "w j R" "`a` = the next enumerable key of the for-in record in the 3 registers from `x`, or jump at the end.",
     AddKey Abc "w r r" "As `Add` for a computed member key. Short string and integer concatenations can return an atom.",
     ForEachStep AbcX "W r r j" "Read index `c` of `b`. Write (value, index, receiver) from `a`. On absence the value is undefined and control jumps.",
+    ArrayPut Abc "r r r" "`CreateDataPropertyOrThrow(a, b, c)` for a fresh object `a` and an integer `b` of 0 or more. Only the prelude emits it (`arrayPut`).",
     InitSuperFields Abc "r" "Initialize the fields of the derived class on the newly bound receiver in `a`.",
     ThrowSuperDelete Abc "" "Throw a ReferenceError on deletion of a super property.",
     YieldResult Abx "r T" "Suspend and pass the iterator result in `a` to the caller.",
