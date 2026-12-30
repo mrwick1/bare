@@ -10,7 +10,7 @@ bytes --> html (decode, tokenize, build the DOM) --> DOM tree
 DOM tree + style sheets --> css (select, cascade) --> computed style
 DOM tree + computed style --> layout --> boxes and text fragments
 fragments --> paint (display list, pixel buffer) --> pixels
-pixels --> window (Wayland) or PNG
+pixels --> window (Wayland, or Cocoa on a Mac) or PNG
 scripts --> vex (compile, run) <--> DOM and events through the host interface
 ```
 
@@ -29,7 +29,7 @@ scripts --> vex (compile, run) <--> DOM and events through the host interface
 | `net`, `tls`, `url`, `os` | Network, TLS with its own crypto, URL parsing, and the OS services (DNS, files, random numbers, trust roots, time zone, pages of memory). |
 | `html`, `css`, `layout`, `paint`, `image`, `unicode` | The rendering path. |
 | `vex`, `intl`, `tzdata` | The JavaScript engine, `Intl` data and formatting, and the time zone data in the binary. |
-| `window` | The Wayland window and its input. |
+| `window` | The window (Wayland, or Cocoa on a Mac) and its input. |
 | `drive`, `mcp` | `bare-drive`, the journey driver, and `bare-mcp`, the MCP server on top of it. See [agents.md](agents.md). |
 | `observe` | Opt-in JSONL observations of a process. It captures no page data on its own. |
 | `bench`, `stress` | Time and memory benchmarks, and load tests that run in separate processes. |

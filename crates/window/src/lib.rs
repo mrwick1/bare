@@ -5,8 +5,8 @@
 //! size, once after each new size, and once after each `Control::redraw` or `Waker::wake`. It never asks twice for the
 //! same change, and it asks at most once for each frame that the compositor shows.
 //!
-//! The only backend is Wayland (`wayland.rs`, with `wl_shm` buffers), built on Linux only. On another OS `none.rs` gives the
-//! same `Window` and `Waker`, and `Window::open` fails, so a headless program builds and runs there. A port to another OS adds a
+//! The backends are Wayland on Linux (`wayland.rs`, with `wl_shm` buffers) and Cocoa on a Mac with Apple silicon (`cocoa.rs`, with
+//! `IOSurface` buffers). On another OS `none.rs` gives the same `Window` and `Waker`, and `Window::open` fails, so a headless program builds and runs there. A port to another OS adds a
 //! module with the same `Window` and `Waker`, and nothing else changes. `redraw.rs` and `slots.rs` hold the rules that do not touch
 //! the OS (when to draw, which buffer to use), so a port keeps them.
 //!
@@ -38,13 +38,20 @@ mod redraw_scale_tests;
 pub mod slots;
 #[cfg(test)]
 mod clipboard_tests;
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod cocoa;
+pub mod mac;
+#[cfg(test)]
+mod mac_keys_tests;
+#[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
 mod none;
 #[cfg(target_os = "linux")]
 mod wayland;
 
 pub use input::{Cursor, Event, Mods};
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use cocoa::{Waker, Window};
+#[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
 pub use none::{Waker, Window};
 #[cfg(target_os = "linux")]
 pub use wayland::{Waker, Window};

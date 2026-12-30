@@ -1,11 +1,11 @@
-# The window: a small interface that shows a pixel buffer, and a Wayland backend for it.
+# The window: a small interface that shows a pixel buffer, with a Wayland and a Cocoa backend.
 [package]
 name = "bare-window"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-# Wayland is the Linux backend. On another OS the crate builds without it, and `Window::open` says that there is no backend yet.
+# Wayland is the Linux backend. The Mac has Cocoa. On another OS `Window::open` says that there is no backend yet.
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1.6", features = ["event"] }
 smithay-client-toolkit = { version = "0.21.1", default-features = false, features = ["xkbcommon"] }
@@ -14,3 +14,11 @@ smithay-client-toolkit = { version = "0.21.1", default-features = false, feature
 memmap2 = "0.9.12"
 wayland-protocols = { version = "0.32.13", features = ["server"] }
 wayland-server = "0.31.14"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+bare-os = { path = "../os" }
+
+# AppKit wants the main thread, and the test harness gives it to no test.
+[[test]]
+name = "cocoa_live"
+harness = false
