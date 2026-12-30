@@ -251,7 +251,7 @@ impl Realm {
     }
 
     /// Is `k` the name of an internal slot (`\0code`, a private name)?
-    fn is_hidden_key(&self, k: Str) -> bool {
+    pub(crate) fn is_hidden_key(&self, k: Str) -> bool {
         matches!(k.resolve().chars(), Some(Chars::One(b)) if b.first() == Some(&0)) || matches!(k.resolve().chars(), Some(Chars::Two(u)) if u.first() == Some(&0))
     }
 

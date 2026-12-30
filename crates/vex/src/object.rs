@@ -793,6 +793,11 @@ impl Obj {
         Some(slot)
     }
 
+    /// Is it an object of layout `Object`, with no elements?
+    pub(crate) fn is_object_layout(self) -> bool {
+        self.head().layout() == Layout::Object
+    }
+
     /// Delete the property `key`. False when the object has no such key. The slots of the property are cleared. In a small tree shape
     /// the later slots move down (`Removed::shifts`); an object that has fallen back into its inline slots drops its overflow record.
     pub fn remove(self, shapes: &mut Shapes, key: Str) -> bool {
