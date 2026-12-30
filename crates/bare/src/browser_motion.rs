@@ -104,6 +104,8 @@ struct State {
     /// The elements that have declarations of `motion_sample`, and the time of the last one.
     shown: Vec<NodeId>,
     sampled: f64,
+    /// The time that the script animations see: it stands still within a frame (`motion_time`).
+    time: f64,
     /// A script moved, stopped or dropped an animation since the last sample.
     stale: bool,
     /// The function of `shims/animation.js` that takes the number of an animation that ended.

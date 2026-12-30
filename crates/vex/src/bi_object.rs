@@ -186,6 +186,21 @@ impl Realm {
         Ok(None)
     }
 
+    /// `get_own_of` for a check by a script. The host keeps the lazy names of a prototype at the end of its chain, so a miss asks there too:
+    /// `hasOwnProperty.call(Element.prototype, 'animate')` finds the name before the first read of it.
+    fn get_own_asked(&mut self, v: Value, key: Key) -> R<Option<Own>> {
+        let own = self.get_own_of(v, key)?;
+        let Some(o) = Realm::obj(v).filter(|o| own.is_none() && self.api.hs.active && !o.is_kind(K_PROXY)) else { return Ok(own) };
+        let mut c = self.proto_of(o);
+        while let Some(x) = c.filter(|x| !x.is_kind(K_PROXY)) {
+            if x.has_flag(F_LAZYM) {
+                return if self.hs_lazy(x, Some(key))? { self.get_own_of(v, key) } else { Ok(None) };
+            }
+            c = self.proto_of(x);
+        }
+        Ok(None)
+    }
+
     /// The own string keys of an object in the order of the specification: array indexes ascending, then the names as they were added.
     /// `enumerable` leaves out the properties that are not enumerable (and `length` of an array).
     pub(crate) fn own_key_list(&mut self, o: Obj, enumerable: bool) -> Vec<Value> {
@@ -1221,7 +1236,7 @@ pub(crate) fn object_own_names(rt: &mut Realm, _this: Value, args: &[Value]) -> 
 pub(crate) fn object_own_descriptor(rt: &mut Realm, _this: Value, args: &[Value]) -> R<Value> {
     let v = to_obj(rt, arg(args, 0))?;
     let key = rt.key_of(arg(args, 1))?;
-    Ok(match rt.get_own_of(v, key)? {
+    Ok(match rt.get_own_asked(v, key)? {
         Some(p) => rt.from_own(p),
         None => Value::UNDEFINED,
     })
@@ -1297,7 +1312,7 @@ fn object_is_sealed(rt: &mut Realm, _this: Value, args: &[Value]) -> R<Value> {
 fn object_has_own(rt: &mut Realm, _this: Value, args: &[Value]) -> R<Value> {
     let v = to_obj(rt, arg(args, 0))?;
     let key = rt.key_of(arg(args, 1))?;
-    Ok(Value::bool(rt.get_own_of(v, key)?.is_some()))
+    Ok(Value::bool(rt.get_own_asked(v, key)?.is_some()))
 }
 
 fn object_from_entries(rt: &mut Realm, _this: Value, args: &[Value]) -> R<Value> {
@@ -1332,7 +1347,7 @@ fn this_object(rt: &mut Realm, this: Value) -> R<Value> {
 fn has_own(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
     let key = rt.key_of(arg(args, 0))?;
     let v = this_object(rt, this)?;
-    Ok(Value::bool(rt.get_own_of(v, key)?.is_some()))
+    Ok(Value::bool(rt.get_own_asked(v, key)?.is_some()))
 }
 
 fn property_is_enumerable(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {

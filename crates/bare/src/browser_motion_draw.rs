@@ -254,14 +254,16 @@ impl Live {
 }
 
 impl State {
-    fn shown_at(&self, now: f64) -> BTreeMap<u64, (NodeId, String)> {
+    /// `line`: the time of the script animations.
+    fn shown_at(&self, now: f64, line: f64) -> BTreeMap<u64, (NodeId, String)> {
         let mut ids: Vec<(&u64, &Live)> = self.live.iter().filter(|l| !l.1.tracks.is_empty()).collect();
         // The transitions come last, and the later animation wins.
         ids.sort_unstable_by_key(|(id, l)| (matches!(l.kind, Kind::Transition { .. }), matches!(l.kind, Kind::Script(_)), **id));
-        let over: Vec<(NodeId, &str)> = ids.iter().filter(|(_, l)| matches!(l.kind, Kind::Script(_)) && l.place(now).is_some()).flat_map(|(_, l)| l.tracks.iter().map(|t| (l.node, &*t.name))).collect();
+        let at = |l: &Live| if matches!(l.kind, Kind::Script(_)) { line } else { now };
+        let over: Vec<(NodeId, &str)> = ids.iter().filter(|(_, l)| matches!(l.kind, Kind::Script(_)) && l.place(line).is_some()).flat_map(|(_, l)| l.tracks.iter().map(|t| (l.node, &*t.name))).collect();
         let mut out: BTreeMap<u64, (NodeId, String)> = BTreeMap::new();
         for (_, l) in ids {
-            if let Some(t) = l.shows(now, &over) {
+            if let Some(t) = l.shows(at(l), &over) {
                 out.entry(l.node.index() as u64).or_insert_with(|| (l.node, String::new())).1.push_str(&t);
             }
         }
@@ -270,6 +272,25 @@ impl State {
 }
 
 impl<E: Eng> Dom<E> {
+    /// The time that a script animation and `document.timeline` see. As in a browser it does not move within a frame: two reads in one script
+    /// give the same value. On the virtual clock it is the time of the page, which moves by hand.
+    pub(super) fn motion_time(&self) -> f64 {
+        let now = self.now_ms();
+        if self.time_is_virtual() {
+            return now;
+        }
+        let mut s = self.motion.s.borrow_mut();
+        if !(0.0..FRAME_MS).contains(&(now - s.time)) {
+            s.time = now;
+        }
+        s.time
+    }
+
+    /// A frame, or the end of an animation: the time of the animations is `now`.
+    pub(crate) fn motion_time_is(&self, now: f64) {
+        self.motion.s.borrow_mut().time = now;
+    }
+
     /// Before a cascade: a page that changed shows its own values (`motion_seen` looks at them), any other page the values of now.
     pub(crate) fn motion_before(&self) {
         let none = |s: &State| s.live.is_empty() && s.shown.is_empty();
@@ -289,7 +310,7 @@ impl<E: Eng> Dom<E> {
 
     /// Give the document what the transitions and the animations show now. `force`: also when the last time was just now.
     pub(crate) fn motion_sample(&self, force: bool) {
-        let now = self.now_ms();
+        let (now, line) = (self.now_ms(), self.motion_time());
         let (new, old) = {
             let mut s = self.motion.s.borrow_mut();
             let due = force || s.stale || s.live.values().any(Live::moves) && !(0.0..FRAME_MS).contains(&(now - s.sampled));
@@ -298,7 +319,7 @@ impl<E: Eng> Dom<E> {
             }
             s.sampled = now;
             s.stale = false;
-            (s.shown_at(now), std::mem::take(&mut s.shown))
+            (s.shown_at(now, line), std::mem::take(&mut s.shown))
         };
         let mut doc = self.doc.borrow_mut();
         for n in old.into_iter().filter(|n| !new.contains_key(&(n.index() as u64))) {

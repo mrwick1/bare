@@ -56,7 +56,7 @@ fn exec(mode: &str, scale: usize) {
             run(&mut b, "for (var i = 0; i < I.length; i++) I[i].animate([{ opacity: 0 }, { opacity: 1 }], 400); 0");
             for look in 1..=10 {
                 b.advance_time(20.0, 100_000).unwrap();
-                is(&mut b, "o(I[0]) + ' ' + o(last)", &format!("{0} {0}", f64::from(look) * 0.05));
+                is(&mut b, "o(I[0]) + ' ' + o(last)", &format!("{0} {0}", f64::from(look * 5) / 100.0));
             }
         }
         "forwards" => {

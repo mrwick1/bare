@@ -74,7 +74,7 @@ impl Script {
 }
 
 /// `wa(op, ...)` of the shim. 0: make or change an entry, gives its number (0: too many). 1: drop one. 2: the time of the page. 3: the values of
-/// one now, as a list of names and values. 4: is this a timing function?
+/// one now, as a list of names and values. 4: is this a timing function? 5: its value at a progress.
 pub(crate) fn host<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let mut num = |i: usize| match a.get(i) {
         Some(v) if matches!(s.type_of(v), Type::Number) => s.to_number(v).unwrap_or(f64::NAN),
@@ -104,10 +104,10 @@ pub(crate) fn host<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: A
             d.motion_script_drop(id);
             Ok(s.undefined())
         }
-        2 => Ok(s.number(d.now_ms())),
+        2 => Ok(s.number(d.motion_time())),
         3 => {
             old::<E, _>(s, |it| d.cascade_now(it).map(|_| ()))?;
-            let now = d.now_ms();
+            let now = d.motion_time();
             let values = d.motion.s.borrow().live.get(&id).map(|l| l.values(now)).unwrap_or_default();
             let mut out = Vec::new();
             for (name, value) in values {
@@ -115,6 +115,11 @@ pub(crate) fn host<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: A
                 out.push(d.js_str_s(s, &value)?);
             }
             s.new_array(&out)
+        }
+        5 => {
+            let p = num(2);
+            let v = Ease::read(&d.arg_str_s(s, a, 1)?).map_or(p, |e| e.at(p));
+            Ok(s.number(v))
         }
         _ => {
             let ok = Ease::read(&d.arg_str_s(s, a, 1)?).is_some();
@@ -189,6 +194,7 @@ impl<E: Eng> Dom<E> {
 
     /// The time of the end came: the shim settles the promise, sends the event and gives the new time line.
     pub(super) fn motion_script_end(&self, it: &mut E::Vm, id: u64) -> R<E, ()> {
+        self.motion_time_is(self.now_ms());
         let f = {
             let mut s = self.motion.s.borrow_mut();
             if let Some(Live { kind: Kind::Script(l), .. }) = s.live.get_mut(&id) {

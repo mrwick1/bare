@@ -12,7 +12,7 @@
   'use strict';
   var P = Promise, A = new WeakMap(), F = new WeakMap(), live = new Map(), byTarget = new WeakMap(), order = 0, sweepAt = 256;
   // `new DOMException(...)` is not a constructor here, so the error inherits from the prototype.
-  var codes = { AbortError: 20, InvalidStateError: 11 };
+  var codes = { AbortError: 20, InvalidStateError: 11, SyntaxError: 12, NoModificationAllowedError: 7 };
   function err(msg, name) {
     var e = Object.create(DOMException.prototype);
     Object.defineProperties(e, { message: { value: msg, writable: true, configurable: true }, name: { value: name, writable: true, configurable: true }, code: { value: codes[name] || 0, configurable: true } });
@@ -23,6 +23,7 @@
     if (!s) throw new TypeError('Illegal invocation');
     return s;
   }
+  // It stands still within a frame.
   function now() { return wa(2); }
 
   // ---- keyframes
@@ -32,11 +33,18 @@
     if (p === 'cssOffset') return 'offset';
     return p.slice(0, 2) === '--' ? p : p.replace(/^(webkit|Webkit)(?=[A-Z])/, '-webkit').replace(/[A-Z]/g, function (c) { return '-' + c.toLowerCase(); });
   }
+  var style = document.documentElement.style, FIXED = /^(animation|transition)|^(contain|direction|textCombineUpright|textOrientation|unicodeBidi|willChange|writingMode|float|offset)$|-/;
+  // Can a keyframe have the property?
+  function known(p) { return p.slice(0, 2) === '--' || p === 'cssFloat' || p === 'cssOffset' || !FIXED.test(p) && p in style; }
   var MODES = ['auto', 'replace', 'add', 'accumulate'];
   function easing(v) {
     v = v === undefined ? 'linear' : String(v).trim();
     if (!wa(4, v)) throw new TypeError("'" + v + "' is not a valid value for easing");
-    return v;
+    if (v.slice(0, 4) !== 'step') return v;
+    var n = v === 'step-start' ? [0, 1, 'start'] : v === 'step-end' ? [0, 1] : /^steps\(\s*(\d+)\s*(?:,\s*([\w-]+)\s*)?\)$/.exec(v);
+    if (!n) return v;
+    var way = (n[2] || 'end').replace(/^jump-(?=start|end)/, '');
+    return 'steps(' + n[1] + (way === 'end' ? ')' : ', ' + way + ')');
   }
   function mode(v) {
     v = v === undefined ? 'auto' : String(v);
@@ -75,7 +83,7 @@
           if (o.offset < before) throw new TypeError("Failed to execute 'animate' on 'Element': Offsets must be monotonically non-decreasing.");
           before = o.offset;
         }
-        for (var p in f) if (p !== 'offset' && p !== 'easing' && p !== 'composite') o.v[p] = String(f[p]);
+        for (var p in f) if (known(p)) o.v[p] = String(f[p]);
         out.push(o);
       }
       spread(out);
@@ -83,7 +91,7 @@
     }
     var list = function (v) { return v !== null && typeof v === 'object' && typeof v[Symbol.iterator] === 'function' ? Array.from(v) : [v]; };
     for (var name in k) {
-      if (name === 'offset' || name === 'easing' || name === 'composite') continue;
+      if (!known(name)) continue;
       var one = list(k[name]).map(function (v) { var x = { offset: null, easing: 'linear', composite: 'auto', v: {} }; x.v[name] = String(v); return x; });
       spread(one);
       one.forEach(function (x) {
@@ -177,6 +185,7 @@
           if (p === 0 && !before && at === all && t.iterations) p = 1;
           round = p === 1 ? Math.floor(o) - 1 : Math.floor(o);
           if ((t.direction.slice(-7) === 'reverse') !== (t.direction.slice(0, 9) === 'alternate' && round % 2 === 1)) p = 1 - p;
+          p = wa(5, t.easing, p);
         }
       }
       return Object.assign(t, { activeDuration: all, endTime: end, localTime: x, progress: p, currentIteration: round });
@@ -193,19 +202,28 @@
       if (target !== null && !(target instanceof Element)) throw new TypeError("Failed to construct 'KeyframeEffect': parameter 1 is not of type 'Element'.");
       var o = typeof options === 'number' ? { duration: options } : options || {};
       var c = o.composite === undefined ? 'replace' : mode(o.composite);
-      F.set(this, { target: target, pseudo: o.pseudoElement == null ? null : String(o.pseudoElement), composite: c, frames: frames(k), t: timing({ delay: 0, endDelay: 0, fill: 'auto', iterationStart: 0, iterations: 1, duration: 'auto', direction: 'normal', easing: 'linear' }, o), anim: null });
+      F.set(this, { target: target, pseudo: pseudo(o.pseudoElement), composite: c, frames: frames(k), t: timing({ delay: 0, endDelay: 0, fill: 'auto', iterationStart: 0, iterations: 1, duration: 'auto', direction: 'normal', easing: 'linear' }, o), anim: null });
     }
     get target() { return of(F, this).target; }
     set target(v) { change(this, function (e) { e.target = v; }); }
     get pseudoElement() { return of(F, this).pseudo; }
-    set pseudoElement(v) { change(this, function (e) { e.pseudo = v == null ? null : String(v); }); }
+    set pseudoElement(v) {
+      v = pseudo(v);
+      change(this, function (e) { e.pseudo = v; });
+    }
     get composite() { return of(F, this).composite; }
-    set composite(v) { change(this, function (e) { e.composite = mode(v); }); }
+    set composite(v) { v = mode(v); change(this, function (e) { e.composite = v; }); }
     getKeyframes() { return of(F, this).frames.map(function (k) { return Object.assign({ offset: k.offset, computedOffset: k.at, easing: k.easing, composite: k.composite }, k.v); }); }
     setKeyframes(k) {
       var l = frames(k);
       change(this, function (e) { e.frames = l; });
     }
+  }
+  var PSEUDO = /^(::?(before|after|first-line|first-letter)|::(marker|backdrop|placeholder|selection|file-selector-button|cue|details-content|target-text|grammar-error|spelling-error|view-transition|scroll-marker|scroll-marker-group|(part|highlight|slotted|scroll-button|picker|view-transition-(group|image-pair|old|new))\(.+\)))$/;
+  function pseudo(v) {
+    if (v == null) return null;
+    if (!PSEUDO.test(v = String(v))) throw err("'" + v + "' is not a valid pseudo-element.", 'SyntaxError');
+    return v.replace(/^:(?!:)/, '::');
   }
   function change(effect, f) {
     var e = of(F, effect), s = e.anim && A.get(e.anim);
@@ -232,7 +250,8 @@
     P.resolve().then(function () { a.dispatchEvent(new AnimationPlaybackEvent(type, { currentTime: time, timelineTime: now() })); });
   }
   // "Update an animation's finished state", then give the host the new time line.
-  function update(a, s, seek) {
+  // `quiet`: the caller looks for the ones that are replaced.
+  function update(a, s, seek, quiet) {
     var end = endOf(s), t = s.start === null ? null : seek && s.hold !== null ? s.hold : (now() - s.start) * s.rate;
     if (t !== null) {
       if (s.rate > 0 && t >= end) s.hold = seek ? t : end;
@@ -251,25 +270,27 @@
       }
     } else if (s.settled) fresh(s);
     sync(a, s, is);
-    if (is === 'finished' && s.id) replace(a);
+    // Not at once: the script can still move it.
+    if (is === 'finished' && s.on && !quiet && byTarget.get(s.on).length > 1) P.resolve(s.on).then(replace);
   }
   function drop(a, s) {
     if (s.id) {
       wa(1, s.id);
       live.delete(s.id);
-      var l = byTarget.get(s.on), i = l.indexOf(a);
-      if (i >= 0) l.splice(i, 1);
-      if (!l.length) byTarget.delete(s.on);
+      var l = byTarget.get(s.on);
+      if (l) l.splice(l.indexOf(a), 1);
+      if (l && !l.length) byTarget.delete(s.on);
     }
     s.id = 0;
+    s.on = null;
   }
   function sync(a, s, is) {
     var e = s.effect && F.get(s.effect), t = e && e.t;
     var both = t && t.fill === 'both', shows = is === 'running' || is === 'paused' || is === 'finished' && t && (both || t.fill === (s.rate < 0 ? 'backwards' : 'forwards'));
-    if (!e || !e.target || !shows || s.gone) return drop(a, s);
+    if (!e || !shows || s.gone) return drop(a, s);
     var flags = WAYS.indexOf(t.direction) | (both || t.fill === 'backwards' ? 4 : 0) | (both || t.fill === 'forwards' ? 8 : 0);
     // An animation that ended holds its last time.
-    var id = wa(0, s.id, e.target, s.id ? undefined : e.pseudo ? '' : steps(e), s.hold === null ? s.start : NaN, s.hold === null ? NaN : s.hold, s.rate, t.delay, t.endDelay, dur(t), t.iterations, t.iterationStart, flags, t.easing);
+    var id = wa(0, s.id, e.target || document.documentElement, s.id ? undefined : e.pseudo || !e.target ? '' : steps(e), s.hold === null ? s.start : NaN, s.hold === null ? NaN : s.hold, s.rate, t.delay, t.endDelay, dur(t), t.iterations, t.iterationStart, flags, t.easing);
     if (s.id) return;
     // Too many live: it ends at once.
     if (!id) return void P.resolve().then(function () { if (state(s) === 'running' && isFinite(endOf(s))) a.finish(); });
@@ -277,14 +298,14 @@
     s.on = e.target;
     live.set(id, a);
     var l = byTarget.get(e.target);
-    if (l) l.push(a); else byTarget.set(e.target, [a]);
+    if (l) l.push(a); else if (e.target) byTarget.set(e.target, [a]);
     if (live.size > sweepAt) sweep();
   }
   // Endless animations of elements that left the document: nothing else would let them go.
   function sweep() {
     live.forEach(function (a) {
       var s = A.get(a);
-      if (!s.on.isConnected && (s.start === null || endOf(s) === Infinity)) drop(a, s);
+      if (!(s.on && s.on.isConnected) && (s.start === null || endOf(s) === Infinity)) drop(a, s);
     });
     sweepAt = Math.max(256, live.size * 2);
   }
@@ -294,12 +315,12 @@
     return out;
   }
   // "Remove replaced animations": the ones that ended before and show nothing under the later ones.
-  function replace(last) {
-    var l = byTarget.get(A.get(last).on);
-    if (l.length < 2) return;
-    var ended = l.filter(function (a) { return state(A.get(a)) === 'finished'; }).sort(byOrder), over = new Set();
+  function replace(target) {
+    var l = byTarget.get(target);
+    if (!l || l.length < 2) return;
+    var ended = l.filter(function (a) { return state(A.get(a)) === 'finished'; }).sort(byOrder), seen = {};
     for (var i = ended.length - 1; i >= 0; i--) {
-      var a = ended[i], s = A.get(a), mine = names(a), hidden = i < ended.length - 1 && !s.keep;
+      var a = ended[i], s = A.get(a), mine = names(a), key = F.get(s.effect).pseudo || '', over = seen[key] || (seen[key] = new Set()), hidden = i < ended.length - 1 && !s.keep;
       mine.forEach(function (p) { if (!over.has(p)) hidden = false; });
       if (hidden) {
         s.gone = true;
@@ -341,6 +362,10 @@
     set timeline(v) { of(A, this).line = v; }
     get id() { return of(A, this).name; }
     set id(v) { of(A, this).name = String(v); }
+    get overallProgress() {
+      var s = of(A, this), t = cur(s), end = endOf(s);
+      return t === null ? null : end ? Math.min(Math.max(t / end, 0), 1) : t < 0 ? 0 : 1;
+    }
     get playState() { return state(of(A, this)); }
     get pending() { of(A, this); return false; }
     get replaceState() { var s = of(A, this); return s.gone ? 'removed' : s.keep ? 'persisted' : 'active'; }
@@ -487,21 +512,28 @@
   }
   method(Element.prototype, 'getAnimations', function getAnimations(o) {
     var me = this;
-    if (o && o.subtree) return list(Array.from(live.values()).filter(function (a) { return me.contains(A.get(a).on); }));
-    return list(byTarget.get(me) || []);
+    if (o && o.subtree) return list(Array.from(live.values()).filter(function (a) { return A.get(a).on && me.contains(A.get(a).on); }));
+    return list((byTarget.get(me) || []).filter(function (a) { return !F.get(A.get(a).effect).pseudo; }));
   });
-  method(Document.prototype, 'getAnimations', function getAnimations() {
-    return list(Array.from(live.values()).filter(function (a) { return A.get(a).on.isConnected; }));
+  [Document, ShadowRoot].forEach(function (c) {
+    method(c.prototype, 'getAnimations', function getAnimations() {
+      var me = this;
+      return list(Array.from(live.values()).filter(function (a) { return A.get(a).on && A.get(a).on.getRootNode() === me; }));
+    });
   });
 
-  // The host calls it: the animation `id` came to its end.
+  // The host calls it: the animation `id` came to its end. All the ones of the element that end now do so before the page hears of one.
   return function (id) {
-    var a = live.get(id), s = a && A.get(a);
-    if (!s || s.start === null || s.hold !== null) return;
-    // The time of the task can miss the end by a rounding error.
-    var end = s.rate > 0 ? endOf(s) : 0;
-    if (Math.abs(cur(s) - end) < 0.01) s.start = now() - end / s.rate;
-    if (Math.abs(cur(s) - end) < 0.01) s.hold = end;
-    update(a, s, s.hold !== null);
+    var a = live.get(id), on = a && A.get(a).on;
+    if (!a) return;
+    (on ? byTarget.get(on).slice() : [a]).forEach(function (a) {
+      var s = A.get(a), end = s.rate > 0 ? endOf(s) : 0;
+      if (s.start === null || s.hold !== null || !s.rate) return;
+      // The time of the task can miss the end by a rounding error.
+      var near = Math.abs(cur(s) - end) < 0.01;
+      if (near) s.hold = end;
+      if (near || state(s) === 'finished') update(a, s, near, true);
+    });
+    if (on) replace(on);
   };
 })

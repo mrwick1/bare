@@ -218,3 +218,29 @@ fn many_starts_and_a_removed_element() {
     run(&mut b, 50.0);
     assert_eq!(js(&mut b, "getComputedStyle(document.querySelector('i')).opacity + ' ' + document.getAnimations().length"), "0.5 10");
 }
+
+/// A library asks for the own property before it reads the name (Motion does).
+#[test]
+fn a_check_of_the_own_property_finds_the_lazy_name() {
+    let mut b = page("");
+    assert_eq!(js(&mut b, "[Object.hasOwnProperty.call(Element.prototype, 'animate'), Object.hasOwn(Element.prototype, 'nope'), typeof Object.getOwnPropertyDescriptor(Element.prototype, 'ariaBusy'), d.hasOwnProperty('ariaLabel')].join()"), "true,false,object,false");
+}
+
+#[test]
+fn the_time_stands_still_in_a_frame() {
+    let html = "<!doctype html><body><div id=d></div></body>";
+    let mut b = Browser::new(tree::parse(html), BrowserLimits::default(), EvalLimits { max_steps: 500_000_000, ..Default::default() }, HeapLimits::default()).expect("browser");
+    assert_eq!(js(&mut b, "var a = document.getElementById('d').animate({ width: ['0px', '9000px'] }, 9000), t = document.timeline.currentTime, p = performance.now(); while (performance.now() - p < 2); [document.timeline.currentTime === t, a.startTime === t].join()"), "true,true");
+}
+
+#[test]
+fn an_effect_with_no_element_has_a_time_and_a_pseudo_element_is_checked() {
+    let mut b = page("");
+    js(&mut b, "new KeyframeEffect(null, null, 9); var a = new Animation(new KeyframeEffect(null, { width: '5px' }, 100)); a.onfinish = function () { log.push('end') }; a.play(); 0");
+    run(&mut b, 99.0);
+    assert_eq!(js(&mut b, "log.length"), "0");
+    run(&mut b, 1.0);
+    assert_eq!(js(&mut b, "log.join() + document.getAnimations().length"), "end0");
+    assert_eq!(throws(&mut b, "d.animate(null, { pseudoElement: 'before' })"), "SyntaxError");
+    assert_eq!(js(&mut b, "d.animate(null, { duration: 9, pseudoElement: ':before' }).effect.pseudoElement + d.getAnimations().length"), "::before0");
+}

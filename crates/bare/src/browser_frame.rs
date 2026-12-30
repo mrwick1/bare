@@ -108,7 +108,9 @@ impl<E: Eng> Dom<E> {
 
     /// The rendering step: callbacks, then the observers, in the order of the standard (see the header).
     pub(crate) fn frame_run(&self, it: &mut E::Vm) -> R<E, ()> {
-        let ts = E::num(self.now_ms());
+        let now = self.now_ms();
+        self.motion_time_is(now);
+        let ts = E::num(now);
         // Handles below `upto` were queued before this frame.
         let upto = self.frame.next.get();
         loop {
