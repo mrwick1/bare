@@ -47,28 +47,92 @@ pub(crate) fn level_size(s: (u32, u32), d: (u32, u32)) -> (u32, u32) {
     (up(s.0, n), up(s.1, n))
 }
 
-/// Half the size, rounded down. An even side takes 2 pixels for one, an odd side 3 (the middle one twice).
-fn halve(src: &[u32], (w, h): (usize, usize), pre: impl Fn(u32) -> u32) -> Vec<u32> {
-    let taps = |side: usize| match side {
-        1 => (1, 1, 0),
-        s if s % 2 == 0 => (2, 1, 1),
-        _ => (3, 2, 2),
-    };
-    let ((nx, mx, bx), (ny, my, by)) = (taps(w), taps(h));
-    let (dw, dh) = ((w / 2).max(1), (h / 2).max(1));
-    let mut out = Vec::with_capacity(dw * dh);
-    for y in 0..dh {
-        let rows = &src[2 * y * w..(2 * y + ny) * w];
-        for x in 0..dw {
-            let mut sum = 0;
-            for (j, row) in rows.chunks_exact(w).enumerate() {
-                let part: u64 = row[2 * x..2 * x + nx].iter().enumerate().map(|(i, &p)| wide(pre(p)) * if i == 1 { mx } else { 1 }).sum();
-                sum += part * if j == 1 { my } else { 1 };
+/// Makes a picture of half the size, rounded down, from the rows of a picture. An even side takes 2 pixels for one, an odd side 3 (the middle one
+/// twice). The result is premultiplied.
+pub(crate) struct Halver {
+    size: (usize, usize),
+    /// The rows that came.
+    y: usize,
+    /// The sums for the next row: the channels at the bits 0 and 16 of a pixel, and those at 8 and 24.
+    sums: Vec<[u32; 2]>,
+    line: Vec<u32>,
+    pub out: Vec<u32>,
+}
+
+impl Halver {
+    pub fn new((w, h): (usize, usize)) -> Halver {
+        let half = |side: usize| (side / 2).max(1);
+        Halver { size: (w, h), y: 0, sums: vec![[0; 2]; half(w)], line: Vec::new(), out: Vec::with_capacity(half(w) * half(h)) }
+    }
+
+    /// The next row of the picture, from the top.
+    pub fn row(&mut self, src: &[u32], pre: impl Fn(u32) -> u32) {
+        if src.iter().fold(!0, |all, p| all & p) >> 24 == 255 {
+            return self.next(src);
+        }
+        let mut line = std::mem::take(&mut self.line);
+        line.clear();
+        line.extend(src.iter().map(|&p| pre(p)));
+        self.next(&line);
+        self.line = line;
+    }
+
+    fn next(&mut self, src: &[u32]) {
+        let (y, h) = (self.y, self.size.1);
+        self.y += 1;
+        if h == 1 || h % 2 == 0 {
+            self.add(src, 0);
+            if y % 2 == 1 || h == 1 {
+                self.flush();
             }
-            out.push(narrow(sum >> (bx + by) & LANES));
+        } else if y % 2 == 1 {
+            self.add(src, 1);
+        } else {
+            // The last of three rows, and the first of the next three.
+            if y > 0 {
+                self.add(src, 0);
+                self.flush();
+            }
+            if y + 1 < h {
+                self.add(src, 0);
+            }
         }
     }
-    out
+
+    /// Add `src`, `1 << times` times.
+    #[inline(always)]
+    fn add(&mut self, src: &[u32], times: u32) {
+        const LOW: u32 = 0x00ff_00ff;
+        let two = |p: u32| [p & LOW, p >> 8 & LOW];
+        if self.size.0 == 1 {
+            let p = two(src[0]);
+            self.sums[0] = [self.sums[0][0] + (p[0] << times), self.sums[0][1] + (p[1] << times)];
+        } else if self.size.0 % 2 == 0 {
+            for (s, p) in self.sums.iter_mut().zip(src.as_chunks::<2>().0) {
+                let (a, b) = (two(p[0]), two(p[1]));
+                *s = [s[0] + ((a[0] + b[0]) << times), s[1] + ((a[1] + b[1]) << times)];
+            }
+        } else {
+            for ((s, p), &c) in self.sums.iter_mut().zip(src.as_chunks::<2>().0).zip(src[2..].iter().step_by(2)) {
+                let (a, b, c) = (two(p[0]), two(p[1]), two(c));
+                *s = [s[0] + ((a[0] + 2 * b[0] + c[0]) << times), s[1] + ((a[1] + 2 * b[1] + c[1]) << times)];
+            }
+        }
+    }
+
+    fn flush(&mut self) {
+        let bits = |side: usize| if side == 1 { 0 } else { 1 + side as u32 % 2 };
+        let by = bits(self.size.0) + bits(self.size.1);
+        self.out.extend(self.sums.iter().map(|s| s[0] >> by & 0x00ff_00ff | (s[1] >> by & 0x00ff_00ff) << 8));
+        self.sums.fill([0; 2]);
+    }
+}
+
+/// Half the size of `src`, as `Halver` makes it.
+fn halve(src: &[u32], size: (usize, usize), pre: impl Fn(u32) -> u32 + Copy) -> Vec<u32> {
+    let mut h = Halver::new(size);
+    src.chunks_exact(size.0).for_each(|row| h.row(row, pre));
+    h.out
 }
 
 /// Where the pixels of one axis of the place come from: the two pixels of the picture, and how many 1/16 parts the second one gives.
@@ -197,31 +261,52 @@ pub(crate) fn halved(src: &[u32], s: (u32, u32), n: u32) -> (Vec<u32>, (u32, u32
     (px, size)
 }
 
-/// The picture `src` of `s` pixels at `d` pixels, premultiplied.
-pub(crate) fn resize(src: &[u32], s: (u32, u32), d: (u32, u32)) -> Vec<u32> {
+/// How many times Skia halves a picture of `s` for a place of `d` pixels: its level for the size that Chrome wants.
+fn steps(s: (u32, u32), d: (u32, u32)) -> u32 {
     let n = level(s, d);
     if n == 0 {
+        return 0;
+    }
+    let k = (f64::from(up(s.0, n)) / f64::from(s.0) * f64::from(up(s.1, n)) / f64::from(s.1)).sqrt();
+    (-k.log2()).max(0.5).floor() as u32
+}
+
+/// `resize` for a picture that `rows` gives row by row, so it is never in memory as a whole. `None`: the picture is not halved, or the rows did not all come.
+pub(crate) fn resize_rows(s: (u32, u32), d: (u32, u32), rows: impl FnOnce(&mut dyn FnMut(&[u32])) -> bool) -> Option<Vec<u32>> {
+    let steps = steps(s, d);
+    if steps == 0 {
+        return None;
+    }
+    let mut h = Halver::new((s.0 as usize, s.1 as usize));
+    rows(&mut |row| h.row(row, pre)).then(|| from_half(h.out, steps, s, d))
+}
+
+/// The picture `src` of `s` pixels at `d` pixels, premultiplied.
+pub(crate) fn resize(src: &[u32], s: (u32, u32), d: (u32, u32)) -> Vec<u32> {
+    if level(s, d) == 0 {
         return stretch(src, s, d, pre);
     }
-    let want = (up(s.0, n), up(s.1, n));
-    // The level of Skia for that size.
-    let k = (f64::from(want.0) / f64::from(s.0) * f64::from(want.1) / f64::from(s.1)).sqrt();
-    let steps = (-k.log2()).max(0.5).floor() as u32;
-    let mut size = s;
-    let mut px: Option<Vec<u32>> = None;
-    for _ in 0..steps {
-        let from = (size.0 as usize, size.1 as usize);
-        px = Some(match &px {
-            None => halve(src, from, pre),
-            Some(p) => halve(p, from, |p| p),
-        });
-        size = ((size.0 / 2).max(1), (size.1 / 2).max(1));
-    }
-    let px = match px {
+    match steps(s, d) {
         // Skia draws a picture into its new size through another path (`SkPixmap::scalePixels` with `kSrc`).
-        None => stretch_clear(&src.iter().map(|&p| pre(p)).collect::<Vec<_>>(), size, want),
-        Some(p) if size == want => p,
-        Some(p) => stretch_clear(&p, size, want),
-    };
+        0 => place(stretch_clear(&src.iter().map(|&p| pre(p)).collect::<Vec<_>>(), s, level_size(s, d)), s, d),
+        n => from_half(halve(src, (s.0 as usize, s.1 as usize), pre), n, s, d),
+    }
+}
+
+/// The rest of `resize`, from the picture that was halved once of `steps` times.
+fn from_half(mut px: Vec<u32>, steps: u32, s: (u32, u32), d: (u32, u32)) -> Vec<u32> {
+    let half = |s: (u32, u32)| ((s.0 / 2).max(1), (s.1 / 2).max(1));
+    let mut size = half(s);
+    for _ in 1..steps {
+        px = halve(&px, (size.0 as usize, size.1 as usize), |p| p);
+        size = half(size);
+    }
+    let want = level_size(s, d);
+    place(if size == want { px } else { stretch_clear(&px, size, want) }, s, d)
+}
+
+/// `px`, the picture of `s` pixels at its level, at `d` pixels.
+fn place(px: Vec<u32>, s: (u32, u32), d: (u32, u32)) -> Vec<u32> {
+    let want = level_size(s, d);
     if want == d { px } else { stretch(&px, want, d, |p| p) }
 }
