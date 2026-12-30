@@ -178,7 +178,7 @@ const _: () = {
     assert!(K_LAST << KIND_SHIFT <= F_KIND);
 };
 /// `Elements` header flag: the record is sparse.
-const F_SPARSE: u32 = 1;
+pub(crate) const F_SPARSE: u32 = 1;
 /// `Slots` header flag: the record holds a suspended frame and may contain for-in shape roots.
 pub(crate) const F_SAVED_REGS: u32 = 1;
 /// A write at an index this far above the capacity of a dense record makes it sparse.

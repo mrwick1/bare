@@ -62,6 +62,9 @@ mod data_lit;
 pub mod interp_rt;
 #[allow(unsafe_code)]
 pub mod interp;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[allow(unsafe_code)]
+pub mod jit;
 #[allow(unsafe_code)]
 pub mod api;
 #[allow(unsafe_code)]
