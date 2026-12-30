@@ -2283,7 +2283,7 @@ impl Vm {
                         }
                         gate!();
                         let (recv, key) = (r!(b!()), if opv == Op::GetElemI { key } else { r!(c!()) });
-                        if let Some(v) = tri!(realm.typed_element(recv, key)) {
+                        if let Some(v) = tri!(realm.quick_element(recv, key)) {
                             r!(a!()) = v;
                             pc = next;
                             continue;
