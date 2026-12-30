@@ -12,7 +12,7 @@ Another design: lay out again only the text that uses the new font. It needs a l
 
 ## Numbers
 
-Open the page and take a picture. Machine: archMachine (Ryzen 9 5900HX), shared with other builds. 3 runs of each. Base: 87fcf16df. M is a million instructions.
+Open the page and take a picture. Machine: archMachine (Ryzen 9 5900HX), shared with other builds. 3 runs of each. Before: main b998cc3c8. M is a million instructions.
 
 | Page | Before (M) | After (M) |
 | --- | --- | --- |
