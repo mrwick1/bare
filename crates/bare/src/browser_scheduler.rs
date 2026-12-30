@@ -397,6 +397,11 @@ impl<E: Eng> Dom<E> {
         }
     }
 
+    /// Does the time move only by hand?
+    pub(crate) fn time_is_virtual(&self) -> bool {
+        bare_net::vclock::on() || self.sched.borrow().virtual_now.is_some()
+    }
+
     /// Milliseconds since the time origin, on the clock in use.
     pub(crate) fn now_ms(&self) -> f64 {
         if bare_net::vclock::on() {
