@@ -28,19 +28,20 @@ fn a_copy_has_the_values_and_the_order_of_the_steps() {
 
 #[test]
 fn random_objects_of_each_size_copy_the_same() {
-    check("
+    let n = if cfg!(miri) { 40 } else { 6000 };
+    check(&"
         var seed = 3, bad = [], r;
         function rnd(n) { seed = (seed * 1103515245 + 12345) % 2147483648; return Math.floor(seed / 65536) % n }
         function make(n, from) { var o = rnd(3) ? {} : Object.create(null); for (var i = 0; i < n; i++) o['k' + (from + i)] = rnd(1000); return o }
         function steps(a, b) { for (var k in b) Object.defineProperty(a, k, { value: b[k], writable: true, enumerable: true, configurable: true }); return a }
-        for (var i = 0; i < 6000; i++) {
+        for (var i = 0; i < COUNT; i++) {
             var n = i % 37 == 0 ? 126 + rnd(8) : rnd(i % 2 ? 6 : 24), a = make(n, rnd(3)), b = make(rnd(9), rnd(12)), want = JSON.stringify(steps(steps({}, a), b));
             if (JSON.stringify({ ...a, ...b }) != want) bad.push('spread' + i);
             if (JSON.stringify(Object.assign({}, a, b)) != want) bad.push('assign' + i);
             if (rnd(2)) { delete a['k' + rnd(5)]; want = JSON.stringify(steps({}, a)); if (JSON.stringify({ ...a }) != want) bad.push('deleted' + i) }
             var c = { ...a }; c.more = 1; c.k0 = 2; if ('more' in a) bad.push('shared' + i);
         }
-        r = bad.slice(0, 5).join() || 'ok'", "ok");
+        r = bad.slice(0, 5).join() || 'ok'".replace("COUNT", &n.to_string()), "ok");
 }
 
 #[test]
