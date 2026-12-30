@@ -75,7 +75,7 @@ fn set_default_value<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>,
 
 fn text_length<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let n = this_el(d, s, this)?;
-    let len = d.with_input_value(n, |v| v.encode_utf16().count()).unwrap_or(0);
+    let len = d.with_input_value(n, bare_html::units::utf16_len).unwrap_or(0);
     Ok(s.number(len as f64))
 }
 

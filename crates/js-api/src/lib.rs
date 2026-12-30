@@ -119,7 +119,9 @@
 pub mod clone;
 #[cfg(feature = "suite")]
 pub mod suite;
+mod text;
 pub use clone::{CloneHost, CloneIn, CloneLimits, CloneOpts, Cloned, Moved, Refused};
+pub use text::{latin1_text, latin1_units, utf16_text, utf16_units};
 
 use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
@@ -408,15 +410,8 @@ impl Str<'_> {
     /// The text, with U+FFFD for each lone surrogate.
     pub fn to_string_lossy(&self) -> String {
         match self {
-            Str::Latin1(b) => b.iter().map(|&c| c as char).collect(),
-            Str::Utf16(u) => {
-                // An explicit loop with the room set at the start: `from_utf16_lossy` starts with half the room and grows.
-                let mut out = String::with_capacity(u.len().max(8));
-                for r in char::decode_utf16(u.iter().copied()) {
-                    out.push(r.unwrap_or('\u{FFFD}'));
-                }
-                out
-            }
+            Str::Latin1(b) => latin1_text(b),
+            Str::Utf16(u) => utf16_text(u).unwrap_or_else(|| String::from_utf16_lossy(u)),
         }
     }
 }

@@ -98,7 +98,7 @@ pub(crate) struct Sel {
 fn utf16_len(s: &str) -> u32 {
     #[cfg(test)]
     SCANS.with(|c| c.set(c.get() + 1));
-    s.encode_utf16().count().min(u32::MAX as usize) as u32
+    bare_html::units::utf16_len(s).min(u32::MAX as usize) as u32
 }
 
 #[cfg(test)]
@@ -484,10 +484,8 @@ fn set_range_text<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a:
     let (start, end) = (start.min(len), end.min(len));
     let value = d.input_value_of(n).unwrap_or_default();
     s.charge(((value.len() + rep.len()) / 256) as u64)?;
-    let mut units: Vec<u16> = value.encode_utf16().collect();
-    let new_len = rep.encode_utf16().count() as u32;
-    units.splice(start as usize..end as usize, rep.encode_utf16());
-    let text = String::from_utf16_lossy(&units);
+    let new_len = bare_html::units::utf16_len(&rep) as u32;
+    let text = bare_html::units::splice(&value, start as usize, end as usize, &rep);
     let text = if area { crate::browser_textarea::api_value(&text).into_owned() } else { crate::browser_controls::sanitize(input_kind(&d.doc.borrow(), n), false, &text).into_owned() };
     // HTML: the selection in "preserve" mode moves with the text that is replaced.
     let delta = new_len as i64 - (end - start) as i64;

@@ -522,8 +522,10 @@ impl Str {
         if s.is_ascii() {
             return Str::new(heap, Chars::One(s.as_bytes()));
         }
-        let u: Vec<u16> = s.encode_utf16().collect();
-        Str::new(heap, Chars::Two(&u))
+        match bare_js_api::latin1_units(s) {
+            Some(b) => Str::new(heap, Chars::One(&b)),
+            None => Str::new(heap, Chars::Two(&bare_js_api::utf16_units(s))),
+        }
     }
 
     /// `a + b`. The result is a copy when it is shorter than [`ROPE_MIN`], and a rope node otherwise.

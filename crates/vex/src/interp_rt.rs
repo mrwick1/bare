@@ -1204,8 +1204,8 @@ impl Realm {
     /// The text of a string. A rope is read in place.
     pub fn text(&self, s: Str) -> String {
         match s.resolve().chars() {
-            Some(Chars::One(b)) => b.iter().map(|&c| c as char).collect(),
-            Some(Chars::Two(u)) => String::from_utf16_lossy(u),
+            Some(Chars::One(b)) => bare_js_api::latin1_text(b),
+            Some(Chars::Two(u)) => bare_js_api::utf16_text(u).unwrap_or_else(|| String::from_utf16_lossy(u)),
             // A rope that is not flattened: read its leaves left to right. The heap does not change.
             None => {
                 let mut units: Vec<u16> = Vec::with_capacity(s.len());

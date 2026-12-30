@@ -168,15 +168,12 @@ impl<E: Eng> State<E> {
 // ------------------------------------------------------------ the tree
 
 pub(crate) fn utf16_len(s: &str) -> u32 {
-    s.encode_utf16().count().min(u32::MAX as usize) as u32
+    bare_html::units::utf16_len(s).min(u32::MAX as usize) as u32
 }
 
 /// `s[from..to]` in UTF-16 units, clamped.
 fn slice16(s: &str, from: u32, to: u32) -> String {
-    let u: Vec<u16> = s.encode_utf16().collect();
-    let to = (to as usize).min(u.len());
-    let from = (from as usize).min(to);
-    String::from_utf16_lossy(&u[from..to])
+    bare_html::units::slice(s, from as usize, to as usize).into_owned()
 }
 
 /// The length of a node: its data in a Text or a Comment, else its children.
