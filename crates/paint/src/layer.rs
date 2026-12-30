@@ -13,7 +13,7 @@
 
 use crate::canvas::{Canvas, IRect, lay, premul};
 use crate::gradient::Nest;
-use crate::resize::{Axis, level, pre, resize};
+use crate::resize::{Axis, level, pre, resize, resize_rows};
 use crate::smooth::scale;
 use bare_css::cascade::Pictures;
 use bare_css::values::{Keyword, Length, Property, Value};
@@ -207,6 +207,13 @@ impl Scaled {
             return Some(px);
         }
         self.room(w as usize * h as usize).then(|| {
+            // A picture that is drawn at one size only needs no whole decode. The box of the others changes, and they keep their pixels (`make`).
+            if !bitmap.2.is_ready()
+                && !self.map.keys().any(|k| k.0 == key.0)
+                && let Some(px) = resize_rows((bitmap.0, bitmap.1), (w, h), |each| bitmap.2.rows(each))
+            {
+                return self.make(key, bitmap, false, |_| px.into());
+            }
             let small = small(bitmap, (w, h));
             self.make(key, bitmap, small.is_none() && !bitmap.2.is_vector(), |src| smooth(bitmap, small, src, (w, h), room))
         })

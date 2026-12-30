@@ -26,7 +26,7 @@ fn the_header_gives_the_size_of_each_format() {
 #[test]
 fn the_header_is_enough_for_the_size() {
     // The size does not need the end of the file: the pixel data can be cut.
-    let cut = &PNG[..PNG.len() - 20];
+    let cut = &PNG[..PNG.len() - 30];
     assert_eq!(size(cut), Ok((20, 10)));
     assert_eq!(decode(cut).err(), Some(Error::Corrupt));
 }

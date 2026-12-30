@@ -259,7 +259,7 @@ fn a_broken_file_and_an_animated_gif_are_what_they_were() {
     big(|| {
         let good = png_of(100, 80, [0, 0, 255]);
         let files = vec![
-            ("cut.png".to_string(), good[..good.len() - 20].to_vec()),
+            ("cut.png".to_string(), good[..good.len() - 40].to_vec()),
             ("anim.gif".to_string(), fixture("animated.gif")),
         ];
         let mut p = open("lazy-broken", &files, "<body style='margin:0'><img id=a src=cut.png width=50><img id=g src=anim.gif width=64>");
