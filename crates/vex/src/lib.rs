@@ -89,6 +89,8 @@ mod top_lex_tests;
 mod elem_write_tests;
 #[cfg(test)]
 mod index_name_tests;
+#[cfg(test)]
+mod rare_ops_tests;
 mod bi_text;
 #[cfg(test)]
 mod bi_text_ops_tests;

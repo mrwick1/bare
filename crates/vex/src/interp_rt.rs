@@ -42,7 +42,7 @@
 //!
 //! The slow operator paths use the conversions here. `ToPrimitive` calls script and native methods (`builtins.rs`).
 use crate::atoms::{Atoms, SharedAtoms};
-use crate::bytecode::Code;
+use crate::bytecode::{CF_ARGS, Code};
 use crate::cell::Layout;
 use crate::gc::{Marker, collect};
 use crate::heap::Heap;
@@ -711,8 +711,24 @@ pub(crate) fn put_element(o: Value, key: Value, v: Value) -> bool {
 }
 
 impl Realm {
-    /// Make an arguments object with own properties for its length and iterator.
+    /// The word `fp-1` of a frame of `code` with `CF_ARGS` or `CF_REST`: the arguments object, or the array of the rest parameter.
     #[inline(never)]
+    pub(crate) fn frame_args(&mut self, code: &Code, args: &[Value]) -> Value {
+        if code.flags & CF_ARGS != 0 {
+            return self.new_args(args);
+        }
+        let rest = args.get(code.nparams as usize - 1..).unwrap_or(&[]);
+        Obj::array(&mut self.heap, &self.shapes, self.state.s_array, rest).expect("memory").value()
+    }
+
+    /// The array of the rest parameter `i` from the arguments object `all`.
+    pub(crate) fn rest_of(&mut self, all: Value, i: usize) -> Value {
+        let all = Realm::obj(all).expect("the arguments of the frame");
+        let vals: Vec<Value> = (i as u32..all.len()).map(|i| all.get_element(i).unwrap_or(Value::UNDEFINED)).collect();
+        Obj::array(&mut self.heap, &self.shapes, self.state.s_array, &vals).expect("memory").value()
+    }
+
+    /// Make an arguments object with own properties for its length and iterator.
     pub(crate) fn new_args(&mut self, args: &[Value]) -> Value {
         if self.args_iter.is_undefined() {
             self.args_iter = self.array_values();
@@ -2381,6 +2397,19 @@ impl Realm {
             return Err(self.error(ErrKind::Reference, &format!("{n} is not defined")));
         }
         Ok(got)
+    }
+
+    /// The value that `TypeofGlobal` names: `undefined` for a name that is not there. A site caches the same slots as `GetGlobal`.
+    pub(crate) fn typeof_global(&mut self, fb: &mut Feedback, site: usize, name: Str) -> R<Value> {
+        let g = self.global;
+        if self.has_lex(name) || self.shapes.find(g.shape(&self.shapes), name).is_some_and(|e| e.attrs() & A_ACC == 0) {
+            let Got::Val(v) = self.get_global_slow(fb, site, name)? else { unreachable!("a data property") };
+            return Ok(v);
+        }
+        if self.is_lazy_regexp(name) {
+            self.rx();
+        }
+        self.get_prop(g.value(), Key::Name(name))
     }
 
     /// `SetGlobal` (`strict` false) and `SetGlobalS`: a global lexical binding first; then a writable own data property
