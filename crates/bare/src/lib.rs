@@ -272,6 +272,8 @@ mod browser_motion_still_tests;
 #[cfg(test)]
 mod browser_motion_grid_tests;
 #[cfg(test)]
+mod browser_motion_list_tests;
+#[cfg(test)]
 mod browser_web_animations_tests;
 #[cfg(test)]
 mod browser_aria_tests;
