@@ -76,6 +76,8 @@ mod bigint;
 #[allow(unsafe_code)]
 mod bi_buffer;
 mod bi_typed;
+#[cfg(test)]
+mod top_lex_tests;
 mod bi_text;
 mod bi_json;
 mod bi_date;
