@@ -19,7 +19,7 @@
 //! | `FRESH` | never ran | the slow path runs and the state becomes `SEEN`; no entry is made, so code that runs once costs no entry |
 //! | `SEEN` | ran once | the slow path runs; for a cacheable shape the record gets the entry and the state becomes `MONO` |
 //! | `MONO` | one entry in the record: (shape, place, shape after an add) | for another cacheable shape: the entries go to a pool, the record keeps the first, state `POLY` |
-//! | `POLY` | 2 to 4 entries; the pool holds all, the record the first | the pool is scanned in the slow path; a fifth shape makes the state `MEGA` |
+//! | `POLY` | 2 to 4 entries; the pool holds all, the record the last one used | the pool is scanned in the slow path; a fifth shape makes the state `MEGA` |
 //! | `MEGA` | too many shapes | the lookup runs with no cache work. The record has shape 0, which no object has |
 //!
 //! A hit is the compare of the shape id of the receiver with `Cache::shape`, then one load or store at `Cache::loc` (`Obj::loc`).
@@ -270,8 +270,8 @@ impl Feedback {
 
     /// The index in `protos` of the prototype entry of the site for the receiver key `key` (a shape id or `K_STR`, ...).
     #[inline]
-    fn proto_idx(&self, site: usize, key: u32) -> Option<usize> {
-        let c = &self.caches[site];
+    fn proto_idx(&mut self, site: usize, key: u32) -> Option<usize> {
+        let c = &mut self.caches[site];
         if c.shape == 0 && c.to == key {
             return Some(c.loc as usize);
         }
@@ -279,7 +279,10 @@ impl Feedback {
             return None;
         }
         let p = &self.poly[c.poly as usize];
-        p.e[..p.n as usize].iter().find(|e| e.0 == key && e.2 & PROTO != 0).map(|e| (e.2 & !PROTO) as usize)
+        let i = p.e[..p.n as usize].iter().find(|e| e.0 == key && e.2 & PROTO != 0)?.2 & !PROTO;
+        // As in `poly_find`.
+        (c.shape, c.loc, c.to) = (0, i, key);
+        Some(i as usize)
     }
 
     /// Record a prototype entry for the receiver key `key` of a site (the site is `SEEN` or has entries). A stale one is made again.
@@ -296,13 +299,20 @@ impl Feedback {
     }
 
     /// The pool entry of a `POLY` site for `shape`.
-    fn poly_find(&self, site: usize, shape: u32) -> Option<(u32, u32)> {
-        let c = &self.caches[site];
+    ///
+    /// The entry goes to the record, so the next object of this shape hits in the loop. Objects made one after the other mostly have one shape:
+    /// a class whose objects got more room (`Shapes::made_root`) leaves the old shape behind.
+    fn poly_find(&mut self, site: usize, shape: u32) -> Option<(u32, u32)> {
+        let c = &mut self.caches[site];
         if c.state != POLY {
             return None;
         }
         let p = &self.poly[c.poly as usize];
-        p.e[..p.n as usize].iter().find(|e| e.0 == shape).map(|e| (e.1, e.2))
+        let e = *p.e[..p.n as usize].iter().find(|e| e.0 == shape)?;
+        if e.2 & PROTO == 0 {
+            (c.shape, c.loc, c.to) = e;
+        }
+        Some((e.1, e.2))
     }
 }
 
