@@ -432,6 +432,12 @@ impl Obj {
         self.head().flags() & F_KIND == k << KIND_SHIFT
     }
 
+    /// Are all own properties with an integer name in the shape of the object? It has no elements, and no host and no special kind adds any.
+    #[inline]
+    pub(crate) fn has_only_named(self) -> bool {
+        !self.is_indexed() && self.head().flags() & (F_KIND | F_HOST | F_LAZY | F_LAZYM | F_CALLABLE) == 0
+    }
+
     /// Make the object of the kind `k`. A shape change keeps it.
     pub fn set_kind(self, k: u32) {
         debug_assert!(k <= K_LAST);
