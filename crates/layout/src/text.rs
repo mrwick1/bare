@@ -458,7 +458,10 @@ impl Pieces<'_> {
         let word = &self.text[start..end];
         let face = Face::web(chain);
         let width = match self.transform {
-            Transform::None => crate::web::width_in(chain, &self.text[start..], 0..end - start),
+            Transform::None => {
+                let (text, len) = (&self.text[start..], end - start);
+                crate::web::ascii_width(chain, text, len).unwrap_or_else(|| crate::web::width_in(chain, text, 0..len))
+            }
             Transform::Caps(caps) => {
                 let width = caps.width(face, word);
                 let after = self.text[end..].chars().next().and_then(|c| one(c, self.ws, self.transform, false)).filter(|&c| c == ' ');
