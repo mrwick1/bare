@@ -69,7 +69,7 @@ pub fn hit_test(doc: &Document, styles: &Styles, layout: &Layout, x: f32, y: f32
 
 /// The topmost element at the window point `(x, y)` of a page that is scrolled by `scroll`.
 pub fn hit_test_scrolled(doc: &Document, styles: &Styles, layout: &Layout, areas: &Areas, scroll: &Scroll, x: f32, y: f32) -> Option<NodeId> {
-    hits_scrolled(doc, styles, layout, areas, scroll, x, y).first().copied()
+    hits_scrolled(doc, styles, layout, areas, scroll, None, x, y).first().copied()
 }
 
 /// `hit_test_scrolled` that skips each box whose `extents` (`display::extents` of this layout) do not hold the point, with all that
@@ -80,9 +80,10 @@ pub fn hit_test_within(doc: &Document, styles: &Styles, layout: &Layout, areas: 
 }
 
 /// All the elements at the window point `(x, y)`, the topmost first and the root last (`document.elementsFromPoint`, before the
-/// retargeting of shadow trees). Empty when the page has no layout.
-pub fn hits_scrolled(doc: &Document, styles: &Styles, layout: &Layout, areas: &Areas, scroll: &Scroll, x: f32, y: f32) -> Vec<NodeId> {
-    hit(doc, styles, layout, Some((areas, scroll)), (x + scroll.x.round(), y + scroll.y.round()), (x, y), None)
+/// retargeting of shadow trees). Empty when the page has no layout. `ext`: as `hit_test_within`.
+#[allow(clippy::too_many_arguments)]
+pub fn hits_scrolled(doc: &Document, styles: &Styles, layout: &Layout, areas: &Areas, scroll: &Scroll, ext: Option<&[[f32; 4]]>, x: f32, y: f32) -> Vec<NodeId> {
+    hit(doc, styles, layout, Some((areas, scroll)), (x + scroll.x.round(), y + scroll.y.round()), (x, y), ext)
 }
 
 fn hit(doc: &Document, styles: &Styles, layout: &Layout, scrolled: Option<(&Areas, &Scroll)>, page: Point, window: Point, ext: Option<&[[f32; 4]]>) -> Vec<NodeId> {
@@ -102,7 +103,7 @@ fn hit(doc: &Document, styles: &Styles, layout: &Layout, scrolled: Option<(&Area
         }
     }
     let svg = if doc.has_foreign() { doc.find_atom("svg") } else { None };
-    let mut h = Hit { tree, doc, frags, lay: layout, scrolled, window, stacks, flex, ext, svg, fixed_root: Vec::new(), nested: Vec::new(), taken: Default::default() };
+    let mut h = Hit { tree, doc, frags, lay: layout, scrolled, window, stacks, flex, ext, svg, holders: Vec::new(), fixed_root: Vec::new(), nested: Vec::new(), taken: Default::default() };
     let mut j = 1;
     while j < frags[0].end as usize {
         let g = frags[j];
@@ -115,6 +116,15 @@ fn hit(doc: &Document, styles: &Styles, layout: &Layout, scrolled: Option<(&Area
             h.nested.extend(held);
         }
         j = g.end as usize;
+    }
+    if ext.is_some() {
+        for f in h.fixed_root.iter().copied().chain(h.nested.iter().map(|n| n.frag)) {
+            let mut up = doc.parent(frags[f as usize].node);
+            while let Some(n) = up.filter(|n| !h.holders.contains(n)) {
+                h.holders.push(n);
+                up = doc.parent(n);
+            }
+        }
     }
     // From the bottom to the top, as painted.
     let mut painted = Vec::with_capacity(8);
@@ -150,6 +160,8 @@ struct Hit<'a> {
     flex: bool,
     /// The `extents` of the fragments, if the caller has them: a box whose bounds do not hold the point is skipped with what it holds.
     ext: Option<&'a [[f32; 4]]>,
+    /// The elements that hold a fixed box in the tree. The fixed box is painted with one of them, so the bounds never skip these.
+    holders: Vec<NodeId>,
     /// The atom of `svg`, if the page has an SVG element: a hit on the box of an `<svg>` goes on into its shapes.
     svg: Option<bare_html::dom::Atom>,
     /// The fixed boxes (with `z-index: auto`) under the root, and the ones that a box that clips has taken. See `display::fixed_under`.
@@ -321,6 +333,7 @@ impl Hit<'_> {
             // Bounds that do not hold the point: nothing in them is hit. A fixed box (that the window point hits) has none.
             if let Some(e) = self.ext
                 && !(p.0 >= e[j][0] && p.0 <= e[j][2] && p.1 >= e[j][1] && p.1 <= e[j][3])
+                && !self.holders.contains(&g.node)
             {
                 j = g.end as usize;
                 continue;
@@ -786,7 +799,7 @@ mod tests {
         );
         let names = |x, y| {
             let areas = bare_layout::scroll::areas(&p.doc, &p.styles, &p.layout);
-            let all = hits_scrolled(&p.doc, &p.styles, &p.layout, &areas, &Scroll::default(), x, y);
+            let all = hits_scrolled(&p.doc, &p.styles, &p.layout, &areas, &Scroll::default(), None, x, y);
             all.iter().map(|&n| p.name(n)).collect::<Vec<_>>().join(">")
         };
         // #k has z-index 99 but its context #c has 2: it stays under #p (3), over #q (1).

@@ -125,7 +125,7 @@ impl<E: Eng> Browser<E> {
                 let (w, h) = g.view();
                 let (x0, y0, x1, y1) = (r.x.max(0.0), r.y.max(0.0), (r.x + r.w).min(w), (r.y + r.h).min(h));
                 let (x, y) = if x0 < x1 && y0 < y1 { ((x0 + x1) / 2.0, (y0 + y1) / 2.0) } else { (r.x + r.w / 2.0, r.y + r.h / 2.0) };
-                let top = bare_paint::hit::hits_scrolled(g.doc, g.styles, g.layout, g.areas, s, x, y).first().copied();
+                let top = g.hits(s, x, y).first().copied();
                 Some(((x as f64, y as f64), top))
             })
         });
