@@ -895,7 +895,8 @@ impl<'a> Builder<'a> {
         self.list.close_layer(at + first);
     }
 
-    /// A context that ends early gives back the fixed boxes that it held: the root paints them.
+    /// A context that ends early gives back the fixed boxes that it held: the root paints them. A context that is out of the view also leaves them
+    /// in `adopted`: they can be in the view, so the list of positioned boxes that they came from paints them.
     fn release(&mut self, mine: &[u32]) {
         self.list.taken.retain(|t| !mine.contains(t));
     }
@@ -954,6 +955,7 @@ impl<'a> Builder<'a> {
                 let r = r.intersect(self.view);
                 if r.is_empty() {
                     self.release(&mine);
+                    self.list.adopted = mine;
                     return;
                 }
                 layer = Some(self.list.items.len());
@@ -1005,6 +1007,7 @@ impl<'a> Builder<'a> {
                     self.list.close_layer(at);
                 }
                 self.release(&mine);
+                self.list.adopted = mine;
                 return;
             }
             self.list.items.push(Item::PushClip(c));
@@ -1123,6 +1126,7 @@ impl<'a> Builder<'a> {
                         Layer::Clipped => {
                             self.list.adopted = fixed_under(self.doc, self.frags, &self.list.fixed_root, &mut self.list.taken, g.node);
                             self.context(j);
+                            self.list.adopted.clear();
                             j = g.end as usize;
                         }
                     }
@@ -1216,7 +1220,7 @@ impl<'a> Builder<'a> {
                 let n = adopted(self.doc, &self.tree, self.frags, &self.list.positioned[positioned..end], k - positioned, |&j| j as usize);
                 self.list.adopted = self.list.positioned[k + 1..k + 1 + n].to_vec();
                 self.context(self.list.positioned[k] as usize);
-                k += 1 + n;
+                k += if std::mem::take(&mut self.list.adopted).is_empty() { 1 + n } else { 1 };
                 // A box that waits here can bubble up positioned descendants of its own (a `z-index: auto` box inside it). They are
                 // its descendants, so they sort after it; put the ones still to paint back in tree order so a later sibling stays over them.
                 let grown = self.list.positioned.len();
