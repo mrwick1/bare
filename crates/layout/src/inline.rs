@@ -583,7 +583,7 @@ const MAX_BALANCED: u32 = 10;
 fn balance(cx: &mut Cx, block: NodeId, first: NodeId, last: NodeId, width: f32, bfc: (f32, f32)) -> f32 {
     let tree = cx.tree;
     if tree.style(block).pictures().find(Property::TextWrapStyle) != Some(Value::Keyword(Keyword::Balance))
-        || !cx.floats.is_empty()
+        || !cx.floats.past(bfc.1)
         || Events::new(&tree, first, last).any(|e| !matches!(e, Event::Text(_) | Event::Atomic(_) | Event::Open(_) | Event::Close(_) | Event::Break(_)))
     {
         return 0.0;
@@ -1694,6 +1694,8 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
 
     /// The room for the line at `y`, next to the floats.
     fn band(&mut self) {
+        // The mark for `Cx::keep_result`: this line is next to a float.
+        self.cx.floats.past(self.bfc.1 + self.y);
         let h = (self.strut.0 + self.strut.1).max(0.0);
         let (l, r) = self.cx.floats.line_band(self.bfc.1 + self.y, h, self.bfc.0, self.bfc.0 + self.width);
         self.left = l - self.bfc.0;

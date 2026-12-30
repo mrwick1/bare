@@ -15,6 +15,10 @@ mod align_clear_tests;
 #[cfg(test)]
 mod align_rest_tests;
 #[cfg(test)]
+mod flex_known_tests;
+#[cfg(test)]
+mod keep_floats_tests;
+#[cfg(test)]
 mod chrome_sizes_tests;
 #[cfg(test)]
 mod hanging_space_tests;

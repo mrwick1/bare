@@ -62,6 +62,8 @@ struct Item {
     align: K,
     /// The content box size in the cross axis of a column item (its width).
     width: f32,
+    /// `base` is 0 here and depends on the content (`measure`).
+    unmeasured: bool,
     /// A picture in a row.
     picture: bool,
     /// Its layout does not depend on its height: a new height changes only its box.
@@ -195,6 +197,9 @@ pub(crate) fn layout(cx: &mut Cx, node: NodeId, space: Space, bp: Sides, (lo, hi
     let begin = cx.out.len();
     let resting = begin > held;
     let mut items: Vec<Item> = kids.into_iter().map(|(n, last)| item(cx, node, n, last, space, row, wrap, align_items, &mut counter)).collect();
+    if items.iter().any(|it| it.unmeasured) {
+        measure(cx, &mut items);
+    }
     if items.iter().any(|i| i.order != 0) {
         items.sort_by_key(|i| i.order);
         // A stable sort: items with the same `order` keep the order of the document.
@@ -443,6 +448,19 @@ fn distribute(k: K, free: f32, n: usize, reverse: bool, gap: f32) -> (f32, f64) 
     }
 }
 
+/// Give the items that `item` did not measure their base size, if it counts. When one item grows and shrinks and no other does, it
+/// gets the room that the others leave, for each base size. So its content (often the whole page) is not measured.
+fn measure(cx: &mut Cx, items: &mut [Item]) {
+    let fixed = |it: &Item| !it.unmeasured && it.grow == 0.0 && (it.shrink == 0.0 || it.base <= it.min);
+    if items.iter().filter(|it| !fixed(it)).count() == 1 {
+        return;
+    }
+    for it in items.iter_mut().filter(|it| it.unmeasured) {
+        it.base = intrinsic::sizes(cx, it.node).1;
+        it.hypo = it.base.min(it.max).max(it.min);
+    }
+}
+
 /// Step 4: the main size of each item on one line (CSS Flexbox 1, 9.7).
 fn flex(items: &mut [Item], size: f32, gap: f32) {
     let gaps = gap * items.len().saturating_sub(1) as f32;
@@ -530,6 +548,7 @@ fn item(cx: &mut Cx, container: NodeId, node: NodeId, last: Option<NodeId>, spac
         content: 0.0,
         align: align_items,
         width: space.width,
+        unmeasured: false,
         picture: false,
         rigid: true,
         from: 0,
@@ -625,13 +644,15 @@ fn item(cx: &mut Cx, container: NodeId, node: NodeId, last: Option<NodeId>, spac
         let tall = space.height.filter(|_| stretch).map(|h| (h - it.margin(2) - it.margin(3) - bpy).max(0.0));
         measured = block::picture_basis(cx, node, tall, (Some(space.width), space.height), block::Through::Own).map(|(w, _)| (w, w));
     }
+    let known = least.is_some() || tree.scrolls(node);
     let mut measure = |cx: &mut Cx| *measured.get_or_insert_with(|| intrinsic::sizes(cx, node));
     let basis = match style.get(P::FlexBasis) {
         Value::Keyword(K::Content) => None,
         Value::Keyword(K::Auto) => size,
         v => resolve(cx, v, main_base).map(content).or(size),
     };
-    it.base = basis.unwrap_or_else(|| measure(cx).1);
+    it.unmeasured = row && !wrap && known && !it.picture && basis.is_none() && it.grow >= 1.0 && it.shrink >= 1.0;
+    it.base = if it.unmeasured { 0.0 } else { basis.unwrap_or_else(|| measure(cx).1) };
     it.min = match least {
         Some(v) => content(v),
         // The automatic minimum size (4.5): the min-content size, but not more than `width` or `max-width`. A scroll
