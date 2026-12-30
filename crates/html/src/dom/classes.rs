@@ -12,7 +12,9 @@ const MIN_NODES: usize = 512;
 /// The index is made when the queries for a name walked this many times the nodes of the document: the build costs about three walks.
 const WALKS: usize = 4;
 /// The most elements kept for one name.
-const MAX: usize = 256;
+const MAX: usize = 4096;
+/// The length at which a list first drops the elements that lost the name.
+const CLEAN: usize = 64;
 /// A name with more than one element for this many nodes of the arena is walked: to order that many hits costs as much.
 const RARE: usize = 16;
 
@@ -32,7 +34,8 @@ fn atom_key(kind: u64, name: Atom) -> u64 {
 
 enum Bucket {
     One(NodeId),
-    Few(Vec<NodeId>),
+    /// The elements in the order of the slot numbers, and the length at which those that lost the name go: twice the number that were left the last time.
+    Few(Vec<NodeId>, usize),
     Many,
 }
 
@@ -51,7 +54,7 @@ pub(super) fn retain(ix: &mut Option<Box<ClassIndex>>, gone: &mut impl FnMut(u32
         ix.dirty.retain(|n| !gone(n.index() as u32));
         ix.names.retain(|_, b| match b {
             Bucket::One(n) => !gone(n.index() as u32),
-            Bucket::Few(v) => {
+            Bucket::Few(v, _) => {
                 v.retain(|n| !gone(n.index() as u32));
                 !v.is_empty()
             }
@@ -171,12 +174,12 @@ impl ClassIndex {
         match self.names.get(&key) {
             None => Some(&[]),
             Some(Bucket::One(n)) => Some(std::slice::from_ref(n)),
-            Some(Bucket::Few(v)) => Some(v),
+            Some(Bucket::Few(v, _)) => Some(v),
             Some(Bucket::Many) => None,
         }
     }
 
-    /// `el` has the name of `key`. `new`: it was never read before. `has` says if an element still has the name.
+    /// `el` has the name of `key`. `new`: this is the first read of `el`. `has` says if an element still has the name.
     fn add(&mut self, key: u64, el: NodeId, new: bool, has: impl Fn(NodeId) -> bool) {
         use std::collections::hash_map::Entry;
         let bucket = match self.names.entry(key) {
@@ -188,14 +191,21 @@ impl ClassIndex {
         };
         match bucket {
             Bucket::One(n) if *n == el => {}
-            Bucket::One(n) => *bucket = Bucket::Few(vec![*n, el]),
-            Bucket::Few(v) if v.last() == Some(&el) || !new && v.contains(&el) => {}
-            Bucket::Few(v) => {
-                // A class that goes from element to element (`selected`) leaves the old ones here.
-                if v.len() == MAX {
+            Bucket::One(n) => *bucket = Bucket::Few(if n.index() < el.index() { vec![*n, el] } else { vec![el, *n] }, CLEAN),
+            Bucket::Few(v, clean) => {
+                let place = |v: &Vec<NodeId>| if v.last().is_none_or(|l| l.index() < el.index()) { Err(v.len()) } else { v.binary_search_by_key(&el.index(), |n| n.index()) };
+                let Err(mut at) = place(v) else { return };
+                if v.len() == MAX || !new && v.len() >= *clean {
+                    // A class that goes from element to element (`selected`) leaves the old ones here.
                     v.retain(|&n| has(n));
+                    if v.len() == MAX {
+                        *bucket = Bucket::Many;
+                        return;
+                    }
+                    *clean = CLEAN.max(2 * v.len());
+                    at = place(v).unwrap_or_else(|at| at);
                 }
-                if v.len() == MAX { *bucket = Bucket::Many } else { v.push(el) }
+                v.insert(at, el);
             }
             Bucket::Many => {}
         }
