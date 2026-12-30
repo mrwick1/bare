@@ -34,5 +34,5 @@ The table uses about 56 KB for each realm, only when a site has more than 4 shap
 
 - Teams itself with this change.
 - Instruction counts on Linux: `perf` is locked on archMachine (`perf_event_paranoid` is 4).
-- Miri.
+- Miri on the rest of `interp_rt`: only the 5 new tests ran under it.
 - test262.
