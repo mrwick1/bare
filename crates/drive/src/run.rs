@@ -252,15 +252,22 @@ struct Memo {
     /// The step of now clicked a link to another address (`link_target`). A page script can take that click and load the next page
     /// itself (a fetch, then `pushState`), so the step waits for the page as after a `goto`.
     link: bool,
-    /// The code, the time and the failure of the last `expect js` check that ran. A retry within `JS_CHECK_EVERY` gives that failure
-    /// again: the page runs its tasks, and the script does not compile again.
-    js: Option<(String, Instant, Fail)>,
+    /// The last `expect js` check that ran and failed, in the step of now.
+    js: Option<JsCheck>,
     /// When the next `expect js` check may run, set when a try skipped it. An idle page does not fail the step before that time.
     js_next: Option<Instant>,
     /// The last search that found no element that is shown: a retry on a page that did not change gives that answer again.
     none: Option<NoMatch>,
     /// The step of now has `force`: an `aria-disabled` target is not refused.
     force: bool,
+}
+
+/// A retry before `next` gives the failure again: the page runs its tasks, and the script does not compile again.
+struct JsCheck {
+    code: String,
+    first: Instant,
+    next: Instant,
+    fail: Fail,
 }
 
 struct NoMatch {
@@ -293,6 +300,7 @@ impl Memo {
     }
 }
 
+/// The longest time between two runs of an `expect js` check.
 const JS_CHECK_EVERY: Duration = Duration::from_millis(100);
 
 pub struct StepOut {
@@ -907,6 +915,7 @@ impl Session {
         let _observe = bare_observe::process::span("driver", "step");
         self.settle_pictures();
         let Session { host, net, memo, timeout, window_cpu, nav_first, rep, preload, popup_opener, emulation, profile, hist, downloads, wake, ready_wait, events, bundle, fail_shot, .. } = self;
+        memo.js = None;
     let t0 = Instant::now();
     if let Some(events) = events
         && !matches!(step.action, Action::Expect(_) | Action::ExpectEvent { .. } | Action::Shot(_) | Action::Timeout(_) | Action::SaveState(_) | Action::Route(_) | Action::Unroute(_))
@@ -2082,12 +2091,12 @@ fn check(p: &mut Page, m: &mut Memo, c: &Check) -> Result<(), Try> {
                 return Err(Try::Again(fail("page", p.no_document())));
             }
             let now = bare_net::vclock::instant();
-            if let Some((c, at, f)) = &m.js {
-                if c == code && now < *at + JS_CHECK_EVERY {
-                    m.js_next = Some(*at + JS_CHECK_EVERY);
-                    return Err(Try::Again(fail(f.kind, f.message.clone())));
-                }
+            let last = m.js.as_ref().filter(|j| j.code == *code);
+            if let Some(j) = last.filter(|j| now < j.next) {
+                m.js_next = Some(j.next);
+                return Err(Try::Again(j.fail.clone()));
             }
+            let (first, start) = (last.map_or(now, |j| j.first), Instant::now());
             let b = p.browser().expect("checked");
             let r = b.script_true(&format!("!!({code}\n)"));
             p.touched();
@@ -2102,7 +2111,10 @@ fn check(p: &mut Page, m: &mut Memo, c: &Check) -> Result<(), Try> {
                     fail("expect", format!("the script threw: {}", short(&t)))
                 }
             };
-            m.js = Some((code.clone(), now, fail(f.kind, f.message.clone())));
+            // The next run comes after an eighth of the time that the step waits already, so the step sees the page at most that much late.
+            // It comes after 4 times the cost of this run at least, so the checks take a fifth of the time at most.
+            let rest = ((now - first) / 8).max(start.elapsed() * 4).clamp(Duration::from_millis(1), JS_CHECK_EVERY);
+            m.js = Some(JsCheck { code: code.clone(), first, next: bare_net::vclock::instant() + rest, fail: f.clone() });
             return Err(Try::Again(f));
         }
         Check::El(loc, State::Hidden) => {
