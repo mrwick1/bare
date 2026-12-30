@@ -196,6 +196,11 @@ fn dense_src(v: Value) -> Option<Obj> {
     Realm::obj(v).filter(|o| o.is_indexed() && !o.has_flag(F_SLOWIDX))
 }
 
+/// A real array whose stored elements a method may write directly.
+fn writable(rt: &Realm, a: Obj) -> bool {
+    rt.is_array(a) && plain(a) && !a.has_flag(F_ARGS | F_HOST | F_LAZYM)
+}
+
 /// Can the result `a` of `species_create` take a block of elements? A real array with plain elements.
 fn takes_block(rt: &Realm, a: Obj) -> bool {
     plain(a) && rt.is_array(a)
@@ -930,6 +935,11 @@ fn includes(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
 fn reverse(rt: &mut Realm, this: Value, _args: &[Value]) -> R<Value> {
     let o = this_val(rt, this)?;
     let len = len_of(rt, o)?;
+    if let Some(a) = Realm::obj(o).filter(|a| writable(rt, *a))
+        && a.with_dense_mut(|v| !v.contains(&Value::HOLE) && { v.reverse(); true }) == Some(true)
+    {
+        return Ok(o);
+    }
     let mid = (len / 2.0).floor();
     let mut lo = 0.0;
     while lo != mid {
@@ -962,6 +972,16 @@ fn fill(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
     let o = this_val(rt, this)?;
     let len = len_of(rt, o)?;
     let (mut k, fin) = (rel(rt, arg(args, 1), 0.0, len)?, rel(rt, arg(args, 2), len, len)?);
+    // The two reads can run script, so the length is compared again. A write to a hole asks the prototypes. A
+    // small part of `new Array(n)` makes no room for the rest.
+    if k < fin
+        && let Some(a) = Realm::obj(o).filter(|a| writable(rt, *a) && a.len() as f64 == len && a.proto(&rt.shapes) == Some(rt.array_proto.cell()))
+        && rt.clean_array_push_prototypes()
+        && (fin - k < len / 2.0 || a.reserve_dense(&mut rt.heap).is_some())
+        && a.with_dense_mut(|v| v[k as usize..fin as usize].fill(arg(args, 0))).is_some()
+    {
+        return Ok(o);
+    }
     while k < fin {
         set_at(rt, o, k, arg(args, 0))?;
         k += 1.0;
@@ -1073,3 +1093,7 @@ mod from_async_tests;
 #[cfg(test)]
 #[path = "bi_array_sort_tests.rs"]
 mod sort_tests;
+
+#[cfg(test)]
+#[path = "bi_array_block_tests.rs"]
+mod block_tests;
