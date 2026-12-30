@@ -458,6 +458,8 @@ mod browser_text_reads_tests;
 #[cfg(test)]
 mod browser_class_index_tests;
 #[cfg(test)]
+mod browser_name_index_tests;
+#[cfg(test)]
 mod browser_style_media_tests;
 #[cfg(test)]
 mod browser_radio_group_tests;
