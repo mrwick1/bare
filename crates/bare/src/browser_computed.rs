@@ -1143,9 +1143,9 @@ impl<E: Eng> Dom<E> {
             }
         }
         // The bound of the whole cascade (a full compute or a restyle): nodes x (rules + 1), or `styled_work` when that is over
-        // `STYLED_FROM`. It is the cap check. The full compute charges nodes and tested candidates. A restyle charges the elements that it styles.
+        // `STYLED_FROM` and over the cap: the walk gives less, never more. It is the cap check. The full compute charges nodes and tested candidates. A restyle charges the elements that it styles.
         let mut work = (doc.len() as u64).saturating_mul(built.rules.len() as u64 + 1);
-        if work > STYLED_FROM {
+        if work > l.max_work.max(STYLED_FROM) {
             work = self.styled_work(&doc, &built.rules);
         }
         if work > l.max_work {
