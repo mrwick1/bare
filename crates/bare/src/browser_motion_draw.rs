@@ -32,6 +32,8 @@ const FRAME_MS: f64 = 16.0;
 pub(super) struct Track {
     pub name: String,
     pub points: Vec<(f64, String, Ease)>,
+    /// The first and the last one are the value of the element: no step gives them.
+    pub implied: [bool; 2],
 }
 
 /// `animation-direction`.
@@ -159,20 +161,21 @@ pub(super) fn tracks(styles: &Rc<Styles>, base: &ComputedStyle, steps: &[Step], 
             }
             points.push((step.at, value, step.ease.clone().unwrap_or_else(|| ease.clone())));
         }
-        if points[0].0 > 0.0 {
+        let implied = [points[0].0 > 0.0, points[points.len() - 1].0 < 1.0];
+        if implied[0] {
             points.insert(0, (0.0, under.clone(), ease.clone()));
         }
-        if points[points.len() - 1].0 < 1.0 {
+        if implied[1] {
             points.push((1.0, under, ease.clone()));
         }
-        Some(Track { name, points })
+        Some(Track { name, points, implied })
     };
     names.iter().filter_map(track).collect()
 }
 
 impl Track {
     pub fn between(name: &str, from: String, to: String, ease: Ease) -> Track {
-        Track { name: name.into(), points: vec![(0.0, from, ease), (1.0, to, Ease::EASE)] }
+        Track { name: name.into(), points: vec![(0.0, from, ease), (1.0, to, Ease::EASE)], implied: [false; 2] }
     }
 
     fn at(&self, p: f64) -> String {
@@ -198,11 +201,11 @@ impl Live {
     }
 
     /// Where in the steps it is at `now`: 0 to 1, or `None` when it shows nothing.
-    fn place(&self, now: f64) -> Option<f64> {
+    pub(super) fn place(&self, now: f64) -> Option<f64> {
         if let Kind::Script(s) = &self.kind {
             return s.place(now);
         }
-        let t = self.paused.unwrap_or(now) - self.start;
+        let t = self.active(now);
         let Kind::Animation { count, .. } = self.kind else {
             return (t < self.dur_ms).then(|| (t / self.dur_ms).max(0.0));
         };
@@ -230,7 +233,7 @@ impl Live {
     /// What it shows at `now`, as declarations.
     /// `over`: the properties that a script animates, which a transition leaves alone.
     fn shows(&self, now: f64, over: &[(NodeId, &str)]) -> Option<String> {
-        let p = self.place(now).filter(|_| !self.cancelled)?;
+        let p = self.place(now).filter(|_| !self.cancelled && !self.by.shell)?;
         let transition = matches!(self.kind, Kind::Transition { .. });
         let end = if transition { "!important;" } else { ";" };
         Some(self.tracks.iter().filter(|t| !transition || !over.contains(&(self.node, &t.name))).map(|t| format!("{}:{}{end}", t.name, t.at(p))).collect())
@@ -249,7 +252,7 @@ impl Live {
 
     /// Does what it shows change with the time?
     fn moves(&self) -> bool {
-        !self.cancelled && !self.done && self.paused.is_none() && !self.tracks.is_empty() && !matches!(&self.kind, Kind::Script(s) if s.hold.is_some())
+        !self.cancelled && !self.done && !self.by.shell && self.paused.is_none() && !self.tracks.is_empty() && !matches!(&self.kind, Kind::Script(s) if s.hold.is_some())
     }
 }
 
