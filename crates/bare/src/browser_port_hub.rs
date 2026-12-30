@@ -45,6 +45,8 @@ struct Ends {
     pages: u32,
     next: u64,
     ends: HashMap<u64, End>,
+    /// The pages that run on a thread of their own (`browser_child_thread.rs`).
+    threads: Vec<u32>,
 }
 
 #[derive(Default)]
@@ -75,6 +77,18 @@ impl PortHub {
 
     pub(crate) fn has_pending_for(&self, page: u32) -> bool {
         self.st.lock().unwrap().ends.values().any(|end| end.owner == Some(page) && !end.queue.is_empty())
+    }
+
+    /// The page `page` runs on a thread of its own: it takes its wires itself.
+    pub(crate) fn on_thread(&self, page: u32) {
+        self.st.lock().unwrap().threads.push(page);
+    }
+
+    /// Does each wire that waits go to a page on a thread of its own, or to a port that is on its way to one? Then this thread has nothing
+    /// to take.
+    pub(crate) fn waits_for_threads(&self) -> bool {
+        let s = self.st.lock().unwrap();
+        !s.threads.is_empty() && s.ends.values().filter(|e| !e.queue.is_empty()).all(|e| e.owner.is_none_or(|p| s.threads.contains(&p)))
     }
 
     /// Does a wire wait?
@@ -202,6 +216,7 @@ impl PortHub {
     /// A page ends: its ends go.
     pub(crate) fn drop_page(&self, page: u32) {
         let mut s = self.st.lock().unwrap();
+        s.threads.retain(|&p| p != page);
         if s.ends.is_empty() {
             return;
         }

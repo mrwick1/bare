@@ -1014,3 +1014,5 @@ mod browser_worker_filereadersync_tests;
 mod browser_lazy_names_tests;
 #[cfg(test)]
 mod browser_lazy_miss_tests;
+#[cfg(test)]
+mod browser_worker_thread_live_tests;

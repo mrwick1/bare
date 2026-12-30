@@ -83,7 +83,7 @@
 //! of the parent and with it all its children. `src` or `location` change on the frame: the old child is dropped before the new
 //! document is requested.
 use crate::eng::{Eng, Ops, Val};
-use crate::browser::{Browser, BrowserLimits, Dom};
+use crate::browser::{Browser, BrowserLimits, Dom, Report};
 use crate::browser_console::ConsoleLevel;
 use crate::browser_fetch::FetchLimits;
 use crate::browser_loader::{PageConfig, PageLimits, Stop, deadline_after, label};
@@ -176,7 +176,7 @@ impl Cfg {
 
 #[path = "browser_child_thread.rs"]
 mod threaded;
-use threaded::{Mailbox, ThreadWorker};
+use threaded::{Level, Mailbox, Note, ThreadWorker};
 
 /// What a slot loads: the document of an iframe element, or the script of a dedicated worker (`browser_worker.rs`).
 #[derive(Clone, Copy, PartialEq)]
@@ -781,7 +781,8 @@ impl<E: Eng> Kids<E> {
             live && match k.as_ref().map(|k| (&k.state, k.delta)) {
                 Some((State::Loading(_) | State::Start, _)) => true,
                 Some((State::Run(b), delta)) => b.blocks_settle(limit - delta),
-                Some((State::Threaded(worker), _)) => worker.ready(),
+                // Live only: a page that is not live has no wait for a thread in its settle loop.
+                Some((State::Threaded(worker), _)) => worker.ready() || d.fetch.live.get() && worker.level() == Level::Runs,
                 _ => false,
             }
         })
@@ -822,14 +823,16 @@ impl<E: Eng> Kids<E> {
     /// Live: can a turn do something for a child now (`Some(true)`), or does a child wait for the network (`Some(false)`)?
     pub(crate) fn live_work(&self, d: &Dom<E>, streams: bool) -> Option<bool> {
         // A slot whose document is not requested yet, or a wire in the hub: the next turn starts the load or takes the wire.
-        if self.hub_busy() || self.slots.borrow().iter().flatten().any(|s| s.dirty) || self.out_ready() {
+        let wires = self.hub_busy();
+        let far = wires && self.worker_parent.get().is_none() && self.hub().is_some_and(|h| h.waits_for_threads());
+        if wires && !far || self.slots.borrow().iter().flatten().any(|s| s.dirty) || self.out_ready() {
             return Some(true);
         }
-        let mut out = None;
+        let mut out = far.then_some(false);
         if self.sw_on.get() {
             match crate::browser_sw::live_work(d) {
                 Some(true) => return Some(true),
-                w => out = w,
+                w => out = out.or(w),
             }
         }
         for k in self.kids.borrow().iter().flatten() {
@@ -839,7 +842,11 @@ impl<E: Eng> Kids<E> {
                 // A page that has not had its first turn: that turn runs its scripts.
                 State::Run(_) if !k.started => Some(true),
                 State::Run(b) => b.live_work_of(streams),
-                State::Threaded(worker) => worker.ready().then_some(true),
+                // The thread wakes this page when it goes idle. The level first: a worker that is idle has posted all its messages.
+                State::Threaded(worker) => {
+                    let level = worker.level();
+                    if worker.ready() { Some(true) } else { (level > if streams { Level::Idle } else { Level::Streams }).then_some(false) }
+                }
                 State::Empty => None,
             };
             match w {
@@ -1019,9 +1026,10 @@ impl<E: Eng> Browser<E> {
             };
             ch.state = match std::mem::replace(&mut ch.state, State::Empty) {
                 State::Loading(task) if !block && !task.done() => State::Loading(task),
-                State::Start if self.dom.agent_cluster.get().is_some() && !matches!(of, Of::Service(_)) => {
+                State::Start if self.threads_workers() && !matches!(of, Of::Service(_)) => {
                     match ThreadWorker::start::<E>(&cfg, &self.dom, &slot_url, of, &from) {
-                        Ok(worker) => {
+                        Ok((worker, url)) => {
+                            ch.label = Url::parse(&url).map_or_else(|_| ch.label.clone(), |u| label(&u));
                             t.work += 1;
                             State::Threaded(worker)
                         }
@@ -1036,6 +1044,13 @@ impl<E: Eng> Browser<E> {
                     for m in worker.take() {
                         t.work += 1;
                         self.route_up(&cfg, i as FrameId, m, &mut t);
+                    }
+                    for note in worker.notes() {
+                        match note {
+                            Note::Console(level, text) => crate::browser_console::push_text(&self.dom, &mut self.it, level, &format!("{}: {text}", ch.label)),
+                            Note::Report(r) => self.push_child_report(r, &ch.label),
+                            Note::Line(line) => t.diags.push(format!("worker {}: {line}", ch.label)),
+                        }
                     }
                     match finished {
                         Some(true) => fail(&mut ch, &mut t, "the worker failed".into()),
@@ -1255,21 +1270,31 @@ impl<E: Eng> Browser<E> {
         }
     }
 
+    /// Does a dedicated worker of this page get its own thread? In a cross-origin isolated page always (`Atomics.wait` may block it), and in a
+    /// live page, so that its scripts do not hold the page. On a virtual clock the driver moves all the pages together, on one thread.
+    fn threads_workers(&self) -> bool {
+        self.dom.agent_cluster.get().is_some() || self.live() && !self.uses_virtual_clock() && !bare_net::vclock::on()
+    }
+
     /// Move the console records and the reports of a child into this page, with the label of the child as their source.
     fn take_child_output(&mut self, child: &mut Browser<E>, label: &str) {
         for rec in child.take_console_records() {
             let text = child.format_console_record(&rec).unwrap_or_default();
             crate::browser_console::push_text(&self.dom, &mut self.it, rec.level, &format!("{label}: {text}"));
         }
-        for mut r in child.take_reports() {
-            r.message = format!("{label}: {}", r.message);
-            let mut st = self.dom.st.borrow_mut();
-            if st.reports.len() >= self.dom.lim.max_reports {
-                st.reports.pop_front();
-                st.dropped_reports += 1;
-            }
-            st.reports.push_back(r);
+        for r in child.take_reports() {
+            self.push_child_report(r, label);
         }
+    }
+
+    fn push_child_report(&self, mut r: Report, label: &str) {
+        r.message = format!("{label}: {}", r.message);
+        let mut st = self.dom.st.borrow_mut();
+        if st.reports.len() >= self.dom.lim.max_reports {
+            st.reports.pop_front();
+            st.dropped_reports += 1;
+        }
+        st.reports.push_back(r);
     }
 }
 
