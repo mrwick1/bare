@@ -140,7 +140,10 @@ fn string_ctor(rt: &mut Realm, _this: Value, args: &[Value]) -> R<Value> {
 fn from_char_code(rt: &mut Realm, _this: Value, args: &[Value]) -> R<Value> {
     let mut u = Vec::with_capacity(args.len());
     for &a in args {
-        u.push(Realm::to_int32(rt.to_number(a)?) as u16);
+        u.push(match a.as_int() {
+            Some(i) => i as u16,
+            None => Realm::to_int32(rt.to_number(a)?) as u16,
+        });
     }
     Ok(rt.make_units(&u))
 }

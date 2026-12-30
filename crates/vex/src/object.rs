@@ -39,7 +39,7 @@
 //! live shape. The owner of an `Obj` keeps it reachable. No collection may run inside a call of this module.
 use crate::cell::{CellHeader, Layout};
 use crate::heap::Heap;
-use crate::shapes::{A_ACC, ShapeId, Shapes};
+use crate::shapes::{A_ACC, A_W, ShapeId, Shapes};
 use crate::string::Str;
 use crate::value::{Kind, Value};
 use std::ptr::{self, NonNull};
@@ -796,7 +796,11 @@ impl Obj {
         let id = shapes.id_of(self.head());
         let s = shapes.get(id);
         let (slots, dict) = (s.slots, s.is_dict());
-        self.reserve(heap, shapes, slots as usize + vals.len())?;
+        let (to, cap) = (slots as usize + vals.len(), geometry(s.layout, s.inline()).1);
+        self.reserve(heap, shapes, to)?;
+        if to > cap && !dict {
+            shapes.outgrown(id, to);
+        }
         let (new, slot) = if dict {
             (id, shapes.dict_add(id, key, attrs).slot())
         } else if let Some(n) = shapes.add(id, key, attrs) {
@@ -809,6 +813,7 @@ impl Obj {
             (d, shapes.dict_add(d, key, attrs).slot())
         };
         self.set_shape(shapes, new);
+        self.guard(shapes, attrs);
         for (j, &v) in vals.iter().enumerate() {
             self.set_slot(shapes, slot + j as u32, v);
         }
@@ -889,10 +894,19 @@ impl Obj {
             (old.slot()..old.slot() + old.width()).for_each(|i| self.set_slot(shapes, i, Value::UNDEFINED));
         }
         self.set_shape(shapes, d);
+        self.guard(shapes, attrs);
         for (j, &v) in vals.iter().enumerate() {
             self.set_slot(shapes, new.slot() + j as u32, v);
         }
         true
+    }
+
+    /// The object got a property with `attrs`. A setter or a read-only property stops a write to the objects below it.
+    #[inline]
+    fn guard(self, shapes: &mut Shapes, attrs: u8) {
+        if attrs & (A_ACC | A_W) != A_W {
+            shapes.guarded(self.0);
+        }
     }
 
     /// The bytes of the overflow record, or 0.
