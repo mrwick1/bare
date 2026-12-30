@@ -1,8 +1,8 @@
 //! `Worker` and `SharedWorker` (HTML Standard, "Workers").
 //!
 //! A dedicated worker runs. `new Worker(url)` in a page with a driver makes a worker page (`Of::Worker` in `browser_child.rs`): a
-//! child page with its own `Browser` and heap. It runs on the page thread (rule D1 of `design-gmail-frames.md`), or on its own thread
-//! when the page is cross-origin isolated (`browser_child_thread.rs`). Its document is one script element that loads the worker
+//! child page with its own `Browser` and heap. In a live page and in a cross-origin isolated page it runs on its own thread
+//! (`browser_child_thread.rs`), else on the page thread (rule D1 of `design-gmail-frames.md`). Its document is one script element that loads the worker
 //! script, so the rules of a script load apply. `install_scope` gives the worker global `postMessage`, `close`, `importScripts` and the
 //! prototypes `WorkerGlobalScope` and `DedicatedWorkerGlobalScope`. Messages and ports cross heaps as clones (`Kids::send`).
 //!
