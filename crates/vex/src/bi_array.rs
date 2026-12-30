@@ -178,6 +178,10 @@ fn array_create(rt: &mut Realm, n: f64) -> R<Obj> {
     }
     let a = Obj::array(&mut rt.heap, &rt.shapes, rt.state.s_array, &[]).expect("memory");
     a.set_len(&mut rt.heap, n as u32).expect("memory");
+    // A method such as `map` fills it now: one record, not one for each time it grows. A long list with holes must not take the memory.
+    if n > 0.0 && n <= 1024.0 {
+        a.reserve_dense(&mut rt.heap).expect("memory");
+    }
     Ok(a)
 }
 
@@ -307,10 +311,22 @@ pub(crate) fn prelude_species(rt: &mut Realm, _this: Value, args: &[Value]) -> R
 }
 
 pub(crate) fn prelude_array_put(rt: &mut Realm, _this: Value, args: &[Value]) -> R<Value> {
-    let a = Realm::obj(arg(args, 0)).expect("species result");
-    let i = arg(args, 1).as_f64().expect("index");
-    put(rt, a, i, arg(args, 2))?;
+    prelude_put(rt, arg(args, 0), arg(args, 1), arg(args, 2))?;
     Ok(Value::UNDEFINED)
+}
+
+/// `arrayPut(a, i, x)` of the prelude (`Op::ArrayPut`).
+#[inline(never)]
+pub(crate) fn prelude_put(rt: &mut Realm, a: Value, i: Value, x: Value) -> R<()> {
+    let a = Realm::obj(a).expect("species result");
+    if let Some(i) = i.as_int()
+        && a.is_indexed()
+        && !a.has_flag(ODD_ELEMS)
+        && a.put_dense(i as u32, x, true)
+    {
+        return Ok(());
+    }
+    put(rt, a, i.as_f64().expect("index"), x)
 }
 
 /// Whether `Array.fromAsync` reads `args[0]` with an iterator (else it is an array-like object).

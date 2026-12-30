@@ -193,7 +193,7 @@ macro_rules! cold_ops {
         Op::DefAccessor | Op::DefAccessorElem | Op::DefMethod | Op::DefMethodElem | Op::SetHome | Op::MakeClass | Op::MakeDerived |
         Op::SetFnName | Op::DefaultCtor | Op::SetFields | Op::NewPrivateName | Op::HasPrivate |
         Op::DefPrivate | Op::DefPrivateMethod | Op::DefPrivateAccessor | Op::GetSuper | Op::GetSuperElem | Op::GetSuperElemRef | Op::SetSuper |
-        Op::SetSuperElem | Op::InitSuperFields | Op::ThrowSuperDelete | Op::CallSuper | Op::CallSuperSpread | Op::RetDerived | Op::GenInit | Op::Yield | Op::YieldResult | Op::RetGen | Op::IterOpen | Op::IterClose | Op::ForInNext | Op::YieldStarStep | Op::YieldOpen | Op::AsyncInit | Op::Await | Op::RetAsync |
+        Op::SetSuperElem | Op::InitSuperFields | Op::ThrowSuperDelete | Op::CallSuper | Op::CallSuperSpread | Op::RetDerived | Op::GenInit | Op::Yield | Op::YieldResult | Op::RetGen | Op::IterOpen | Op::IterClose | Op::YieldStarStep | Op::YieldOpen | Op::AsyncInit | Op::Await | Op::RetAsync |
         Op::AIterOpen | Op::AIterNext | Op::AIterUnpack | Op::AYsUnpack | Op::AIterClose | Op::AIterCloseT | Op::AIterCheck | Op::AYsCall |
         Op::ThrowConst
     };
@@ -2735,6 +2735,21 @@ impl Vm {
                         pc = next;
                     }
                     Op::Throw => { std::hint::cold_path(); throw!(r!(a!())) }
+                    Op::ArrayPut => {
+                        std::hint::cold_path();
+                        gate!();
+                        tri!(crate::bi_array::prelude_put(realm, r!(a!()), r!(b!()), r!(c!())));
+                        pc = next;
+                    }
+                    Op::ForInNext => {
+                        let base = $x as usize;
+                        let Some(found) = realm.for_in_quick(r!(base), r!(base + 2), r!(base + 1)) else { run_cold!() };
+                        if let Some((key, i)) = found {
+                            r!(a!()) = key;
+                            r!(base + 1) = Value::int(i);
+                        }
+                        jump!(found.is_none(), nextx!(), sbx!())
+                    }
                     Op::ForInOpen => {
                         std::hint::cold_path();
                         let recv = r!(b!());
