@@ -458,6 +458,8 @@ pub struct RealmState {
     /// The prototype epoch and the proof that the stock array chain has no named indices.
     array_push_proof: (u64, bool),
     pub(crate) array_ctor: Value,
+    /// The getter `Array[Symbol.species]` of the start.
+    pub(crate) array_species: Value,
     pub error_proto: Obj,
     pub s_object: ShapeId,
     pub s_array: ShapeId,
@@ -530,6 +532,7 @@ impl RealmState {
             .for_each(|o| o.fix(m));
         self.error_protos.fix(m);
         self.array_ctor.fix(m);
+        self.array_species.fix(m);
         self.args_iter.fix(m);
         self.bigint_intrinsics.fix(m);
         self.symbol_ctor.fix(m);
@@ -615,6 +618,7 @@ impl RealmState {
                 array_proto,
                 array_push_proof: (0, false),
                 array_ctor: Value::UNDEFINED,
+                array_species: Value::UNDEFINED,
                 error_proto,
                 s_object,
                 s_array,
@@ -1519,6 +1523,15 @@ impl Realm {
         clean
     }
 
+    /// Is `o` an array with no own named property, and are `constructor` and `Symbol.species` still those of the start? Then the array
+    /// methods make a plain array, and the two reads call no script.
+    pub(crate) fn has_stock_species(&self, o: Obj) -> bool {
+        o.shape(&self.shapes) == self.s_array
+            && !o.has_flag(F_HOST | F_LAZYM)
+            && matches!(self.slot_at(self.array_proto, self.k_constructor), Some(Slot::Data(c)) if c == self.array_ctor)
+            && Realm::obj(self.array_ctor).and_then(|c| self.slot_at(c, self.wk[crate::bi_symbol::SPECIES])).is_some_and(|s| matches!(s, Slot::Acc(get, _) if get == self.array_species))
+    }
+
     /// What `o` itself holds for `key`.
     fn slot_at(&self, o: Obj, key: Str) -> Option<Slot> {
         let e = self.shapes.find(o.shape(&self.shapes), key)?;
@@ -1953,6 +1966,10 @@ impl Realm {
     pub fn get_field_slow(&mut self, fb: &mut Feedback, site: usize, name: Str, recv: Value) -> R<Got> {
         #[cfg(test)]
         SLOW_GETS.with(|n| n.set(n.get() + 1));
+        // The length of an array is in its elements, not in its shape.
+        if name == self.k_length && let Some(o) = Realm::obj(recv).filter(|o| self.is_array(*o)) {
+            return Ok(Got::Val(Realm::num(o.len() as f64)));
+        }
         let Some(o) = Realm::obj(recv) else {
             // The `length` of a string is no property of the prototype chain.
             return if name == self.k_length { self.get_prop_g(recv, Key::Name(name)) } else { self.get_prim_field(fb, site, name, recv) };

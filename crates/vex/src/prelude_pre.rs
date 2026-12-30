@@ -49,6 +49,7 @@ pub(crate) const PRE: &[(&str, Pd)] = &[
     ("need", Func("need")),
     ("obj", Func("obj")),
     ("len", Func("len")),
+    ("toLen", Func("toLen")),
     ("int", Func("int")),
     ("check", Func("check")),
     ("bound", Func("bound")),

@@ -95,8 +95,9 @@ function obj(v) {
   return Object(v);
 }
 // `ToLength(a.length)`.
-function len(a) {
-  var n = +a.length;
+function len(a) { return toLen(a.length); }
+function toLen(n) {
+  n = +n;
   if (!(n > 0)) return 0;
   return n > 9007199254740991 ? 9007199254740991 : n - n % 1;
 }
@@ -230,16 +231,19 @@ function map_groupBy(items, cb) {
 function array_keys() { return arrayIterator(obj(this), 0); }
 function array_values() { return arrayIterator(obj(this), 1); }
 function array_entries() { return arrayIterator(obj(this), 2); }
+// These methods run often on a short list, so each has the common case of `obj`, `len`, `need` and `bound` in place of the call.
 function array_forEach(cb, thisArg = undefined) {
-  var a = obj(this), n = len(a);
-  need(cb);
-  var f = bound(cb, thisArg);
+  var a = typeof this === 'object' && this !== null ? this : obj(this), n = a.length;
+  if (typeof n !== 'number' || n >>> 0 !== n) n = toLen(n);
+  if (typeof cb !== 'function') need(cb);
+  var f = thisArg === undefined ? cb : bind(cb, thisArg);
   for (var i = 0; i < n; i++) forEachStep(f, a, i);
 }
-function array_map(cb) {
-  var a = obj(this), n = len(a);
-  need(cb);
-  var r = arraySpecies(a, n), f = bound(cb, arguments[1]);
+function array_map(cb, thisArg = undefined) {
+  var a = typeof this === 'object' && this !== null ? this : obj(this), n = a.length;
+  if (typeof n !== 'number' || n >>> 0 !== n) n = toLen(n);
+  if (typeof cb !== 'function') need(cb);
+  var r = arraySpecies(a, n), f = thisArg === undefined ? cb : bind(cb, thisArg);
   for (var i = 0; i < n; i++) {
     if (i in a) arrayPut(r, i, f(a[i], i, a));
   }
@@ -267,10 +271,11 @@ async function array_fromAsync(items) {
   r.length = i;
   return r;
 }
-function array_filter(cb) {
-  var a = obj(this), n = len(a);
-  need(cb);
-  var r = arraySpecies(a, 0), f = bound(cb, arguments[1]), k = 0;
+function array_filter(cb, thisArg = undefined) {
+  var a = typeof this === 'object' && this !== null ? this : obj(this), n = a.length;
+  if (typeof n !== 'number' || n >>> 0 !== n) n = toLen(n);
+  if (typeof cb !== 'function') need(cb);
+  var r = arraySpecies(a, 0), f = thisArg === undefined ? cb : bind(cb, thisArg), k = 0;
   for (var i = 0; i < n; i++) {
     if (!(i in a)) continue;
     var v = a[i];
@@ -306,57 +311,63 @@ function array_reduceRight(cb) {
   }
   return acc;
 }
-function array_some(cb) {
-  var a = obj(this), n = len(a);
-  need(cb);
-  var f = bound(cb, arguments[1]);
+function array_some(cb, thisArg = undefined) {
+  var a = typeof this === 'object' && this !== null ? this : obj(this), n = a.length;
+  if (typeof n !== 'number' || n >>> 0 !== n) n = toLen(n);
+  if (typeof cb !== 'function') need(cb);
+  var f = thisArg === undefined ? cb : bind(cb, thisArg);
   for (var i = 0; i < n; i++) {
     if (i in a && f(a[i], i, a)) return true;
   }
   return false;
 }
-function array_every(cb) {
-  var a = obj(this), n = len(a);
-  need(cb);
-  var f = bound(cb, arguments[1]);
+function array_every(cb, thisArg = undefined) {
+  var a = typeof this === 'object' && this !== null ? this : obj(this), n = a.length;
+  if (typeof n !== 'number' || n >>> 0 !== n) n = toLen(n);
+  if (typeof cb !== 'function') need(cb);
+  var f = thisArg === undefined ? cb : bind(cb, thisArg);
   for (var i = 0; i < n; i++) {
     if (i in a && !f(a[i], i, a)) return false;
   }
   return true;
 }
-function array_find(cb) {
-  var a = obj(this), n = len(a);
-  need(cb);
-  var f = bound(cb, arguments[1]);
+function array_find(cb, thisArg = undefined) {
+  var a = typeof this === 'object' && this !== null ? this : obj(this), n = a.length;
+  if (typeof n !== 'number' || n >>> 0 !== n) n = toLen(n);
+  if (typeof cb !== 'function') need(cb);
+  var f = thisArg === undefined ? cb : bind(cb, thisArg);
   for (var i = 0; i < n; i++) {
     var v = a[i];
     if (f(v, i, a)) return v;
   }
   return undefined;
 }
-function array_findIndex(cb) {
-  var a = obj(this), n = len(a);
-  need(cb);
-  var f = bound(cb, arguments[1]);
+function array_findIndex(cb, thisArg = undefined) {
+  var a = typeof this === 'object' && this !== null ? this : obj(this), n = a.length;
+  if (typeof n !== 'number' || n >>> 0 !== n) n = toLen(n);
+  if (typeof cb !== 'function') need(cb);
+  var f = thisArg === undefined ? cb : bind(cb, thisArg);
   for (var i = 0; i < n; i++) {
     if (f(a[i], i, a)) return i;
   }
   return -1;
 }
-function array_findLast(cb) {
-  var a = obj(this), n = len(a);
-  need(cb);
-  var f = bound(cb, arguments[1]);
+function array_findLast(cb, thisArg = undefined) {
+  var a = typeof this === 'object' && this !== null ? this : obj(this), n = a.length;
+  if (typeof n !== 'number' || n >>> 0 !== n) n = toLen(n);
+  if (typeof cb !== 'function') need(cb);
+  var f = thisArg === undefined ? cb : bind(cb, thisArg);
   for (var i = n - 1; i >= 0; i--) {
     var v = a[i];
     if (f(v, i, a)) return v;
   }
   return undefined;
 }
-function array_findLastIndex(cb) {
-  var a = obj(this), n = len(a);
-  need(cb);
-  var f = bound(cb, arguments[1]);
+function array_findLastIndex(cb, thisArg = undefined) {
+  var a = typeof this === 'object' && this !== null ? this : obj(this), n = a.length;
+  if (typeof n !== 'number' || n >>> 0 !== n) n = toLen(n);
+  if (typeof cb !== 'function') need(cb);
+  var f = thisArg === undefined ? cb : bind(cb, thisArg);
   for (var i = n - 1; i >= 0; i--) {
     if (f(a[i], i, a)) return i;
   }
@@ -367,10 +378,10 @@ function array_flat() {
   flatten(r, a, n, d, 0);
   return r;
 }
-function array_flatMap(cb) {
+function array_flatMap(cb, thisArg = undefined) {
   var a = obj(this), n = len(a);
   need(cb);
-  var r = arraySpecies(a, 0), f = bound(cb, arguments[1]);
+  var r = arraySpecies(a, 0), f = bound(cb, thisArg);
   flatten(r, a, n, 1, 0, f);
   return r;
 }
