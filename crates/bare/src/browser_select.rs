@@ -231,8 +231,9 @@ pub(crate) fn value_of(doc: &Document, o: NodeId) -> String {
     get(doc, o, "value").map_or_else(|| text_of(doc, o), str::to_string)
 }
 
-fn value_is<E: Eng>(d: &Dom<E>, doc: &Document, o: NodeId, want: &str) -> bool {
-    match get_in(d, doc, o, "value") {
+/// `value`: the atom of the name `value`.
+fn value_is(doc: &Document, o: NodeId, value: Option<Atom>, want: &str) -> bool {
+    match value.and_then(|a| doc.attr(o, a)) {
         Some(v) => v == want,
         None => text_of(doc, o) == want,
     }
@@ -249,7 +250,8 @@ impl<E: Eng> Dom<E> {
         let (list, attrs, multiple, size1) = {
             let doc = self.doc.borrow();
             let list = collect(&doc, &mut it, select)?;
-            let attrs: Vec<bool> = list.iter().map(|&o| has_in(self, &doc, o, "selected")).collect();
+            let selected = atom(self, &doc, "selected");
+            let attrs: Vec<bool> = list.iter().map(|&o| selected.is_some_and(|a| doc.attr(o, a).is_some())).collect();
             let multiple = has(&doc, select, "multiple");
             (list, attrs, multiple, !multiple && display_size(&doc, select) == 1)
         };
@@ -713,9 +715,10 @@ fn set_select_value<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, 
     let mut at = None;
     {
         let doc = d.doc.borrow();
+        let value = atom(d, &doc, "value");
         for (i, &o) in opts.iter().enumerate() {
             s.charge(1)?;
-            if value_is(d, &doc, o, &want) {
+            if value_is(&doc, o, value, &want) {
                 at = Some(i);
                 break;
             }
