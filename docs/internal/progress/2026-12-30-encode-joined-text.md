@@ -1,7 +1,7 @@
 # `TextEncoder.encode` joins its text first
 
 #1659 made the encoder read a joined string piece by piece. A stream that encodes many joined strings then ran more instructions: the row
-`streams_load flow 10` rose by 2.8% in the full matrix on 3ad9ea7cf. `encode` now makes the text flat once, as it did before #1659.
+`streams_load flow 10` rose by 2.8% in the full matrix on 3ad9ea7cf. `encode` now makes the text flat once, and later reads of the same string find it flat. The row is now below its value before #1659.
 
 Machine: archMachine (Ryzen 9 5900HX), shared with other builds. Base 3ad9ea7cf, new 9275c3d18, glibc.
 
