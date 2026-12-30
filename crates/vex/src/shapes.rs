@@ -506,6 +506,7 @@ impl Shapes {
 
     /// The prototype `proto` got a setter or a read-only property. A site may have a cached add of that name for the objects that `new` made
     /// (`Realm::set_field_slow`), so the next objects get another root, with shapes that no site knows.
+    #[cold]
     pub(crate) fn guarded(&mut self, proto: NonNull<u8>) {
         let p = addr_bits(Some(proto));
         if self.made.remove(&p).is_some() {

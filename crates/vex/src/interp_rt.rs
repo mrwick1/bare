@@ -97,8 +97,6 @@ pub const POLY: u8 = 3;
 pub const MEGA: u8 = 4;
 /// Entries of a polymorphic site.
 const POLY_MAX: usize = 4;
-/// See [`Feedback::poly_find`].
-const POLY_MOVES: u8 = 8;
 /// The default of `Realm::evac_min`: an evacuation gives back at least 4 MiB net.
 const EVAC_MIN: usize = 4 << 20;
 /// Bit of `to` in a pool entry of a read site: the entry is a prototype entry, and the other bits are its index in `Feedback::protos`.
@@ -174,8 +172,10 @@ impl ProtoHit {
 #[derive(Clone, Copy, Debug, Default)]
 struct Poly {
     n: u8,
-    /// How many times an entry of the pool went to the record.
-    moves: u8,
+    /// How many times `last` missed the record with no miss of another shape between (see [`Poly::missed`]).
+    missed: u8,
+    /// The shape that missed the record last.
+    last: u32,
     e: [(u32, u32, u32); POLY_MAX],
 }
 
@@ -193,6 +193,19 @@ pub struct Feedback {
     /// The template object of each tagged template site (`GetTemplate`): the site and the object.
     pub tmpl: Vec<(u32, Value)>,
     pub ready: bool,
+}
+
+impl Poly {
+    /// `shape` missed the record of the site: must its entry go there? The next object of this shape then hits in the loop: a class whose
+    /// objects got more room (`Shapes::made_root`) leaves the old shape behind. Only after 16 misses with no other shape between, because the
+    /// move is lost work at a site whose shapes take turns.
+    fn missed(&mut self, shape: u32) -> bool {
+        if std::mem::replace(&mut self.last, shape) != shape {
+            self.missed = 0;
+        }
+        self.missed = (self.missed + 1) % 16;
+        self.missed == 0
+    }
 }
 
 impl Feedback {
@@ -284,9 +297,7 @@ impl Feedback {
         }
         let p = &mut self.poly[c.poly as usize];
         let i = p.e[..p.n as usize].iter().find(|e| e.0 == key && e.2 & PROTO != 0)?.2 & !PROTO;
-        // As in `poly_find`.
-        if p.moves < POLY_MOVES {
-            p.moves += 1;
+        if p.missed(key) {
             (c.shape, c.loc, c.to) = (0, i, key);
         }
         Some(i as usize)
@@ -305,10 +316,7 @@ impl Feedback {
         }
     }
 
-    /// The pool entry of a `POLY` site for `shape`.
-    ///
-    /// The entry goes to the record, so the next object of this shape hits in the loop: a class whose objects got more room
-    /// (`Shapes::made_root`) leaves the old shape behind. It goes there `POLY_MOVES` times only: a site whose shapes take turns keeps one.
+    /// The pool entry of a `POLY` site for `shape`. It may go to the record (`Poly::missed`).
     fn poly_find(&mut self, site: usize, shape: u32) -> Option<(u32, u32)> {
         let c = &mut self.caches[site];
         if c.state != POLY {
@@ -316,8 +324,7 @@ impl Feedback {
         }
         let p = &mut self.poly[c.poly as usize];
         let e = *p.e[..p.n as usize].iter().find(|e| e.0 == shape)?;
-        if e.2 & PROTO == 0 && p.moves < POLY_MOVES {
-            p.moves += 1;
+        if e.2 & PROTO == 0 && p.missed(shape) {
             (c.shape, c.loc, c.to) = e;
         }
         Some((e.1, e.2))
@@ -2382,8 +2389,24 @@ impl Realm {
         self.set_prop_g(o.value(), Key::Name(name), v)
     }
 
-    /// A field of a class or of an object literal at a site: an add that the cache of the site did not answer. The site caches adds only.
-    pub(crate) fn define_field_slow(&mut self, fb: &mut Feedback, site: usize, name: Str, o: Obj, v: Value) -> R<()> {
+    /// A field of a class or of an object literal at a site. The site caches adds only.
+    #[inline(never)]
+    pub(crate) fn define_field(&mut self, fb: &mut Feedback, site: usize, name: Str, o: Obj, v: Value) -> R<()> {
+        let c = &fb.caches[site];
+        if c.shape == o.shape(&self.shapes).raw() {
+            // SAFETY: as in `set_field`; each entry of this site is an add (`define_field_slow`).
+            unsafe {
+                o.write_loc(c.loc, v);
+                if o.set_shape_id(c.to) {
+                    return Ok(());
+                }
+            }
+        }
+        self.define_field_slow(fb, site, name, o, v)
+    }
+
+    /// `define_field`: an add that the cache of the site did not answer.
+    fn define_field_slow(&mut self, fb: &mut Feedback, site: usize, name: Str, o: Obj, v: Value) -> R<()> {
         let id = o.shape(&self.shapes);
         let plain = !o.is_kind(K_PROXY) && !o.has_flag(F_HOST | F_LAZY | F_LAZYM | F_NOEXT) && self.shapes.cacheable(id) && self.shapes.get(id).layout == Layout::Object;
         if !plain || o == self.global || self.shapes.find(id, name).is_some() {

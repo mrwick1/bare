@@ -896,6 +896,7 @@ impl Obj {
     }
 
     /// The object got a property with `attrs`. A setter or a read-only property stops a write to the objects below it.
+    #[inline]
     fn guard(self, shapes: &mut Shapes, attrs: u8) {
         if attrs & (A_ACC | A_W) != A_W {
             shapes.guarded(self.0);
