@@ -1,5 +1,4 @@
-//! The short way to the width of an ASCII word (`FaceTables::ascii_width`) against the long one (`unit_width`), and the pieces of a text
-//! against the pieces of the same text with a letter that has no short way.
+//! The short way to the width of an ASCII word (`FaceTables::ascii_width`) against the long one (`unit_width`).
 use crate::face_tables::FaceTables;
 use std::sync::Arc;
 
