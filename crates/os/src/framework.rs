@@ -9,12 +9,13 @@ pub type P = *const c_void;
 
 /// `framework!(NAME, "path", { fn Function(types) -> type; } { constants; })`: a struct with the functions and the constants of a framework,
 /// and `NAME::get()`, which opens the framework once. A constant is the object that the symbol points to.
+#[macro_export]
 macro_rules! framework {
     ($api:ident, $path:literal, { $(fn $f:ident($($a:ty),*) $(-> $r:ty)?;)* } { $($c:ident;)* }) => {
         #[allow(non_snake_case, non_upper_case_globals)]
         pub struct $api {
             $(pub $f: unsafe extern "C" fn($($a),*) $(-> $r)?,)*
-            $(pub $c: crate::framework::P,)*
+            $(pub $c: $crate::framework::P,)*
         }
         // SAFETY: functions and constant objects of a framework that is never closed.
         unsafe impl Send for $api {}
@@ -24,7 +25,7 @@ macro_rules! framework {
             pub fn get() -> Option<&'static $api> {
                 static API: std::sync::OnceLock<Option<$api>> = std::sync::OnceLock::new();
                 API.get_or_init(|| {
-                    let lib = crate::dl::Lib::open($path)?;
+                    let lib = $crate::dl::Lib::open($path)?;
                     // SAFETY: each type is the one of the declaration in the headers of the framework, and a constant is a pointer to an object.
                     #[allow(clippy::missing_transmute_annotations)]
                     unsafe {
@@ -39,7 +40,7 @@ macro_rules! framework {
         }
     };
 }
-pub(crate) use framework;
+pub use framework;
 
 framework!(CoreFoundation, "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", {
     fn CFRelease(P);
@@ -55,7 +56,10 @@ framework!(CoreFoundation, "/System/Library/Frameworks/CoreFoundation.framework/
     fn CFStringCreateWithBytes(P, *const u8, isize, u32, u8) -> P;
     fn CFStringGetCString(P, *mut c_char, isize, u32) -> u8;
     fn CFURLGetFileSystemRepresentation(P, u8, *mut u8, isize) -> u8;
-} {});
+    fn CFPreferencesCopyAppValue(P, P) -> P;
+} {
+    kCFPreferencesCurrentApplication;
+});
 
 /// `kCFTypeDictionaryKeyCallBacks`, `kCFTypeDictionaryValueCallBacks` and `kCFTypeSetCallBacks`: structs, so their address is what a call takes.
 struct CallBacks([usize; 3]);

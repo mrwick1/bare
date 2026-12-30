@@ -7,7 +7,7 @@
 - **Network.** DNS with its own client. HTTP/1.1 and HTTP/2 with HPACK. TLS 1.3 and 1.2. Redirects, a cookie jar, `gzip`, `deflate` and Brotli bodies, an RFC 9111 reply cache and a disk cache. WebSocket with `permessage-deflate`. Downloads with resume, retry, parallel ranges and a queue. Session import and export (cookies, `localStorage`, `sessionStorage`).
 - **HTML and CSS.** The HTML tokenizer and tree builder, with encoding detection. A CSS parser and cascade with selectors, `calc()`, custom properties, `@media`, `@supports`, `@font-face`, `@keyframes`, transitions, transforms and modern color spaces.
 - **Layout and paint.** Block, inline, float, flex, grid and table layout, positioning, scrolling and form controls. Text from built-in Noto fonts. Inline SVG, `<canvas>`, and PNG, JPEG, WebP and GIF images.
-- **Window.** A Wayland window with pointer and keyboard input. A page can also paint to a PNG with no window.
+- **Window.** A window (Wayland, or Cocoa on a Mac) with pointer and keyboard input. A page can also paint to a PNG with no window.
 - **Vex.** A JavaScript engine with a bytecode interpreter, shapes and inline caches, a non-moving garbage collector, promises, generators, `async` functions, modules, regular expressions and `Intl`. It passes 29,217 test262 tests.
 - **Agents.** `bare-drive` runs user journeys through the real input path. `bare-mcp` is an MCP server on top of it. 48 public-site journeys run on `bare`.
 
@@ -49,7 +49,7 @@ cargo run -p bare -- http://example.com --layout   # print the place and size of
 cargo run -p bare -- http://example.com --resources # download and list the scripts and style sheets of the page
 cargo run -p bare -- http://example.com --run      # load the page, run its scripts, timers and fetch calls, print a short status
 cargo run -p bare -- --paint=out.png page.html     # paint a local file into a PNG, with no network
-cargo run -p bare -- --window page.html            # open a Wayland window that shows the painted page (a local file or an http(s) URL)
+cargo run -p bare -- --window page.html            # open a window that shows the painted page (a local file or an http(s) URL)
 cargo run -p bare-drive -- STEPS                   # run a step file (a user journey); --window shows it
 cargo run -p bare-mcp                              # an MCP server over stdio: agents run journeys (headless, or a window on WAYLAND_DISPLAY)
 cargo test --workspace

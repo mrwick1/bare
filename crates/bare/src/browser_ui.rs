@@ -90,6 +90,13 @@ pub struct KeyInput {
     pub mods: Mods,
 }
 
+/// The key that does on Linux what `k` does on a Mac, for the default actions. The page sees `k` itself.
+pub(crate) fn mac_key(k: &KeyInput) -> Option<KeyInput> {
+    let m = k.mods;
+    let (key, m) = bare_window::mac::shortcut(&k.key, bare_window::Mods { shift: m.shift, ctrl: m.ctrl, alt: m.alt, meta: m.meta })?;
+    Some(KeyInput { key: key.to_string(), mods: Mods { shift: m.shift, ctrl: m.ctrl, alt: m.alt, meta: m.meta }, ..k.clone() })
+}
+
 /// The fields of the events that the window makes, and of the events that `new MouseEvent(...)` and the like make.
 #[derive(Clone, Default)]
 pub(crate) struct Ui {
@@ -897,6 +904,8 @@ impl<E: Eng> Dom<E> {
     }
 
     fn key_default(&self, it: &mut E::Vm, k: &KeyInput) -> R<E, ()> {
+        let mac = cfg!(target_os = "macos").then(|| mac_key(k)).flatten();
+        let k = mac.as_ref().unwrap_or(k);
         if let Some(cmd) = clipboard::command(k) {
             return self.clip_key(it, cmd);
         }

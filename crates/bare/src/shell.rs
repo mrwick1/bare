@@ -974,7 +974,9 @@ impl App for Shell {
                     ui = true;
                 }
                 let was = shell_page::focused(self.page());
-                let out = self.keys.key(Key { key, ctrl: mods.ctrl, alt: mods.alt, meta: mods.meta }, pressed, Instant::now());
+                // The shell takes the Mac shortcuts as the ones it knows. A release has the name of the press, so that both are eaten.
+                let (name, m) = cfg!(target_os = "macos").then(|| bare_window::mac::shortcut(key, *mods)).flatten().unwrap_or((key, *mods));
+                let out = self.keys.key(Key { key: name, ctrl: m.ctrl, alt: m.alt, meta: m.meta }, pressed, Instant::now());
                 ui |= !out.acts.is_empty() || (out.eat && self.keys.mode != Mode::Normal);
                 if !out.eat {
                     self.page().event(event, ctl);
