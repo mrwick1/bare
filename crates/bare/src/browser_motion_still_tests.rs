@@ -51,3 +51,23 @@ fn the_time_moves_between_tasks() {
     b.run_scheduled_tasks(100).unwrap();
     assert_eq!(js(&mut b, "String(seen.length) + (seen[0] > 0) + (seen[0] === seen[1]) + (seen[2] >= seen[0] + 30)"), "3truetruetrue");
 }
+
+/// A frame soon after a read does not sample the animations again: each sample restyles their elements.
+#[test]
+fn a_frame_soon_after_a_read_keeps_the_sample() {
+    let mut b = page();
+    js(&mut b, "a.className = 'go'; x(a)");
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let from = std::time::Instant::now();
+        let p = js(&mut b, "String(x(a))");
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        b.dom.motion_time_is(b.dom.now_ms());
+        let q = js(&mut b, "String(x(a))");
+        if from.elapsed().as_millis() < 12 {
+            assert_eq!(p, q);
+            return;
+        }
+    }
+    panic!("the machine is too slow for this test");
+}
