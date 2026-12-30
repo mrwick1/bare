@@ -742,24 +742,31 @@ impl<E: Eng> Dom<E> {
 
     /// The other radios of the group of `t`: same `name`, same form owner, same tree.
     pub(crate) fn radio_group(&self, it: &mut E::Vm, t: NodeId) -> R<E, Vec<NodeId>> {
-        let (name, root) = {
-            let doc = self.doc.borrow();
-            let Some(name) = attr(&doc, t, "name").filter(|s| !s.is_empty()).map(str::to_string) else { return Ok(Vec::new()) };
-            (name, doc.root())
-        };
-        let owner = self.form_owner(it, t)?;
         let all: Vec<NodeId> = {
             let doc = self.doc.borrow();
-            let mut out = Vec::new();
-            let (mut cur, mut depth) = (root, 0);
-            while let Some((c, d)) = nd::next_in(&doc, root, cur, depth) {
-                (cur, depth) = (c, d);
-                if c != t && is_tag(&doc, c, "input") && nd::input_kind(&doc, c) == "radio" && attr(&doc, c, "name") == Some(name.as_str()) {
-                    out.push(c);
+            let Some(name) = attr(&doc, t, "name").filter(|s| !s.is_empty()) else { return Ok(Vec::new()) };
+            let mut kept = self.named_inputs.borrow_mut();
+            if kept.0 != Some(doc.name_revision()) {
+                kept.1.clear();
+                let input = doc.find_atom("input");
+                let (mut cur, mut depth) = (doc.root(), 0);
+                while let Some((c, d)) = nd::next_in(&doc, doc.root(), cur, depth) {
+                    (cur, depth) = (c, d);
+                    if matches!(*doc.data(c), NodeData::Element { name, .. } if Some(name) == input)
+                        && !doc.is_foreign(c)
+                        && let Some(name) = doc.attr(c, Atom::NAME)
+                    {
+                        kept.1.entry(name.into()).or_default().push(c);
+                    }
                 }
+                kept.0 = Some(doc.name_revision());
             }
-            out
+            kept.1.get(name).into_iter().flatten().copied().filter(|&c| c != t && nd::input_kind(&doc, c) == "radio").collect()
         };
+        if all.is_empty() {
+            return Ok(all);
+        }
+        let owner = self.form_owner(it, t)?;
         let mut group = Vec::new();
         for n in all {
             if self.form_owner(it, n)? == owner {
