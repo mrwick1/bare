@@ -27,7 +27,7 @@ pub fn sync(doc: &mut Document, styles: &Styles) {
     let mut nodes = Vec::with_capacity(pairs.len());
     let mut depth = 0;
     let mut show = |doc: &mut Document, el: NodeId, which: u8, text: String| nodes.push((doc.show_pseudo(el, which, &text), el, which));
-    let walked = pairs.iter().any(|&(el, which)| doc.node_at(el as usize).and_then(|el| styles.generated(el, which)).is_some_and(|s| asks(s)));
+    let walked = pairs.iter().any(|&(el, which)| doc.node_at(el as usize).and_then(|el| styles.generated(el, which)).is_some_and(|s| reads(s) & ASKS != 0));
     if walked {
         let mut texts = Vec::with_capacity(pairs.len());
         crate::counters::walk(doc, styles, &mut |el, which, scopes| {
@@ -53,9 +53,21 @@ pub fn sync(doc: &mut Document, styles: &Styles) {
     styles.set_letters(letters);
 }
 
+/// The text of a box depends on the boxes before it: a counter or a quote.
+const ASKS: u8 = 1;
+/// The text of a box reads an attribute (`attr(x)`).
+const ATTRS: u8 = 2;
+
+/// What the `content` of a style reads. The cascade asks once for each different style and keeps the sum (`Styles::texts`).
+pub(crate) fn reads(style: &ComputedStyle) -> u8 {
+    let Value::Number(id) = style.picture(Property::Content) else { return 0 };
+    let Some(t) = crate::urls::get(id as u32) else { return 0 };
+    (if t.contains("counter") || t.contains("-quote") { ASKS } else { 0 }) | (if t.contains("attr(") { ATTRS } else { 0 })
+}
+
 /// Does the `content` of any style read an attribute (`attr(x)`)? Then a change of that attribute changes the text of a box and no style.
 pub fn reads_attrs(styles: &Styles) -> bool {
-    styles.any_style(|s| matches!(s.picture(Property::Content), Value::Number(id) if crate::urls::get(id as u32).is_some_and(|t| t.contains("attr("))))
+    styles.texts() & ATTRS != 0
 }
 
 /// Can a text get or lose its `::first-letter` when nothing at its element changed?
@@ -66,13 +78,7 @@ pub fn reads_far(styles: &Styles) -> bool {
 /// Can the text of a generated box change when nothing at its element changed (a counter, a quote, `attr(x)`)? After `sync`,
 /// `Document::pseudo_since` has these boxes.
 pub fn reads_text(styles: &Styles) -> bool {
-    styles.has_generated() && (styles.any_style(asks) || reads_attrs(styles))
-}
-
-/// Does the text of the box depend on the boxes before it?
-fn asks(style: &ComputedStyle) -> bool {
-    let v = style.picture(Property::Content);
-    matches!(v, Value::Number(id) if crate::urls::get(id as u32).is_some_and(|t| t.contains("counter") || t.contains("-quote")))
+    styles.has_generated() && styles.texts() != 0
 }
 
 fn text(doc: &Document, styles: &Styles, el: NodeId, style: &ComputedStyle, counter: &dyn Fn(&str) -> Vec<i32>, depth: &mut usize) -> String {
