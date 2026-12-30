@@ -490,6 +490,8 @@ pub struct RealmState {
     pub array_proto: Obj,
     /// The prototype epoch and the proof that the stock array chain has no named indices.
     array_push_proof: (u64, bool),
+    /// The last shape of a function with the `Symbol.hasInstance` of `Function.prototype`, and the `Shapes::proto_epoch` at which that was so.
+    plain_instance: (u32, u64),
     pub(crate) array_ctor: Value,
     /// The getter `Array[Symbol.species]` of the start.
     pub(crate) array_species: Value,
@@ -650,6 +652,7 @@ impl RealmState {
                 function_proto,
                 array_proto,
                 array_push_proof: (0, false),
+                plain_instance: (0, 0),
                 array_ctor: Value::UNDEFINED,
                 array_species: Value::UNDEFINED,
                 error_proto,
@@ -1312,7 +1315,14 @@ impl Realm {
     }
 
     pub fn to_int32(f: f64) -> i32 {
-        if f.is_finite() { (f.trunc() % 4294967296.0) as i64 as i32 } else { 0 }
+        // Below 2^63 the cast is exact, and its low bits are the answer (NaN gives 0). It gives the first or the last `i64` for the others.
+        let i = f as i64;
+        if i > i64::MIN && i < i64::MAX {
+            i as i32
+        } else {
+            std::hint::cold_path();
+            if f.is_finite() { (f % 4294967296.0) as i64 as i32 } else { 0 }
+        }
     }
 
     /// A number as a value: an integer when it is one (and not -0).
@@ -2588,10 +2598,23 @@ impl Realm {
     pub fn instance_of(&mut self, x: Value, f: Value) -> R<bool> {
         let Some(fo) = Realm::obj(f) else { return self.type_error("the right side of instanceof is not an object") };
         self.fn_props(fo);
+        let id = fo.shape(&self.shapes).raw();
+        if self.plain_instance == (id, self.shapes.proto_epoch()) && fo.is_callable() {
+            return self.ordinary_has_instance(fo, x);
+        }
         let key = self.wk[crate::bi_symbol::HAS_INSTANCE];
         match self.lookup_g(fo, key) {
             None => {}
-            Some(Slot::Data(h)) if self.native_id(h).is_some_and(|i| self.natives[i].name == crate::bi_symbol::HAS_INSTANCE_NAME) => {}
+            Some(Slot::Data(h)) if self.native_id(h).is_some_and(|i| self.natives[i].name == crate::bi_symbol::HAS_INSTANCE_NAME) => {
+                // The property of `Function.prototype` is read-only, so the answer stays until an object of the chain changes.
+                if self.shapes.cacheable(fo.shape(&self.shapes))
+                    && !fo.has_flag(F_HOST)
+                    && let Some(hit) = self.proto_target(self.proto_of(fo), key, false)
+                    && hit.holder == self.function_proto
+                {
+                    self.plain_instance = (id, self.shapes.proto_epoch());
+                }
+            }
             Some(s) => {
                 let h = match self.got(Some(s), Key::Name(key), f)? {
                     Got::Val(h) => h,
