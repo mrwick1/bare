@@ -78,6 +78,7 @@ fn encode(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
     } else {
         let src = rt.to_str(src)?;
         work(rt, src.len())?;
+        let src = rt.flat(src);
         rt.text(src)
     };
     let proto = rt.buffer_intrinsic("Uint8Array");

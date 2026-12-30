@@ -484,8 +484,13 @@ impl<'a> Fc<'a> {
         }
         let mut h = Hoist::default();
         self.hoist_list(list, true, &mut h);
-        // The top-level `let`, `const` and `class` names are variables of the script (a register, or a context slot when a function
-        // uses them), not properties of the global object: they have a dead zone, and a `const` cannot be assigned.
+        // The top-level `let`, `const` and `class` names are variables of the script, not properties of the global object: they have a dead
+        // zone, and a `const` cannot be assigned. A function of another script can read and write them while this script runs, so they are
+        // in context slots, as if a function here used them. The code of an `eval` has its own lexical names.
+        let global_lex = if self.eval { &[][..] } else { &h.lex[..] };
+        for (n, ..) in global_lex {
+            self.cap.entry(n.clone()).or_default().push(u32::MAX - 1);
+        }
         let mut decls: Vec<Decl<'a>> = h.lex.iter().map(|(n, k, e)| Decl { name: n.clone(), kind: *k, end: *e, reg: None }).collect();
         let local_vars = self.eval && self.strict;
         if local_vars {
@@ -498,24 +503,14 @@ impl<'a> Fc<'a> {
             decls.push(Decl { name: Cow::Borrowed("this"), kind: VK::Var, end: 0, reg: None });
         }
         let mark = if decls.is_empty() { None } else { Some(self.enter(Span { start: 0, end: u32::MAX }, &decls, false)?) };
-        // The scripts that run later read these names through the global lexical environment of the realm. A name in a context slot is
-        // declared now (`DeclLex`). A name in a register stays there, so a loop at the top level keeps its speed: the script checks the
-        // name now (`CheckLex`) and hands its value over at the end.
-        // The code of an `eval` has its own lexical names: nothing is declared for the scripts that run later.
-        let (mut in_regs, global_lex) = (Vec::new(), if self.eval { &[][..] } else { &h.lex[..] });
-        for (n, k, _) in global_lex {
-            let s = self.site_of(n)?;
-            match self.find_var(n) {
-                Some(Var { home: Home::Ctx { slot, .. }, .. }) => {
-                    let slot = *slot;
-                    self.op(if *k == VK::Const { Op::DeclLexC } else { Op::DeclLex }, slot, s, 0);
-                }
-                Some(Var { home: Home::Reg(r), .. }) => {
-                    let r = *r;
-                    self.op(Op::CheckLex, 0, s, 0);
-                    in_regs.push((r, n.clone(), *k == VK::Const));
-                }
-                None => {}
+        // The scripts of the realm read these names through its global lexical environment. A script with a name that exists already declares
+        // none of its names.
+        for op in [Op::CheckLex, Op::DeclLex] {
+            for (n, k, _) in global_lex.iter().filter(|_| op == Op::DeclLex || global_lex.len() > 1) {
+                let s = self.site_of(n)?;
+                let Some(Var { home: Home::Ctx { slot, .. }, .. }) = self.find_var(n) else { unreachable!("a captured name") };
+                let slot = *slot;
+                self.op(if op == Op::DeclLex && *k == VK::Const { Op::DeclLexC } else { op }, if op == Op::DeclLex { slot } else { 0 }, s, 0);
             }
         }
         if this_captured && let Some(Var { home: Home::Ctx { level, slot }, .. }) = self.find_var("this") {
@@ -528,7 +523,7 @@ impl<'a> Fc<'a> {
         for d in &decls {
             if let Some(v) = self.find_var(&d.name)
                 && let (VK::Let | VK::Const | VK::Class, Home::Reg(r)) = (v.kind, v.home)
-                && (self.early_use(d, 0) || in_regs.iter().any(|x| x.0 == r))
+                && self.early_use(d, 0)
             {
                 self.op(Op::LoadHole, r, 0, 0);
                 self.set_live(r);
@@ -568,27 +563,8 @@ impl<'a> Fc<'a> {
                 self.declare_function(*f, name)?;
             }
         }
-        // A name in a register is in its dead zone (a hole) until its declaration runs. A throw out of the script hands the names over as
-        // they are: the global lexical binding exists after an abrupt completion, in its dead zone or with its value.
-        let (live0, from, depth0) = (self.live.clone(), self.asm.len(), self.depth);
         for s in self.prog.list(list) {
             self.stmt(s)?;
-        }
-        if !in_regs.is_empty() {
-            // The exception goes to a register that is free here: the temporaries of the statements are dead when a throw lands.
-            let (to, done, ex) = (self.asm.len(), self.label(), self.alloc());
-            self.mark_used(done);
-            self.jmp(done);
-            let lb = self.label();
-            self.mark_used(lb);
-            self.bind(lb);
-            self.live = live0;
-            self.set_live(ex);
-            self.hand_over(&in_regs)?;
-            self.op(Op::Throw, ex, 0, 0);
-            self.handlers.push(HandlerRec { start: from, end: to, target: lb, reg: ex, depth: depth0 });
-            self.bind(done);
-            self.hand_over(&in_regs)?;
         }
         if let Some(m) = mark {
             self.leave(m);
@@ -620,22 +596,6 @@ impl<'a> Fc<'a> {
             hops += 1;
         }
         Ok(if existing && target != 0 { None } else { Some(target) })
-    }
-
-    /// Declare the script-level names that live in registers as global lexical bindings: a context holds the values, and the realm
-    /// keeps the context.
-    fn hand_over(&mut self, in_regs: &[(u32, Cow<'a, str>, bool)]) -> CR {
-        for (r, ..) in in_regs {
-            self.set_live(*r);
-        }
-        self.op(Op::PushCtx, 0, in_regs.len() as u32, 0);
-        for (i, (r, n, konst)) in in_regs.iter().enumerate() {
-            let s = self.site_of(n)?;
-            self.op(Op::InitCtx, *r, 0, i as u32);
-            self.op(if *konst { Op::DeclLexC } else { Op::DeclLex }, i as u32, s, 0);
-        }
-        self.op(Op::PopCtx, 0, 0, 0);
-        Ok(())
     }
 
     // ------------------------------------------------------------ blocks

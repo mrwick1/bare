@@ -200,15 +200,32 @@ impl RuntimeAtoms {
     }
 }
 
+fn index_text(mut i: u32, out: &mut [u8; 10]) -> &[u8] {
+    let mut at = out.len();
+    loop {
+        at -= 1;
+        out[at] = b'0' + (i % 10) as u8;
+        i /= 10;
+        if i == 0 {
+            return &out[at..];
+        }
+    }
+}
+
 /// The atoms of one realm: its weak table and the shared table.
 pub struct Atoms {
     shared: Arc<SharedAtoms>,
     runtime: RuntimeAtoms,
+    /// The atoms of the decimal text of integers that a script used last, by the low bits of the integer. A sweep empties it.
+    index: Vec<(u32, Option<Str>)>,
 }
+
+/// The most entries of `Atoms::index` (16 bytes each).
+const INDEX_MAX: usize = 4096;
 
 impl Atoms {
     pub fn new(shared: Arc<SharedAtoms>) -> Atoms {
-        Atoms { shared, runtime: RuntimeAtoms::default() }
+        Atoms { shared, runtime: RuntimeAtoms::default(), index: Vec::new() }
     }
 
     pub fn runtime(&self) -> &RuntimeAtoms {
@@ -235,6 +252,47 @@ impl Atoms {
         s.add_flags(FLAG_ATOM);
         self.runtime.table.insert(s, hash);
         Ok(s)
+    }
+
+    /// The atom of the decimal text of `i` when there is one.
+    #[inline]
+    pub(crate) fn find_index(&mut self, i: u32) -> Option<Str> {
+        if let Some(s) = self.kept_index(i) {
+            return Some(s);
+        }
+        let s = self.find(&Chars::One(index_text(i, &mut [0; 10])))?;
+        self.keep_index(i, s);
+        Some(s)
+    }
+
+    /// [`Atoms::find_index`] that does not keep the result.
+    pub(crate) fn peek_index(&self, i: u32) -> Option<Str> {
+        self.kept_index(i).or_else(|| self.find(&Chars::One(index_text(i, &mut [0; 10]))))
+    }
+
+    #[inline]
+    fn kept_index(&self, i: u32) -> Option<Str> {
+        let &(n, s) = self.index.get(i as usize & self.index.len().wrapping_sub(1))?;
+        if n == i { s } else { None }
+    }
+
+    /// The atom of the decimal text of `i`.
+    pub(crate) fn intern_index(&mut self, heap: &mut Heap, i: u32) -> R<Str> {
+        if let Some(s) = self.find_index(i) {
+            return Ok(s);
+        }
+        let s = self.intern(heap, Chars::One(index_text(i, &mut [0; 10])))?;
+        self.keep_index(i, s);
+        Ok(s)
+    }
+
+    fn keep_index(&mut self, i: u32, s: Str) {
+        let len = self.index.len();
+        if len == 0 || (len < INDEX_MAX && self.index[i as usize & (len - 1)].1.is_some()) {
+            self.index = vec![(0, None); (len * 2).max(64)];
+        }
+        let at = i as usize & (self.index.len() - 1);
+        self.index[at] = (i, Some(s));
     }
 
     /// Intern a short concatenation without allocating an uninterned string.
@@ -278,6 +336,7 @@ impl Atoms {
 
     /// The hook for the collector: see [`RuntimeAtoms::sweep`].
     pub fn sweep(&mut self, heap: &Heap) -> usize {
+        self.index.fill((0, None));
         self.runtime.sweep(heap)
     }
 }

@@ -878,13 +878,6 @@ impl Pixels {
         self.0.file.as_ref().map(|decode| decode(times)).filter(|px| !px.is_empty())
     }
 
-    /// Keep these pixels, which were decoded for another reason, if the list has room (nothing goes for them).
-    pub fn offer(&self, px: &std::sync::Arc<[u32]>) {
-        if self.0.file.is_some() {
-            kept().put(self.addr(), px, false);
-        }
-    }
-
     /// Let the pixels of a picture that is kept as its file go: the reader has made what it needs from them.
     pub fn release(&self) {
         if self.0.file.is_some() {
