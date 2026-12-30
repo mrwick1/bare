@@ -653,7 +653,7 @@ impl Page {
         let (top, bottom) = span.unwrap_or((-LAZY_NEAR, h + LAZY_NEAR));
         let doc = b.document();
         let doc = doc.borrow();
-        let g = Geo { doc: &doc, styles: &f.styles, layout: &f.layout, areas: &f.areas, window: (w, h), bars: f.bars };
+        let g = Geo { doc: &doc, styles: &f.styles, layout: &f.layout, areas: &f.areas, window: (w, h), bars: f.bars, extents: None };
         let near = |n| match g.client_rect(&s, n) {
             Some(r) => r.y <= bottom && r.y + r.h >= top && r.x <= w + LAZY_NEAR && r.x + r.w >= -LAZY_NEAR,
             // Shown with no box of its own: load it, the page may need it. Not in the document or `display: none`: it waits.

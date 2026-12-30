@@ -161,6 +161,8 @@ pub(crate) struct Lay {
     pub(crate) layout: bare_layout::fragment::Layout,
     pub(crate) areas: bare_layout::scroll::Areas,
     pub(crate) bars: (bool, bool),
+    /// The `extents` of the fragments, made at the first hit test (`Geo::hits`).
+    pub(crate) extents: std::cell::OnceCell<Vec<[f32; 4]>>,
 }
 
 const NOT_LONG: &str = "geometry that is not a finite number that fits a long";

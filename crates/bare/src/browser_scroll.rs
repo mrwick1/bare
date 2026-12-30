@@ -98,6 +98,8 @@ pub(crate) struct Geo<'a> {
     /// The window size, and the page bars.
     pub window: (f32, f32),
     pub bars: (bool, bool),
+    /// The room for the `extents` of the fragments, with a layout that is kept (`Lay::extents`).
+    pub extents: Option<&'a std::cell::OnceCell<Vec<[f32; 4]>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -122,6 +124,19 @@ fn round(v: f32) -> f32 {
 }
 
 impl Geo<'_> {
+    /// The elements at the window point (`x`, `y`), the topmost first. The bounds of the boxes are made one time for a layout that is kept, so a script
+    /// that asks for many points reads the boxes around each point, not the page.
+    pub(crate) fn hits(&self, s: &Scroll, x: f32, y: f32) -> Vec<NodeId> {
+        let ext = self.extents.map(|e| {
+            &e.get_or_init(|| {
+                let mut out = Vec::new();
+                bare_paint::display::extents(self.styles, self.layout, &mut out);
+                out
+            })[..]
+        });
+        bare_paint::hit::hits_scrolled(self.doc, self.styles, self.layout, self.areas, s, ext, x, y)
+    }
+
     /// The size the page content sees: the window without the bars.
     pub fn view(&self) -> (f32, f32) {
         let bar = self.areas.page_bar.width;
@@ -471,7 +486,7 @@ impl<E: Eng> Dom<E> {
         }
         let Some(key) = key else {
             let (layout, areas, bars) = self.layout_areas(it, styles, None)?;
-            return Ok(Rc::new(Lay { layout, areas, bars }));
+            return Ok(Rc::new(Lay { layout, areas, bars, extents: Default::default() }));
         };
         let pictures = self.doc.borrow().css_pictures();
         let old = self.geometry.shared.borrow_mut().take().filter(|s| s.key.0 == key.0 && s.key.6 == key.6 && s.pictures == pictures);
@@ -496,7 +511,7 @@ impl<E: Eng> Dom<E> {
             }
             _ => self.layout_areas(it, styles, None)?,
         };
-        let lay = Rc::new(Lay { layout, areas, bars });
+        let lay = Rc::new(Lay { layout, areas, bars, extents: Default::default() });
         *self.geometry.shared.borrow_mut() = Some(crate::browser_geometry::Shared { key, lay: lay.clone(), attrs: bare_css::generated::reads_attrs(styles), pictures, stale: false, log: None });
         Ok(lay)
     }
@@ -539,7 +554,7 @@ impl<E: Eng> Dom<E> {
         let styles = self.cascade_now(it)?;
         let lay = self.layout_shared(it, &styles)?;
         let doc = self.doc.borrow();
-        let g = Geo { doc: &doc, styles: &styles, layout: &lay.layout, areas: &lay.areas, window: self.plat.s.borrow().viewport, bars: lay.bars };
+        let g = Geo { doc: &doc, styles: &styles, layout: &lay.layout, areas: &lay.areas, window: self.plat.s.borrow().viewport, bars: lay.bars, extents: Some(&lay.extents) };
         let mut s = self.scrolling.s.borrow().scroll.clone();
         g.clamp(&mut s);
         let out = f(&g, &mut s, it);
@@ -578,7 +593,7 @@ impl<E: Eng> Dom<E> {
     /// Put the stored offsets in range for this layout. A change queues a `scroll` event.
     pub(crate) fn clamp_scroll(&self, styles: &Styles, layout: &Layout, areas: &Areas, bars: (bool, bool)) {
         let doc = self.doc.borrow();
-        let g = Geo { doc: &doc, styles, layout, areas, window: self.plat.s.borrow().viewport, bars };
+        let g = Geo { doc: &doc, styles, layout, areas, window: self.plat.s.borrow().viewport, bars, extents: None };
         let mut s = self.scrolling.s.borrow().scroll.clone();
         if g.clamp(&mut s) {
             drop(doc);
