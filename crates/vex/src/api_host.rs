@@ -10,8 +10,8 @@
 //! (`\0host`, slot 0, no attributes) that holds `kind << 32 | key`. The slow paths of property access ask the host through
 //! [`Realm::hs_walk`] (reads and `in`), [`Realm::get_own_h`], [`Realm::own_key_list_h`] and [`Realm::hs_write`] (the host's `named_write`).
 //! A read that stops with `Pending::Fill` or `Item::Missing` runs `Host::fill` and reads again (`Realm::hs_ask`). None of them costs
-//! anything while `HostState::active` is false. An inline cache never fills for a host object (`get_field_slow`, `set_field_slow`), and
-//! the shape of such an object has the hidden key, so no other object shares it.
+//! anything while `HostState::active` is false. A read cache fills for a host object only when the host answers
+//! after the chain ([`Realm::hs_first`]), a write cache never. The shape of such an object has the hidden key, so no other object shares it.
 //!
 //! **Lazy members.** `set_lazy` sets `F_LAZYM`. A property lookup that misses on a marked object asks `Host::lazy_member` once for each (object,
 //! name) until the next collection, and then reads again.
@@ -46,23 +46,22 @@ pub(crate) struct HostState {
     waiting: Vec<(NonNull<u8>, u32)>,
     /// A host-filled or lazy object was made: the slow paths of property access look at the flags of the chain.
     pub(crate) active: bool,
-    /// The name `\0host` (made at the first host-filled object).
-    k_host: Option<Str>,
+    /// The names `\0host` and `\0named` (made at the first object of the kind). A closed named object has its own, so it never has the shape of
+    /// another kind: a site cache may hold the shapes of the others (`hs_first`).
+    k_host: [Option<Str>; 2],
     /// The (object, kind, name) triples that `Host::lazy_member` answered since the last collection.
     asked: HashSet<(usize, u8, u64)>,
 }
 
 impl HostState {
     pub(crate) fn mark(&self, m: &mut Marker) {
-        if let Some(k) = self.k_host {
-            m.value(k.value());
-        }
+        self.k_host.iter().flatten().for_each(|k| m.value(k.value()));
     }
 
     /// Rewrite the name to its copy after an evacuation. The owners are pinned (`heap::PIN_OWNER`): the host keeps their addresses.
     pub(crate) fn fix(&mut self, m: &crate::heap::Moving) {
         use crate::heap::Fix;
-        self.k_host.fix(m);
+        self.k_host.iter_mut().for_each(|k| k.fix(m));
     }
 
     /// The keys of the owners that are marked now and were not at an earlier round of this collection. Round 0 lists every owner first.
@@ -191,6 +190,11 @@ impl Realm {
         Some((n >> 32, n as u32))
     }
 
+    /// Does the host answer for a name of the host-filled object `o` before its own properties and its chain?
+    pub(crate) fn hs_first(&self, o: Obj) -> bool {
+        self.hs_info(o).is_none_or(|(kind, _)| kind == NAMED)
+    }
+
     /// `Engine::host_key`.
     pub(crate) fn hs_key(&self, v: Value) -> Option<u32> {
         self.hs_info(Realm::obj(v)?).map(|i| i.1)
@@ -202,11 +206,12 @@ impl Realm {
             Some(p) => Some(self.a_obj(p)?),
             None => None,
         };
-        let k = match self.api.hs.k_host {
+        let named = kind == NAMED;
+        let k = match self.api.hs.k_host[named as usize] {
             Some(k) => k,
             None => {
-                let k = self.intern("\0host");
-                self.api.hs.k_host = Some(k);
+                let k = self.intern(if named { "\0named" } else { "\0host" });
+                self.api.hs.k_host[named as usize] = Some(k);
                 k
             }
         };
@@ -222,6 +227,8 @@ impl Realm {
     /// `set_lazy`: mark `o`, and its prototype chain when `chain`.
     pub(crate) fn hs_set_lazy(&mut self, o: Obj, chain: bool) {
         self.api.hs.active = true;
+        // A cached read may say that no object of the chain has a name.
+        self.shapes.bump_proto_epoch();
         let mut c = Some(o);
         while let Some(x) = c {
             x.set_flag(F_LAZYM);
@@ -349,14 +356,25 @@ impl Realm {
         }
     }
 
-    /// Ask `Host::lazy_member` for `what` on `c`, once for each (object, name) until the next collection. True when the host was asked.
-    pub(crate) fn hs_lazy(&mut self, c: Obj, key: Option<Key>) -> R<bool> {
-        let (kind, tag) = match key {
+    /// What `HostState::asked` holds for an ask of `key`.
+    fn hs_ask_tag(key: Option<Key>) -> (u8, u64) {
+        match key {
             None => ASK_ALL,
             Some(Key::Idx(i)) => (1, i as u64),
             Some(Key::Name(k)) if k.is_symbol() => (2, 0),
             Some(Key::Name(k)) => (3, k.value().as_pointer().map_or(0, |p| p.1.as_ptr().addr() as u64)),
-        };
+        }
+    }
+
+    /// Did the host get the ask for the lazy member `name` of `o` since the last collection?
+    pub(crate) fn hs_asked(&self, o: Obj, name: Str) -> bool {
+        let (kind, tag) = Self::hs_ask_tag(Some(Key::Name(name)));
+        self.api.hs.asked.contains(&(o.cell().as_ptr().addr(), kind, tag))
+    }
+
+    /// Ask `Host::lazy_member` for `what` on `c`, once for each (object, name) until the next collection. True when the host was asked.
+    pub(crate) fn hs_lazy(&mut self, c: Obj, key: Option<Key>) -> R<bool> {
+        let (kind, tag) = Self::hs_ask_tag(key);
         if !self.api.hs.asked.insert((c.cell().as_ptr().addr(), kind, tag)) {
             return Ok(false);
         }
