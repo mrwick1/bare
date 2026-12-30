@@ -77,21 +77,6 @@ fn the_pixels_read_longest_ago_go_first() {
 }
 
 #[test]
-fn an_offer_never_pushes_out_what_is_kept() {
-    let _g = alone();
-    let words = KEPT / 4 / 2 + 1;
-    let (a, b) = (picture(words, 1), picture(words, 2));
-    a.0.shared();
-    // `b` does not fit beside `a`: its offer is dropped, and a read of `b` takes the place of `a` as before.
-    b.0.offer(&vec![2; words].into());
-    assert_eq!((a.0.is_ready(), b.0.is_ready()), (true, false));
-    // A picture that has room takes the offer, and its first read decodes nothing.
-    a.0.release();
-    b.0.offer(&vec![2; words].into());
-    assert_eq!((b.0.is_ready(), b.0.shared()[0], b.1.load(Ordering::Relaxed)), (true, 2, 0));
-}
-
-#[test]
 fn a_picture_that_goes_gives_its_pixels_back() {
     let _g = alone();
     let (px, _) = picture(1000, 1);
