@@ -1,5 +1,5 @@
 //! String pattern methods and the span-based RegExp replace and split paths.
-use crate::bi_string::{find, pattern};
+use crate::bi_string::{pattern, places};
 use crate::bi_symbol::{MATCH, MATCH_ALL, REPLACE, SEARCH};
 use crate::builtins::arg;
 use crate::interp_rt::{ErrKind, R, Realm};
@@ -171,19 +171,15 @@ fn replace_with(rt: &mut Realm, this: Value, args: &[Value], all: bool) -> R<Val
     }
     let s = rt.this_str(this, if all { "replaceAll" } else { "replace" })?;
     let s = rt.flat(s);
-    let h = rt.units(s);
-    let needle = pattern(rt, pat)?;
+    let needle = rt.to_str(pat)?;
     let rep = Rep::new(rt, rv)?;
-    let mut from = Some(0);
-    let mut found = std::iter::from_fn(|| {
-        let i = find(&h, &needle, from?)?;
-        from = all.then(|| i + needle.len().max(1));
-        Some([i as u32, (i + needle.len()) as u32])
-    }).peekable();
-    if found.peek().is_none() {
+    let needle = rt.flat(needle);
+    let found = places(s, needle, if all { usize::MAX } else { 1 });
+    if found.is_empty() {
         return Ok(s.value());
     }
-    replace_spans(rt, s, &h, rep, found)
+    let h = rt.units(s);
+    replace_spans(rt, s, &h, rep, found.into_iter().map(|i| [i, i + needle.len() as u32]))
 }
 
 pub(crate) fn fast_replace(rt: &mut Realm, re: Obj, s: Str, rep: Rep, flags: Flags) -> R<Value> {
