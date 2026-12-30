@@ -1237,7 +1237,8 @@ fn avoid_floats(cx: &mut Cx, node: NodeId, space: Space, pos: Pos) -> (Option<(f
     let (left, right) = clear_sides(style);
     let mut y = cx.floats.clear(left, right).map_or(top, |c| top.max(c));
     let mut forced = None;
-    if own_context(cx, node) {
+    // With no float at its top, the size of its content (the whole page below one float) does not count.
+    if own_context(cx, node) && cx.floats.band(y, 0.0, pos.x, pos.x + space.width) != (pos.x, pos.x + space.width) {
         let (border, padding) = border_padding(cx, style, space.width);
         let bp = border.horizontal() + padding.horizontal();
         let (w, _, _) = widths(cx, node, style, space.width, bp);
