@@ -51,7 +51,7 @@ use crate::interp::LazyCompile;
 use crate::reenter::Machine;
 use crate::builtins::{Hint, Native};
 use crate::object::K_PROXY;
-use crate::object::{Ctx, F_ARGS, F_CLASS, F_ELEMS_FIXED, F_ELEMS_RO, F_HOST, F_LAZY, F_LAZYM, F_LEN_RO, F_NATIVE, F_NOEXT, F_PROTO, F_SLOWIDX, K_WRAP, ODD_ELEMS, Obj};
+use crate::object::{Ctx, F_ARGS, F_CLASS, F_ELEMS_FIXED, F_ELEMS_RO, F_HOST, F_LAZY, F_LAZYM, F_LAZYTAB, F_LEN_RO, F_NATIVE, F_NOEXT, F_PROTO, F_SLOWIDX, K_WRAP, ODD_ELEMS, Obj};
 use crate::shapes::{A_ACC, A_C, A_E, A_W, Entry, ShapeId, Shapes};
 use crate::string::{Chars, Str};
 use crate::value::{Kind, Value};
@@ -1403,17 +1403,12 @@ impl Realm {
 
     /// The atom of the decimal text of an index (an integer key of a plain object).
     pub(crate) fn idx_atom(&mut self, i: u32) -> Str {
-        self.intern(&i.to_string())
+        self.atoms.intern_index(&mut self.heap, i).expect("memory")
     }
 
     /// Look up an index name without creating an atom for a missing property.
     pub(crate) fn find_idx_atom(&self, i: u32) -> Option<Str> {
-        use std::io::Write;
-        let mut bytes = [0; 10];
-        let mut tail = bytes.as_mut_slice();
-        write!(tail, "{i}").expect("a u32 fits in ten digits");
-        let len = 10 - tail.len();
-        self.atoms.find(&Chars::One(&bytes[..len]))
+        self.atoms.peek_index(i)
     }
 
     /// The existing decimal atom for an index, if this shape can have an index name.
@@ -1555,15 +1550,46 @@ impl Realm {
         o.proto(&self.shapes).and_then(|p| Realm::obj(Value::pointer(Kind::Object, p)))
     }
 
-    /// `o[key]` of a typed array with an integer key. None: `o` is something else.
+    /// `o[key]` of a typed array or of a plain object with no getter on the way. The key is an integer, or an atom that is no index. None:
+    /// the caller takes all the steps.
     #[inline(never)]
-    pub(crate) fn typed_element(&mut self, o: Value, key: Value) -> R<Option<Value>> {
-        let Some((o, i)) = element_of(o, key).filter(|(o, _)| o.is_kind(crate::object::K_TYPED) && !o.has_flag(F_HOST)) else { return Ok(None) };
-        Ok(Some(self.typed_get(o, i as usize)?.unwrap_or(Value::UNDEFINED)))
+    pub(crate) fn quick_element(&mut self, o: Value, key: Value) -> R<Option<Value>> {
+        let Some((mut o, i)) = element_of(o, key) else { return Ok(self.quick_name(o, key)) };
+        if o.is_kind(crate::object::K_TYPED) && !o.has_flag(F_HOST) {
+            return Ok(Some(self.typed_get(o, i as usize)?.unwrap_or(Value::UNDEFINED)));
+        }
+        let mut name = None;
+        while o.has_only_named() {
+            if self.shapes.may_have_indexed_name(o.shape(&self.shapes))
+                && let Some(k) = *name.get_or_insert_with(|| self.atoms.find_index(i))
+                && let Some(e) = self.shapes.find(o.shape(&self.shapes), k)
+            {
+                return Ok((e.attrs() & A_ACC == 0).then(|| o.slot(&self.shapes, e.slot())));
+            }
+            let Some(p) = self.proto_of(o) else { return Ok(Some(Value::UNDEFINED)) };
+            o = p;
+        }
+        Ok(None)
     }
 
-    /// `o[key] = v` that no script and no prototype can see: a new element of a plain array (a hole, or the next one), or an element of a
-    /// typed array. False: nothing changed, and the caller takes all the steps.
+    fn quick_name(&self, o: Value, key: Value) -> Option<Value> {
+        let k = Realm::str_of(key).filter(|k| k.is_atom() && !matches!(k.chars(), Some(Chars::One([b'0'..=b'9', ..]))))?;
+        let k = if k.is_shared() { self.atoms.adopt(k) } else { k };
+        let mut o = Realm::obj(o)?;
+        while o.has_only_named() && !o.has_flag(F_LAZYTAB) {
+            if let Some(e) = self.shapes.find(o.shape(&self.shapes), k) {
+                return (e.attrs() & A_ACC == 0).then(|| o.slot(&self.shapes, e.slot()));
+            }
+            match self.proto_of(o) {
+                Some(p) => o = p,
+                None => return Some(Value::UNDEFINED),
+            }
+        }
+        None
+    }
+
+    /// `o[key] = v` that no script and no prototype can see: a new element of a plain array (a hole, or the next one), an element of a
+    /// typed array, or a property that a plain object has. False: nothing changed, and the caller takes all the steps.
     #[inline(never)]
     pub(crate) fn add_element(&mut self, o: Value, key: Value, v: Value) -> R<bool> {
         let Some((o, i)) = element_of(o, key) else { return Ok(false) };
@@ -1572,6 +1598,17 @@ impl Realm {
                 && o.proto(&self.shapes) == Some(self.array_proto.cell())
                 && self.clean_array_push_prototypes()
                 && (o.put_dense(i, v, true) || (i == o.len() && o.append_dense(&mut self.heap, v).is_some())));
+        }
+        if o.has_only_named() {
+            if self.shapes.may_have_indexed_name(o.shape(&self.shapes))
+                && let Some(k) = self.atoms.find_index(i)
+                && let Some(e) = self.shapes.find(o.shape(&self.shapes), k)
+                && e.attrs() & (A_ACC | A_W) == A_W
+            {
+                o.set_slot(&self.shapes, e.slot(), v);
+                return Ok(true);
+            }
+            return Ok(false);
         }
         let typed = o.is_kind(crate::object::K_TYPED) && !o.has_flag(F_HOST) && !self.typed_immutable(o);
         if typed {
@@ -1645,7 +1682,7 @@ impl Realm {
     /// An index can be a named property, an array element, or a character of a String wrapper.
     #[cold]
     fn lookup_index_g(&mut self, mut o: Obj, index: u32) -> Option<Slot> {
-        let key = self.idx_atom(index);
+        let key = self.atoms.find_index(index);
         loop {
             if o.is_kind(K_PROXY) {
                 return Some(Slot::Proxy(o));
@@ -1654,7 +1691,7 @@ impl Realm {
                 let i = index as usize;
                 return (i < self.typed_len(o)).then_some(Slot::Typed(o, i));
             }
-            if let Some(s) = self.slot_at(o, key) {
+            if let Some(s) = key.and_then(|k| self.slot_at(o, k)) {
                 return Some(s);
             }
             o = self.proto_of(o)?;
@@ -2521,10 +2558,10 @@ impl Realm {
             }
             self.fn_props(o);
             let found = match key {
-                Key::Idx(i) => (o.is_indexed() && o.get_element(i).is_some()) || {
-                    let k = self.idx_atom(i);
-                    self.shapes.find(o.shape(&self.shapes), k).is_some()
-                },
+                Key::Idx(i) => {
+                    (o.is_indexed() && o.get_element(i).is_some())
+                        || self.atoms.find_index(i).is_some_and(|k| self.shapes.find(o.shape(&self.shapes), k).is_some())
+                }
                 Key::Name(k) => {
                     self.fn_prep(o, k);
                     self.shapes.find(o.shape(&self.shapes), k).is_some() || (k == self.k_length && self.is_array(o))

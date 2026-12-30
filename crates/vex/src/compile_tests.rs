@@ -952,42 +952,33 @@ fn class_methods_fields_and_static_elements() {
         src,
         SCRIPT,
         r#"
-code nregs=6 nparams=0 words=35 sites=6
-0000  CheckLex    s0
-0001  LoadHole    r0
+code nregs=5 nparams=0 words=26 sites=4
+0000  PushCtx     1
+0001  DeclLex     0, s0
 0002  PushCtx     1
-0003  DefaultCtor r2, 0, 1
-0004  LoadAtom    r3, a0
-0005  SetFnName   r2, r3, 0
-0006  MakeClass   r2
-0007  GetField    r3, r2, s1
-0008  GetGlobal   r4, s2
-0009  ToKey       r5, r3, r4
-0010  InitCtx     r5, 0, 0
-0011  Closure     r4, f0
-0012  DefMethod   r3, r4, s3
-0013  Closure     r4, f1
-0014  SetFields   r2, r4
-0015  Closure     r4, f2
-0016  Mov         r5, r2
-0017  Call        r4, 4, 0
-0018  Closure     r4, f3
-0019  Mov         r5, r2
-0020  Call        r4, 4, 0
-0021  Mov         r1, r2
+0003  DefaultCtor r1, 0, 1
+0004  LoadAtom    r2, a0
+0005  SetFnName   r1, r2, 0
+0006  MakeClass   r1
+0007  GetField    r2, r1, s1
+0008  GetGlobal   r3, s2
+0009  ToKey       r4, r2, r3
+0010  InitCtx     r4, 0, 0
+0011  Closure     r3, f0
+0012  DefMethod   r2, r3, s3
+0013  Closure     r3, f1
+0014  SetFields   r1, r3
+0015  Closure     r3, f2
+0016  Mov         r4, r1
+0017  Call        r3, 3, 0
+0018  Closure     r3, f3
+0019  Mov         r4, r1
+0020  Call        r3, 3, 0
+0021  Mov         r0, r1
 0022  PopCtx
-0023  Mov         r0, r1
-0024  Jmp         -> 0030
-0025  PushCtx     1
-0026  InitCtx     r0, 0, 0
-0027  DeclLex     0, s4
-0028  PopCtx
-0029  Throw       r1
-0030  PushCtx     1
-0031  InitCtx     r0, 0, 0
-0032  DeclLex     0, s5
-0033  PopCtx
-0034  RetUndef
+0023  InitCtx     r0, 0, 0
+0024  PopCtx
+0025  RetUndef
 "#,
     );
     golden(
@@ -1041,26 +1032,17 @@ fn a_derived_class_calls_super_in_an_arrow() {
         src,
         SCRIPT,
         r#"
-code nregs=5 nparams=0 words=19 sites=5
-0000  CheckLex    s0
-0001  LoadHole    r0
-0002  GetGlobal   r2, s1
-0003  Closure     r3, f0
-0004  MakeDerived r3, r2
-0005  GetField    r4, r3, s2
-0006  Mov         r1, r3
-0007  Mov         r0, r1
-0008  Jmp         -> 0014
-0009  PushCtx     1
-0010  InitCtx     r0, 0, 0
-0011  DeclLex     0, s3
-0012  PopCtx
-0013  Throw       r1
-0014  PushCtx     1
-0015  InitCtx     r0, 0, 0
-0016  DeclLex     0, s4
-0017  PopCtx
-0018  RetUndef
+code nregs=4 nparams=0 words=10 sites=3
+0000  PushCtx     1
+0001  DeclLex     0, s0
+0002  GetGlobal   r1, s1
+0003  Closure     r2, f0
+0004  MakeDerived r2, r1
+0005  GetField    r3, r2, s2
+0006  Mov         r0, r2
+0007  InitCtx     r0, 0, 0
+0008  PopCtx
+0009  RetUndef
 "#,
     );
     golden(
@@ -1099,31 +1081,22 @@ fn super_property_reads_and_writes() {
         src,
         SCRIPT,
         r#"
-code nregs=6 nparams=0 words=24 sites=6
-0000  CheckLex    s0
-0001  LoadHole    r0
-0002  GetGlobal   r2, s1
-0003  DefaultCtor r3, 1, 1
-0004  LoadAtom    r4, a0
-0005  SetFnName   r3, r4, 0
-0006  MakeDerived r3, r2
-0007  GetField    r4, r3, s2
-0008  Closure     r5, f0
-0009  SetHome     r5, r4
-0010  DefMethod   r4, r5, s3
-0011  Mov         r1, r3
-0012  Mov         r0, r1
-0013  Jmp         -> 0019
-0014  PushCtx     1
-0015  InitCtx     r0, 0, 0
-0016  DeclLex     0, s4
-0017  PopCtx
-0018  Throw       r1
-0019  PushCtx     1
-0020  InitCtx     r0, 0, 0
-0021  DeclLex     0, s5
-0022  PopCtx
-0023  RetUndef
+code nregs=5 nparams=0 words=15 sites=4
+0000  PushCtx     1
+0001  DeclLex     0, s0
+0002  GetGlobal   r1, s1
+0003  DefaultCtor r2, 1, 1
+0004  LoadAtom    r3, a0
+0005  SetFnName   r2, r3, 0
+0006  MakeDerived r2, r1
+0007  GetField    r3, r2, s2
+0008  Closure     r4, f0
+0009  SetHome     r4, r3
+0010  DefMethod   r3, r4, s3
+0011  Mov         r0, r2
+0012  InitCtx     r0, 0, 0
+0013  PopCtx
+0014  RetUndef
 "#,
     );
     golden(
@@ -1160,48 +1133,39 @@ fn private_names_methods_and_accessors() {
         src,
         SCRIPT,
         r#"
-code nregs=6 nparams=0 words=41 sites=5
-0000  CheckLex    s0
-0001  LoadHole    r0
+code nregs=5 nparams=0 words=32 sites=3
+0000  PushCtx     1
+0001  DeclLex     0, s0
 0002  PushCtx     6
-0003  NewPrivateName r2, a1
-0004  InitCtx     r2, 0, 0
-0005  NewPrivateName r2, a2
-0006  InitCtx     r2, 0, 1
-0007  NewPrivateName r2, a3
-0008  InitCtx     r2, 0, 2
-0009  NewPrivateName r2, a4
-0010  InitCtx     r2, 0, 4
-0011  DefaultCtor r2, 0, 1
-0012  LoadAtom    r3, a0
-0013  SetFnName   r2, r3, 0
-0014  MakeClass   r2
-0015  GetField    r3, r2, s1
-0016  Closure     r4, f0
-0017  GetCtx      r5, 0, 1
-0018  DefPrivateMethod r2, r5, r4
-0019  Closure     r4, f1
-0020  InitCtx     r4, 0, 3
-0021  Closure     r4, f2
-0022  InitCtx     r4, 0, 5
-0023  Closure     r4, f3
-0024  DefMethod   r3, r4, s2
-0025  Closure     r4, f4
-0026  SetFields   r2, r4
-0027  Mov         r1, r2
+0003  NewPrivateName r1, a1
+0004  InitCtx     r1, 0, 0
+0005  NewPrivateName r1, a2
+0006  InitCtx     r1, 0, 1
+0007  NewPrivateName r1, a3
+0008  InitCtx     r1, 0, 2
+0009  NewPrivateName r1, a4
+0010  InitCtx     r1, 0, 4
+0011  DefaultCtor r1, 0, 1
+0012  LoadAtom    r2, a0
+0013  SetFnName   r1, r2, 0
+0014  MakeClass   r1
+0015  GetField    r2, r1, s1
+0016  Closure     r3, f0
+0017  GetCtx      r4, 0, 1
+0018  DefPrivateMethod r1, r4, r3
+0019  Closure     r3, f1
+0020  InitCtx     r3, 0, 3
+0021  Closure     r3, f2
+0022  InitCtx     r3, 0, 5
+0023  Closure     r3, f3
+0024  DefMethod   r2, r3, s2
+0025  Closure     r3, f4
+0026  SetFields   r1, r3
+0027  Mov         r0, r1
 0028  PopCtx
-0029  Mov         r0, r1
-0030  Jmp         -> 0036
-0031  PushCtx     1
-0032  InitCtx     r0, 0, 0
-0033  DeclLex     0, s3
-0034  PopCtx
-0035  Throw       r1
-0036  PushCtx     1
-0037  InitCtx     r0, 0, 0
-0038  DeclLex     0, s4
-0039  PopCtx
-0040  RetUndef
+0029  InitCtx     r0, 0, 0
+0030  PopCtx
+0031  RetUndef
 "#,
     );
     golden(
@@ -1444,9 +1408,8 @@ fn a_call_with_too_many_arguments_is_refused() {
 fn the_script_top_level_var_and_function_are_global_and_let_is_not() {
     let (s, _) = build("var s = 1; let t = 2; function g() {} s + t;");
     let text = s.code.disassemble();
-    // `t` stays in a register while the script runs, and the script hands it over to the global lexical environment at the end.
-    assert!(text.matches("SetGlobal").count() >= 2 && text.contains("GetGlobal") && !text.contains("GetCtx") && !text.contains("SetCtx"), "{text}");
-    assert!(text.contains("CheckLex") && text.contains("DeclLex"), "{text}");
+    // `t` is a slot of the script context, which the global lexical environment has from the start: a function of another script reads it.
+    assert!(text.matches("SetGlobal").count() >= 2 && text.contains("GetGlobal") && text.contains("GetCtx") && text.contains("DeclLex"), "{text}");
     let (s, _) = build("let t = 2; const u = 3; function g() { return t + u; } g();");
     let text = s.code.disassemble();
     // Only the function `g` is a global: `t` and `u` are slots of the script context.

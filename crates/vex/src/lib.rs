@@ -84,7 +84,11 @@ mod bi_typed;
 #[cfg(test)]
 mod loose_eq_tests;
 #[cfg(test)]
+mod top_lex_tests;
+#[cfg(test)]
 mod elem_write_tests;
+#[cfg(test)]
+mod index_name_tests;
 mod bi_text;
 #[cfg(test)]
 mod bi_text_ops_tests;
