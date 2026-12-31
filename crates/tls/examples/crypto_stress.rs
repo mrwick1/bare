@@ -6,13 +6,14 @@
 //!   sha   <bytes> [chunk]   stream <bytes> of zeros through SHA-256, `chunk` bytes per update
 //!   hmac  <bytes> [chunk]   the same through HMAC-SHA256 (a 100-byte key)
 //!   hkdf  <count>           <count> times HKDF-Expand of the maximum 8160 bytes
+//!   gcm   <bytes> [chunk]   seal AES-128-GCM records of `chunk` bytes (`gcm-portable`: with the portable backend)
 //!   small <count> [len]     <count> separate HMACs of <len> bytes (default 64): per-call cost
 //!
 //! The program reads input from one reused buffer, so memory does not grow with <bytes>.
 //! It counts heap allocations inside the timed loop with a wrapper around the system
 //! allocator. The hash path must show 0. The last line is machine-readable `key=value`.
 
-use bare_tls::{hkdf, hmac, sha256};
+use bare_tls::{aes_gcm, hkdf, hmac, sha256};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -51,7 +52,7 @@ fn hex(b: &[u8]) -> String {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let usage = || -> ! {
-        eprintln!("usage: crypto_stress sha|hmac <bytes> [chunk] | hkdf <count> | small <count> [len]");
+        eprintln!("usage: crypto_stress sha|hmac|gcm|gcm-portable <bytes> [chunk] | hkdf <count> | small <count> [len]");
         std::process::exit(2)
     };
     let case = args.first().map(String::as_str).unwrap_or_else(|| usage());
@@ -84,6 +85,16 @@ fn main() {
                 left -= k as u64;
             }
             (h.finalize(), n)
+        }
+        "gcm" | "gcm-portable" => {
+            let g = if case == "gcm" { aes_gcm::Aes128Gcm::new(&[7; 16]) } else { aes_gcm::Aes128Gcm::new_portable(&[7; 16]) };
+            let (mut rec, mut tag) = (vec![0u8; arg3.unwrap_or(16384)], [0; 16]);
+            let count = n / rec.len() as u64;
+            for i in 0..count {
+                let nonce = aes_gcm::tls13_nonce(&[1; 12], i);
+                tag = g.seal_in_place_detached(&nonce, b"", &mut rec).unwrap();
+            }
+            (std::array::from_fn(|i| tag[i % 16]), count * rec.len() as u64)
         }
         "hkdf" => {
             let prk = hkdf::extract(b"salt", b"ikm");

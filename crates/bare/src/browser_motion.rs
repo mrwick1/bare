@@ -36,6 +36,10 @@
 
 #[path = "browser_motion_draw.rs"]
 mod draw;
+#[path = "browser_motion_list.rs"]
+mod list;
+#[path = "browser_motion_script.rs"]
+pub(crate) mod script;
 
 use crate::eng::{Eng, Fault, Ops};
 use bare_css::mix::Ease;
@@ -63,8 +67,20 @@ pub(crate) const CANCEL: u8 = 5;
 const MAX_LIVE: usize = 8192;
 
 enum Kind {
-    Transition { name: String, to: String },
+    /// `from` and `part`: the "reversing-adjusted start value" and the "reversing shortening factor" of the standard.
+    Transition { name: String, to: String, from: String, part: f64 },
     Animation { name: String, dur_ms: f64, count: i64 },
+    /// `element.animate()` (`browser_motion_script.rs`).
+    Script(Box<script::Script>),
+}
+
+impl Kind {
+    fn name(&self) -> &str {
+        match self {
+            Kind::Transition { name, .. } | Kind::Animation { name, .. } => name,
+            Kind::Script(_) => "",
+        }
+    }
 }
 
 struct Live {
@@ -84,8 +100,11 @@ struct Live {
     paused: Option<f64>,
     /// `animationstart` was fired.
     started: bool,
-    /// It ended, and shows its last value.
+    /// It ended, and shows its last value (or has an object that can play it again).
     done: bool,
+    /// How fast its time runs: a script can change it.
+    rate: f64,
+    by: list::By,
 }
 
 #[derive(Default)]
@@ -99,6 +118,15 @@ struct State {
     /// The elements that have declarations of `motion_sample`, and the time of the last one.
     shown: Vec<NodeId>,
     sampled: f64,
+    /// The time that the transitions and the animations see: it stands still within a task and a frame (`motion_time`).
+    time: f64,
+    /// A script moved, stopped or dropped an animation since the last sample.
+    stale: bool,
+    /// A script started an animation whose steps have no values yet, and the page did not change: the next look finds them with no look at the
+    /// other elements.
+    fresh: bool,
+    /// The function of `shims/animation.js` that takes the number of an animation that ended.
+    fire: Option<bare_js_api::Persistent>,
     /// The last sample after which an end told the page to look again (`animation_ended`).
     told: f64,
     /// The time of the last task that looked at the page. All that was due by then happened in that step, as in a browser that updates its
@@ -116,6 +144,8 @@ pub(crate) type Key = (u64, u64, (u32, u32), u64, [u64; 3]);
 #[derive(Default)]
 pub(crate) struct MotionState {
     s: RefCell<State>,
+    /// This task or frame asked for the time already (`motion_time`).
+    held: std::cell::Cell<bool>,
     /// The styles that `motion_tracks` works in, for the animations that one cascade starts.
     steps: RefCell<Option<Rc<Styles>>>,
 }
@@ -127,8 +157,8 @@ fn discrete(p: Property) -> bool {
         || matches!(
             p,
             Display | Float | Clear | WhiteSpace | TextAlign | TextDecoration | TextTransform | ListStyleType | BoxSizing | OverflowX | OverflowY | Position
-                | FlexDirection | FlexWrap | JustifyContent | AlignContent | AlignItems | AlignSelf | JustifyItems | JustifySelf | GridTemplateColumns
-                | GridTemplateRows | GridTemplateAreas | GridAutoColumns | GridAutoRows | GridAutoFlow | GridRowStart | GridRowEnd | GridColumnStart
+                | FlexDirection | FlexWrap | JustifyContent | AlignContent | AlignItems | AlignSelf | JustifyItems | JustifySelf
+                | GridTemplateAreas | GridAutoColumns | GridAutoRows | GridAutoFlow | GridRowStart | GridRowEnd | GridColumnStart
                 | GridColumnEnd | BorderCollapse | TableLayout | CaptionSide | Direction | Appearance | PointerEvents | Cursor | UserSelect | ObjectFit
                 | FontStyle | BorderTopStyle | BorderRightStyle | BorderBottomStyle | BorderLeftStyle
         )
@@ -234,19 +264,20 @@ fn display_name(p: Property) -> &'static str {
 type Of<'a, 'g> = (&'a ComputedStyle, &'a dyn Fn(u32) -> (f32, f32), &'a dyn Fn(u32) -> Option<&'g Grid>);
 
 /// Has `p` another value in the two styles? `None`: a transition does not read one of the values.
-/// A transform that is not a plain move (`translateZ(0)`, `scale(.9)`) is a grid of steps: the steps are its value.
+/// A transform that is not a plain move (`translateZ(0)`, `scale(.9)`) is a grid of steps: the steps are its value. A track list is one too.
 fn differs(p: Property, (a, calc_a, grid_a): Of, (b, calc_b, grid_b): Of) -> Option<bool> {
-    let (a, b) = (a.value(p), b.value(p));
-    fn steps(v: Option<&Grid>) -> Option<&Vec<bare_css::transform::Func>> {
-        if let Some(Grid::Transform(steps)) = v { Some(steps) } else { None }
-    }
+    let read = |g: &Grid| matches!(g, Grid::Transform(_)) || matches!(g, Grid::Tracks(_)) && bare_css::grid::text(g).is_some();
     let plain = |v: Cv| !matches!(v, Cv::Var(_) | Cv::Inherit | Cv::Initial | Cv::Unset);
-    match (a, b) {
-        (Cv::Grid(i), Cv::Grid(j)) => Some(steps(grid_a(i))? != steps(grid_b(j))?),
-        (Cv::Grid(i), v) => steps(grid_a(i)).filter(|_| plain(v)).map(|_| true),
-        (v, Cv::Grid(j)) => steps(grid_b(j)).filter(|_| plain(v)).map(|_| true),
+    match (a.value(p), b.value(p)) {
+        (Cv::Grid(i), Cv::Grid(j)) => {
+            let (a, b) = (grid_a(i)?, grid_b(j)?);
+            // Two different track lists can have one text.
+            if a == b { Some(false) } else { (read(a) && read(b)).then(|| !matches!(a, Grid::Tracks(_)) || bare_css::grid::text(a) != bare_css::grid::text(b)) }
+        }
+        (Cv::Grid(i), v) => (read(grid_a(i)?) && plain(v)).then_some(true),
+        (v, Cv::Grid(j)) => (read(grid_b(j)?) && plain(v)).then_some(true),
         (Cv::Length(Length::Calc(i)), Cv::Length(Length::Calc(j))) => Some(calc_a(i) != calc_b(j)),
-        _ => (plain(a) && plain(b)).then_some(a != b),
+        (a, b) => (plain(a) && plain(b)).then_some(a != b),
     }
 }
 
@@ -358,9 +389,10 @@ impl<E: Eng> Dom<E> {
     pub(crate) fn motion_seen(&self, it: &mut E::Vm, styles: Rc<Styles>) -> R<E, ()> {
         let styles = &styles;
         self.motion.steps.borrow_mut().take();
+        self.motion.s.borrow_mut().fresh = false;
         let cache = self.computed.cache.borrow();
         let rules = &cache.as_ref().expect("checked").rules;
-        let now = self.now_ms();
+        let now = self.motion_time();
         let old = self.motion.s.borrow_mut().prev.take();
         let doc = self.doc.borrow();
         let mut seen_anims: HashSet<(NodeId, String)> = HashSet::new();
@@ -433,11 +465,16 @@ impl<E: Eng> Dom<E> {
         for id in gone {
             self.motion_cancel(id)?;
         }
+        // The ones of one element go by name, as their events do.
+        for own in starts.chunk_by_mut(|a, b| a.0 == b.0) {
+            own.sort_by(|a, b| a.1.name.cmp(&b.1.name));
+        }
         let old = if starts.is_empty() { None } else { old.map(|o| Rc::new(o.into_styles())) };
         for (n, item) in starts {
             let end = |styles: &Rc<Styles>| styles.style(n).and_then(|s| text_of(styles, s, item.props[0]));
             let (Some(mut from), Some(to)) = (old.as_ref().and_then(end), end(styles)) else { continue };
-            let mut part = 1.0;
+            // The value that a way back goes to, and the part of the time that this way takes.
+            let mut back: Option<(String, f64)> = None;
             let existing = self.motion.s.borrow().transitions.get(&(n, item.name.clone())).copied();
             if let Some(id) = existing {
                 let same = self.motion.s.borrow().live.get(&id).is_some_and(|l| matches!(&l.kind, Kind::Transition { to: t, .. } if *t == to));
@@ -448,8 +485,10 @@ impl<E: Eng> Dom<E> {
                 if let Some(l) = self.motion.s.borrow().live.get(&id)
                     && let Some((value, done)) = l.now(now)
                 {
-                    if matches!(&l.tracks[0].points[0], p if p.1 == to) {
-                        part = done.clamp(0.0, 1.0);
+                    if let Kind::Transition { to: end, from, part, .. } = &l.kind
+                        && *from == to
+                    {
+                        back = Some((end.clone(), (done * part + 1.0 - part).abs().clamp(0.0, 1.0)));
                     }
                     from = value;
                 }
@@ -460,7 +499,7 @@ impl<E: Eng> Dom<E> {
             if from == to || bare_css::mix::mix(&item.name, &from, &to, 0.5, 0.5).is_none() {
                 continue;
             }
-            self.motion_start_transition(n, &item, from, to, part, now)?;
+            self.motion_start_transition(n, &item, from, to, back, now)?;
         }
         for (n, a) in begins {
             let known = self.motion.s.borrow().animations.get(&(n, a.name.clone())).copied();
@@ -472,6 +511,7 @@ impl<E: Eng> Dom<E> {
                 }
             }
         }
+        self.motion_script_tracks(it, styles)?;
         self.motion.s.borrow_mut().prev = Some(styles.map());
         Ok(())
     }
@@ -490,25 +530,34 @@ impl<E: Eng> Dom<E> {
         let cache = self.computed.cache.borrow();
         let Some(built) = cache.as_ref() else { return Ok(none) };
         let steps: Vec<draw::Step> = built.rules.frames(&a.name).into_iter().map(|(at, text)| draw::step(at, text)).filter(|s| !s.text.is_empty()).collect();
+        drop(cache);
+        Ok((self.motion_steps(it, n, &steps, &ease, add)?.unwrap_or_default(), way, fill))
+    }
+
+    /// The values of `steps` on the element `n`. `None`: it has no style now.
+    fn motion_steps(&self, it: &mut E::Vm, n: NodeId, steps: &[draw::Step], ease: &Ease, add: bool) -> R<E, Option<Vec<Track>>> {
         if steps.is_empty() {
-            return Ok((Vec::new(), way, fill));
+            return Ok(Some(Vec::new()));
         }
+        let cache = self.computed.cache.borrow();
+        let Some(built) = cache.as_ref() else { return Ok(None) };
         // The steps are styled in styles of their own: the ones of the page are in use.
         let mut own = self.motion.steps.borrow_mut();
         let doc = self.doc.borrow();
-        let own = own.get_or_insert_with(|| Rc::new(built.rules.compute_kept(&doc)));
+        let page = built.last[0].as_ref().map(|l| &l.2).filter(|s| s.keeps_cache());
+        let own = own.get_or_insert_with(|| Rc::new(page.map_or_else(|| built.rules.compute_kept(&doc), |s| Styles::clone(s))));
         it.charge_o(steps.len() as u64 * 32)?;
         let texts: Vec<&str> = steps.iter().map(|s| &*s.text).collect();
-        let Some(with) = Rc::get_mut(own).and_then(|s| built.rules.style_steps(&doc, s, n, &texts)) else { return Ok((Vec::new(), way, fill)) };
+        let Some(with) = Rc::get_mut(own).and_then(|s| built.rules.style_steps(&doc, s, n, &texts)) else { return Ok(None) };
         let base = own.style(n).expect("styled above");
-        Ok((draw::tracks(own, base, &steps, &with, &ease, add), way, fill))
+        Ok(Some(draw::tracks(own, base, steps, &with, ease, add)))
     }
 
     /// `animation-play-state` of a running animation.
     fn motion_pause(&self, id: u64, paused: bool, now: f64) -> R<E, ()> {
         let next = {
             let mut s = self.motion.s.borrow_mut();
-            let Some(l) = s.live.get_mut(&id).filter(|l| l.paused.is_some() != paused && !l.done) else { return Ok(()) };
+            let Some(l) = s.live.get_mut(&id).filter(|l| l.paused.is_some() != paused && !l.done && !l.by.own) else { return Ok(()) };
             match l.paused.take() {
                 None => {
                     l.paused = Some(now);
@@ -516,7 +565,7 @@ impl<E: Eng> Dom<E> {
                 }
                 Some(at) => l.start += now - at,
             }
-            (!l.started).then_some(l.start)
+            (!l.started).then(|| l.due(START))
         };
         match next {
             Some(start) => self.schedule(start.max(now), Task::Motion(id, START)).map(|_| ()),
@@ -536,26 +585,29 @@ impl<E: Eng> Dom<E> {
         Some(id)
     }
 
-    fn motion_start_transition(&self, node: NodeId, item: &Item, from: String, to: String, part: f64, now: f64) -> R<E, ()> {
+    fn motion_start_transition(&self, node: NodeId, item: &Item, from: String, to: String, back: Option<(String, f64)>, now: f64) -> R<E, ()> {
+        let (start_value, part) = back.unwrap_or_else(|| (from.clone(), 1.0));
         let (dur_ms, delay_ms) = (item.dur as f64 / 1000.0 * part, item.delay as f64 / 1000.0);
         let delay_ms = if delay_ms < 0.0 { delay_ms * part } else { delay_ms };
         let tracks = vec![Track::between(&item.name, from, to.clone(), Ease::read(&item.ease).unwrap_or(Ease::EASE))];
         let start = now + delay_ms.max(0.0);
-        let Some(id) = self.motion_new(Live { node, kind: Kind::Transition { name: item.name.clone(), to }, start: now + delay_ms, delay_ms, dur_ms, iter: 0, cancelled: false, tracks, way: Way::default(), fill: Fill::default(), paused: None, started: false, done: false }) else { return Ok(()) };
+        let Some(id) = self.motion_new(Live { node, kind: Kind::Transition { name: item.name.clone(), to, from: start_value, part }, start: now + delay_ms, delay_ms, dur_ms, iter: 0, cancelled: false, tracks, way: Way::default(), fill: Fill::default(), paused: None, started: false, done: false, rate: 1.0, by: Default::default() }) else { return Ok(()) };
         self.motion.s.borrow_mut().transitions.insert((node, item.name.clone()), id);
-        self.schedule(now, Task::Motion(id, RUN))?;
-        self.schedule(start, Task::Motion(id, START))?;
+        // `now` can be a little before the clock: the events come after the tasks that wait already.
+        let clock = self.now_ms();
+        self.schedule(clock, Task::Motion(id, RUN))?;
+        self.schedule(start.max(clock), Task::Motion(id, START))?;
         self.schedule(now + delay_ms + dur_ms, Task::Motion(id, END))?;
         Ok(())
     }
 
     fn motion_start_animation(&self, node: NodeId, a: &Anim, (tracks, way, fill): (Vec<Track>, Way, Fill), now: f64) -> R<E, ()> {
         let (dur_ms, delay_ms) = (a.dur.max(0) as f64 / 1000.0, a.delay as f64 / 1000.0);
-        let id = self.motion_new(Live { node, kind: Kind::Animation { name: a.name.clone(), dur_ms, count: a.count }, start: now + delay_ms, delay_ms, dur_ms, iter: 0, cancelled: false, tracks, way, fill, paused: a.paused.then_some(now), started: false, done: false });
+        let id = self.motion_new(Live { node, kind: Kind::Animation { name: a.name.clone(), dur_ms, count: a.count }, start: now + delay_ms, delay_ms, dur_ms, iter: 0, cancelled: false, tracks, way, fill, paused: a.paused.then_some(now), started: false, done: false, rate: 1.0, by: Default::default() });
         // An ignored animation is marked as finished, so that the next cascade does not make its tracks again.
         self.motion.s.borrow_mut().animations.insert((node, a.name.clone()), id);
         let Some(id) = id else { return Ok(()) };
-        self.schedule(now + delay_ms.max(0.0), Task::Motion(id, START))?;
+        self.schedule((now + delay_ms.max(0.0)).max(self.now_ms()), Task::Motion(id, START))?;
         Ok(())
     }
 
@@ -566,10 +618,10 @@ impl<E: Eng> Dom<E> {
             let by = s.step;
             let Some(l) = s.live.get_mut(&id) else { return Ok(()) };
             // It ended before this change, and its end event waits.
-            if l.paused.is_none() && !l.done && l.start + l.total() <= by {
+            if l.paused.is_none() && !l.done && !l.by.shell && l.due(END) <= by {
                 return Ok(());
             }
-            if l.done {
+            if l.done && !l.by.watched {
                 s.live.remove(&id);
                 return Ok(());
             }
@@ -584,24 +636,35 @@ impl<E: Eng> Dom<E> {
 
     /// Queue what follows an animation's start or iteration: the next iteration, or the end.
     fn motion_next_iteration(&self, id: u64) -> R<E, ()> {
-        let (start, dur, k, count) = {
+        let (at, step) = {
             let s = self.motion.s.borrow();
             let Some(l) = s.live.get(&id) else { return Ok(()) };
             let Kind::Animation { count, .. } = l.kind else { return Ok(()) };
-            (l.start, l.dur_ms, l.iter + 1, count)
+            let k = l.iter + 1;
+            let (at, step) = if l.rate > 0.0 && l.dur_ms > 0.0 && (count == INFINITE || (k as f64) < count as f64 / 1000.0) {
+                (l.when(l.dur_ms * k as f64), if count == INFINITE { ITER_INFINITE } else { ITER })
+            } else {
+                (l.due(END), END)
+            };
+            // The end of a pause makes the task.
+            if !at.is_finite() || l.paused.is_some_and(|p| p + 0.01 < at) {
+                return Ok(());
+            }
+            (at, step)
         };
-        let end = if count == INFINITE { f64::INFINITY } else { dur * count as f64 / 1000.0 };
-        if dur > 0.0 && (count == INFINITE || (k as f64) < count as f64 / 1000.0) {
-            self.schedule(start + dur * k as f64, Task::Motion(id, if count == INFINITE { ITER_INFINITE } else { ITER }))?;
-        } else if end.is_finite() {
-            self.schedule(start + end, Task::Motion(id, END))?;
-        }
-        Ok(())
+        self.schedule(at, Task::Motion(id, step)).map(|_| ())
     }
 
     /// Run one step of the task of a transition or an animation.
     pub(crate) fn motion_task(&self, it: &mut E::Vm, id: u64, step: u8) -> R<E, ()> {
         let _caller = crate::force::tag("motion task");
+        if self.motion.s.borrow().live.get(&id).is_some_and(|l| matches!(l.kind, Kind::Script(_))) {
+            return self.motion_script_end(it, id);
+        }
+        if step == END {
+            // What ends now is over for a sample too.
+            self.motion_time_is(self.now_ms());
+        }
         // The element may be gone: the cascade finds it and cancels. That needs a change of the page, and the key says if there was one.
         // With no change the cascade would find nothing, and its sample of the animations would restyle all the animated elements: it is
         // due each 16 ms, so N start tasks at N elements cost N times that restyle. A read or a frame takes the sample.
@@ -611,7 +674,7 @@ impl<E: Eng> Dom<E> {
             s.live.get(&id).is_none_or(|l| match step {
                 RUN => l.start - l.delay_ms,
                 START => l.start.max(l.start - l.delay_ms),
-                END => l.start + l.total(),
+                END => l.due(END),
                 _ => f64::INFINITY,
             } <= s.step)
         };
@@ -624,46 +687,62 @@ impl<E: Eng> Dom<E> {
                 }
             }
         }
+        if step == CANCEL {
+            let cut = self.motion.s.borrow_mut().live.get_mut(&id).and_then(|l| Some((l.node, l.kind.name().to_string(), l.by.cut.take()?.clamp(0.0, l.dur_ms))));
+            if let Some((node, name, ms)) = cut {
+                return self.motion_fire(it, node, "animationcancel", "animationName", &name, (ms * 1000.0).round() / 1e6);
+            }
+        }
+        // An object whose last event is out hears of the cancel, and the page does not.
+        if step == CANCEL && self.motion.s.borrow().live.get(&id).is_some_and(|l| l.cancelled && (l.done || l.by.shell)) {
+            self.motion.s.borrow_mut().live.remove(&id);
+            return self.motion_tell(it, id);
+        }
+        let mut watched = false;
         let (node, ty, name, elapsed, last) = {
             let mut s = self.motion.s.borrow_mut();
             let Some(l) = s.live.get_mut(&id) else { return Ok(()) };
-            if l.cancelled != (step == CANCEL) || l.done {
+            if l.done || l.by.shell || l.cancelled != (step == CANCEL) {
                 return Ok(());
             }
-            if step != CANCEL && matches!(l.kind, Kind::Animation { .. }) {
+            if !matches!(step, RUN | CANCEL) {
                 // The task of a time before a pause: the end of the pause made a new one.
                 let due = match step {
-                    START => l.start,
-                    END => l.start + l.total(),
-                    _ => l.start + l.dur_ms * (l.iter + 1) as f64,
+                    START | END => l.due(step),
+                    _ => l.when(l.dur_ms * (l.iter + 1) as f64),
                 };
                 if l.paused.unwrap_or_else(|| self.now_ms()) + 0.01 < due || step == START && l.started {
                     return Ok(());
                 }
                 l.started = true;
             }
-            let sec = |ms: f64| (ms / 1000.0 * 1e6).round() / 1e6;
+            let sec = |ms: f64| (ms / 1000.0 * 1e6).round() / 1e6 + 0.0;
             let active = |ms: f64| ms.clamp(0.0, l.dur_ms);
+            watched |= l.by.watched && matches!(step, END | CANCEL);
+            let back = l.rate < 0.0;
             match (&l.kind, step) {
                 (Kind::Transition { name, .. }, RUN | START) => (l.node, if step == RUN { "transitionrun" } else { "transitionstart" }, name.clone(), sec(active(-l.delay_ms)), false),
-                (Kind::Transition { name, .. }, END) => (l.node, "transitionend", name.clone(), sec(l.dur_ms), true),
-                (Kind::Transition { name, .. }, CANCEL) => (l.node, "transitioncancel", name.clone(), sec(active(self.now_ms() - l.start)), true),
-                (Kind::Animation { name, .. }, START) => (l.node, "animationstart", name.clone(), sec(active(-l.delay_ms)), false),
+                (Kind::Transition { name, .. }, END) => (l.node, "transitionend", name.clone(), sec(if back { active(-l.delay_ms) } else { l.dur_ms }), true),
+                (Kind::Transition { name, .. }, CANCEL) => (l.node, "transitioncancel", name.clone(), sec(active(l.active(self.now_ms()))), true),
+                (Kind::Animation { name, .. }, START) => (l.node, "animationstart", name.clone(), sec(if l.by.again { l.total() } else { active(-l.delay_ms) }), false),
                 (Kind::Animation { name, .. }, ITER | ITER_INFINITE) => {
                     l.iter += 1;
                     (l.node, "animationiteration", name.clone(), sec(l.dur_ms * l.iter as f64), false)
                 }
-                (Kind::Animation { name, count, dur_ms }, END) => (l.node, "animationend", name.clone(), sec(dur_ms * *count as f64 / 1000.0), true),
-                (Kind::Animation { name, dur_ms, .. }, CANCEL) => (l.node, "animationcancel", name.clone(), sec((self.now_ms() - l.start).clamp(0.0, *dur_ms)), true),
+                (Kind::Animation { name, count, dur_ms }, END) => (l.node, "animationend", name.clone(), sec(if back { active(-l.delay_ms) } else { dur_ms * *count as f64 / 1000.0 }), true),
+                (Kind::Animation { name, dur_ms, .. }, CANCEL) => (l.node, "animationcancel", name.clone(), sec(l.active(self.now_ms()).clamp(0.0, *dur_ms)), true),
                 _ => return Ok(()),
             }
         };
+        if watched {
+            self.motion_tell(it, id)?;
+        }
         let animation = ty.starts_with("animation");
         if last {
             let mut s = self.motion.s.borrow_mut();
             let key = (node, name.clone());
             let named = s.animations.get(&key) == Some(&Some(id));
-            if named && step == END && s.live.get(&id).is_some_and(|l| l.fill.after && !l.tracks.is_empty()) {
+            if named && step == END && s.live.get(&id).is_some_and(|l| l.by.watched || l.fill.after && !l.tracks.is_empty()) {
                 // It shows its last value while the element has the name.
                 s.live.get_mut(&id).expect("checked").done = true;
             } else if named {
@@ -677,7 +756,7 @@ impl<E: Eng> Dom<E> {
                 s.transitions.remove(&key);
             }
             // Many end at one time. The first one takes a sample, which shows nothing of all that ended by then: the others have nothing to do.
-            let gone = s.live.get(&id).is_some_and(|l| l.cancelled || s.sampled >= l.start + l.total());
+            let gone = s.live.get(&id).is_some_and(|l| l.cancelled || s.sampled >= l.due(END));
             if !s.live.get(&id).is_some_and(|l| l.done) {
                 s.live.remove(&id);
             }
@@ -688,17 +767,26 @@ impl<E: Eng> Dom<E> {
             let mut s = self.motion.s.borrow_mut();
             if s.told != s.sampled {
                 s.told = s.sampled;
-                // This is no change that starts or ends another one: the next task needs no cascade of the page for it.
-                let seen = s.last_key == Some(self.motion_key());
-                self.doc.borrow_mut().animation_ended();
-                if seen {
-                    s.last_key = Some(self.motion_key());
-                }
+                drop(s);
+                self.motion_look_again();
             }
         } else if animation {
             self.motion_next_iteration(id)?;
         }
-        self.motion_fire(it, node, ty, if animation { "animationName" } else { "propertyName" }, &name, elapsed)
+        self.motion_fire(it, node, ty, if animation { "animationName" } else { "propertyName" }, &name, elapsed)?;
+        // The `finish` event comes after the one of CSS.
+        if watched { self.motion_tell(it, 0) } else { Ok(()) }
+    }
+
+    /// Tell the observers of the page that something moved. This is no change that starts or ends another animation: the next task needs no cascade
+    /// of the page for it.
+    fn motion_look_again(&self) {
+        let seen = !self.motion_key_changed(self.motion_key());
+        self.doc.borrow_mut().animation_ended();
+        if seen {
+            let key = self.motion_key();
+            self.motion.s.borrow_mut().last_key = Some(key);
+        }
     }
 
     fn motion_fire(&self, it: &mut E::Vm, n: NodeId, ty: &str, key: &str, name: &str, elapsed: f64) -> R<E, ()> {

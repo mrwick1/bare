@@ -41,6 +41,8 @@ mod browser_handlers;
 #[cfg(test)]
 mod browser_handler_tests;
 #[cfg(test)]
+mod browser_listener_order_tests;
+#[cfg(test)]
 mod browser_listener_per_target_tests;
 mod browser_focus;
 mod browser_form;
@@ -62,13 +64,15 @@ pub mod visit_log;
 pub mod shell_keys;
 mod shell_page;
 mod shell_draw;
-mod shell_chrome;
+mod shell_view;
 mod images;
 pub mod fonts;
 #[cfg(test)]
 mod fonts_api_tests;
 #[cfg(test)]
 mod fonts_decode_tests;
+#[cfg(test)]
+mod fonts_frames_tests;
 #[cfg(test)]
 mod fonts_load_tests;
 #[cfg(test)]
@@ -128,6 +132,8 @@ mod page_live_frame_wait_tests;
 #[cfg(test)]
 mod page_live_worker_wait_tests;
 #[cfg(test)]
+mod page_live_sw_wait_tests;
+#[cfg(test)]
 mod page_live_module_graph_tests;
 #[cfg(test)]
 mod page_live_module_scripts_tests;
@@ -138,7 +144,9 @@ mod page_live_slow_script_tests;
 #[cfg(test)]
 mod shell_pages_tests;
 #[cfg(test)]
-mod shell_chrome_tests;
+mod shell_view_tests;
+#[cfg(test)]
+mod shell_ring_tests;
 #[cfg(test)]
 mod shell_address_tests;
 #[cfg(test)]
@@ -177,6 +185,8 @@ mod shell_focus_grab_tests;
 mod paint_trace_tests;
 #[cfg(test)]
 mod browser_ui_tests;
+#[cfg(test)]
+mod browser_ui_mac_key_tests;
 #[cfg(test)]
 mod browser_ui_word_delete_tests;
 #[cfg(test)]
@@ -263,6 +273,18 @@ mod browser_id_index_tests;
 mod browser_nodelist_tests;
 #[cfg(test)]
 mod browser_motion_start_tests;
+#[cfg(test)]
+mod browser_motion_time_tests;
+#[cfg(test)]
+mod browser_motion_still_tests;
+#[cfg(test)]
+mod browser_motion_grid_tests;
+#[cfg(test)]
+mod browser_motion_list_tests;
+#[cfg(test)]
+mod browser_web_animations_tests;
+#[cfg(test)]
+mod browser_aria_tests;
 #[cfg(test)]
 mod browser_has_work_tests;
 #[cfg(test)]
@@ -638,6 +660,7 @@ mod browser_scoped;
 mod browser_scoped_tests;
 mod browser_face;
 mod browser_geom;
+mod browser_aria;
 mod browser_basics;
 mod browser_fontface; mod browser_fonts; mod fonts_link;
 #[cfg(test)] mod browser_fonts_tests;
@@ -1014,3 +1037,5 @@ mod browser_worker_filereadersync_tests;
 mod browser_lazy_names_tests;
 #[cfg(test)]
 mod browser_lazy_miss_tests;
+#[cfg(test)]
+mod browser_worker_thread_live_tests;

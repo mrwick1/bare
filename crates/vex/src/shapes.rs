@@ -404,6 +404,12 @@ impl Shapes {
         self.watch_tag.get()
     }
 
+    /// The address of the tag, for machine code (`jit`).
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn watch_tag_ptr(&self) -> *const u32 {
+        self.watch_tag.as_ptr()
+    }
+
     /// Invalidate the global caches if the watched object is at `addr`.
     #[inline]
     pub(crate) fn changed(&self, addr: usize) {

@@ -320,7 +320,7 @@ pub fn mix(name: &str, a: &str, b: &str, wa: f64, wb: f64) -> Option<String> {
                 *n = n.round();
             }
             // An easing that goes past the ends does not make a size that is not valid.
-            if *n < 0.0 && ["width", "height", "padding", "border", "outline-width", "font-size", "line-height", "flex", "gap", "column", "row-gap", "opacity", "perspective"].iter().any(|k| name.contains(k)) {
+            if *n < 0.0 && ["width", "height", "padding", "border", "outline-width", "font-size", "line-height", "flex", "gap", "column", "row-gap", "opacity", "perspective", "grid-template"].iter().any(|k| name.contains(k)) {
                 *n = 0.0;
             }
         }
@@ -388,6 +388,27 @@ impl Ease {
                 }
             }
         })
+    }
+
+    /// Its text, as a browser gives it.
+    pub fn text(&self) -> String {
+        match self {
+            Ease::Bezier(p) => match ["ease", "ease-in", "ease-out", "ease-in-out"].iter().find(|n| Ease::read(n).as_ref() == Some(self)) {
+                Some(n) => (*n).into(),
+                None => format!("cubic-bezier({}, {}, {}, {})", p[0], p[1], p[2], p[3]),
+            },
+            Ease::Steps(n, start, end) => {
+                let way = match (start, end) {
+                    (false, true) => "",
+                    (true, false) => ", start",
+                    (true, true) => ", jump-both",
+                    (false, false) => ", jump-none",
+                };
+                format!("steps({n}{way})")
+            }
+            Ease::Line(p) if p[..] == [(0.0, 0.0), (1.0, 1.0)] => "linear".into(),
+            Ease::Line(p) => format!("linear({})", p.iter().map(|(x, y)| format!("{y} {}%", x * 100.0)).collect::<Vec<_>>().join(", ")),
+        }
     }
 
     /// The progress at the part `x` of the time.

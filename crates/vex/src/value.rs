@@ -59,7 +59,7 @@ impl Value {
     }
 
     #[inline]
-    pub fn int(i: i32) -> Value {
+    pub const fn int(i: i32) -> Value {
         Value(TAG_INT << TAG_SHIFT | i as u32 as u64)
     }
 
@@ -89,7 +89,7 @@ impl Value {
 
     /// The raw bits.
     #[inline]
-    pub fn bits(self) -> u64 {
+    pub const fn bits(self) -> u64 {
         self.0
     }
 

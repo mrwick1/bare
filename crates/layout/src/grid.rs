@@ -617,6 +617,8 @@ impl<'a> Sizer<'a> {
         room.clear();
         room.extend((s..e).map(|t| self.limit[t] - self.base[t]));
         weight.clear();
+        // Tracks of `0fr` alone share like the others.
+        let by_flex = by_flex && (s..e).any(|t| affected(self, t) && self.flex[t] > 0.0);
         weight.extend((s..e).map(|t| if by_flex { self.flex[t] } else { 1.0 }));
         gift.clear();
         gift.resize(k, 0.0);
@@ -802,7 +804,8 @@ fn size_tracks(defs: &[Def], lead: &[f32], items: &[Item], a: usize, mode: Mode,
         let (s, e, c) = (it.area[a].0 as usize, it.area[a].1 as usize, it.contrib[a]);
         // An item over more tracks, with a flexible one, has no automatic minimum (standard 6.6).
         let least = if e - s > 1 { 0.0 } else { c[LEAST] };
-        z.grow_base(s, e, if matches!(mode, Mode::Fixed(_)) { least } else { c[MIN] }, |z, t| z.flexible[t] && matches!(z.defs[t].min, Size::Auto), true);
+        // For the intrinsic sizes too: step 5 finds the `fr` that the content needs, and a track of `.3fr` takes only that part of it (Chrome).
+        z.grow_base(s, e, least, |z, t| z.flexible[t] && matches!(z.defs[t].min, Size::Auto), true);
         z.grow_base(s, e, c[MIN], |z, t| z.flexible[t] && matches!(z.defs[t].min, Size::MinContent | Size::MaxContent), true);
         z.grow_base(s, e, c[MAX], |z, t| z.flexible[t] && matches!(z.defs[t].min, Size::MaxContent), true);
     }
@@ -891,6 +894,17 @@ fn size_tracks(defs: &[Def], lead: &[f32], items: &[Item], a: usize, mode: Mode,
         }
     }
     size
+}
+
+/// Do the flexible tracks take less than the whole room (`.3fr`)?
+fn small_fr(defs: &[Def]) -> bool {
+    let mut sum = None;
+    for d in defs {
+        if let Size::Fr(f) = d.max {
+            *sum.get_or_insert(0.0) += f;
+        }
+    }
+    sum.is_some_and(|s| s < 1.0)
 }
 
 /// The tracks that an item needs measured: a track that a fixed size decides has no use for the contributions.
@@ -1186,6 +1200,22 @@ fn column_contrib(cx: &mut Cx, it: &Item) -> [f32; 3] {
     [min, max, least]
 }
 
+/// The minimum height of an item with its margins `margins`, whose content asks for `h`. A height counts whole. An item that scrolls has no
+/// automatic minimum, and a `min-height` takes its place.
+fn least_height(cx: &Cx, node: NodeId, h: f32, margins: f32, area_w: f32) -> f32 {
+    let style = cx.tree.style(node);
+    let auto = Value::Keyword(Keyword::Auto);
+    let min = style.get(Property::MinHeight);
+    let scrolls = matches!(cx.tree.overflow(node).1, Keyword::Hidden | Keyword::Scroll | Keyword::Auto);
+    if style.get(Property::Height) != auto || min == auto && !scrolls {
+        return h;
+    }
+    let (border, padding) = border_padding(cx, style, area_w);
+    let bp = border.vertical() + padding.vertical();
+    let lo = resolve(cx, min, None).unwrap_or(0.0);
+    (if style.get(Property::BoxSizing) == Value::Keyword(Keyword::BorderBox) { lo.max(bp) } else { lo + bp }) + margins
+}
+
 /// The start of each track, from the content box, when the free room `free` is shared by `how` (`justify-content`).
 fn positions(sizes: &[f32], lead: &[f32], collapsed: &[bool], free: f32, how: Value) -> Vec<f32> {
     let k = collapsed.iter().filter(|c| !**c).count() as f32;
@@ -1327,6 +1357,8 @@ pub(crate) fn layout(cx: &mut Cx, node: NodeId, space: Space, bp: Sides) -> Kids
     let mut groups = Groups::new();
     // The items of the subgrids of rows.
     let mut deep: Vec<Item> = Vec::new();
+    // Do the rows need the minimum heights? `size_tracks` reads them in a room that is known and for flexible tracks.
+    let asks = given.is_some() || space.height.is_some() || style.get(Property::MinHeight) != Value::Keyword(Keyword::Auto) || g.defs[0].iter().any(|d| matches!(d.max, Size::Fr(_)));
     let mut items = std::mem::take(&mut g.items);
     for (it, l) in items.iter_mut().zip(lays.iter_mut()) {
         let (s, e) = (it.area[1].0 as usize, it.area[1].1 as usize);
@@ -1365,8 +1397,7 @@ pub(crate) fn layout(cx: &mut Cx, node: NodeId, space: Space, bp: Sides) -> Kids
         l.end = cx.out.len() as u32;
         l.waited = cx.waiting - before;
         let h = l.h + l.mt + l.mb;
-        // An item that scrolls has no automatic minimum height.
-        let least = if it.run.is_none() && matches!(tree.overflow(it.node).1, Keyword::Hidden | Keyword::Scroll | Keyword::Auto) { 0.0 } else { h };
+        let least = if !asks || it.run.is_some() { h } else { least_height(cx, it.node, h, l.mt + l.mb, area_w) };
         it.contrib[0] = [h, h, least];
         if it.sub[0] {
             subgrid::rows(cx, &g, it, area_w, &mut deep);
@@ -1402,11 +1433,18 @@ pub(crate) fn layout(cx: &mut Cx, node: NodeId, space: Space, bp: Sides) -> Kids
         Some(h) => size_tracks(&g.defs[0], &g.lead[0], &g.items, 0, Mode::Fixed(h), stretch_rows),
         None => size_tracks(&g.defs[0], &g.lead[0], &g.items, 0, Mode::Max, false),
     };
+    let mut small = false;
     if room.is_none() {
         let min = resolve(cx, style.get(Property::MinHeight), None).map(|m| if style.get(Property::BoxSizing) == Value::Keyword(Keyword::BorderBox) { (m - bp.vertical()).max(0.0) } else { m });
         if let Some(min) = min.filter(|&m| m > run_height(&rows) + gutters) {
             room = Some(min);
             rows = size_tracks(&g.defs[0], &g.lead[0], &g.items, 0, Mode::Fixed(min), stretch_rows);
+        } else if small_fr(&g.defs[0]) {
+            // The rows take a part of the height that they gave, and the container keeps it.
+            small = true;
+            let h = run_height(&rows) + gutters;
+            room = Some(h);
+            rows = size_tracks(&g.defs[0], &g.lead[0], &g.items, 0, Mode::Fixed(h), stretch_rows);
         }
     }
     let mut total = run_height(&rows) + gutters;
@@ -1415,6 +1453,9 @@ pub(crate) fn layout(cx: &mut Cx, node: NodeId, space: Space, bp: Sides) -> Kids
         cx.tracks = Some(crate::fragment::Tracks { sizes: [rows.clone(), cols.clone()], before: g.before, names: std::mem::take(&mut g.names) });
     }
     let free = room.map_or(0.0, |h| h - total);
+    if small {
+        total = room.unwrap_or(total);
+    }
     let row_at = positions(&rows, &g.lead[0], &g.collapsed[0], free, align_content);
     let down = fixed(0).unwrap_or(subgrid::Tracks { at: row_at, sizes: rows });
     let (rows, row_at) = (&down.sizes, &down.at);

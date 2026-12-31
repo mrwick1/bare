@@ -92,15 +92,15 @@ pub enum Act {
     Blur,
     /// The command line ended with Enter.
     Run(String),
-    /// The address bar ended with Enter: open its text (`url_of`) in the page.
+    /// The box ended with Enter: do its picked row, or open its text (`url_of`).
     Go(String),
-    /// Start the address bar with the URL of the page (Ctrl+L, a click on the field).
+    /// Open the box with the URL of the page (Ctrl+L, a click on the site).
     Address,
-    /// Open a blank page and start the address bar (Ctrl+T).
+    /// Open the box for a new page (Ctrl+T).
     NewTab,
     /// Add the current page to the bookmarks, or remove it (Ctrl+D).
     Bookmark,
-    /// Move the pick in the suggestions of the address bar: down (`1`) or up (`-1`).
+    /// Move the pick in the rows of the box: down (`1`) or up (`-1`).
     Suggest(i32),
     /// The find line ended with Enter.
     Find(String),
@@ -128,7 +128,7 @@ pub struct Keys {
     pub line: String,
     pub caret: usize,
     pub prompt: char,
-    /// COMMAND is the address bar of the chrome band, not the `:` line. `fresh`: no key has touched the URL yet, so the first typed
+    /// COMMAND is the box (`shell_view.rs`), not the `:` line. `fresh`: no key has touched the URL yet, so the first typed
     /// key replaces it.
     pub bar: bool,
     pub fresh: bool,
@@ -190,7 +190,7 @@ impl Keys {
         self.begin(Mode::Command, ':', text);
     }
 
-    /// Start the address bar with `url` in it.
+    /// Open the box with `url` in it.
     pub fn address(&mut self, url: &str) {
         self.begin(Mode::Command, ':', url);
         (self.bar, self.fresh) = (true, true);
@@ -249,10 +249,17 @@ impl Keys {
             Mode::Command | Mode::Find => self.edit(k),
             Mode::Hint => self.hint(k),
         };
-        if out.eat && !self.eaten.iter().any(|e| e == k.key) {
-            self.eaten.push(k.key.to_string());
+        if out.eat {
+            self.eat(k.key);
         }
         out
+    }
+
+    /// The release of `key` is eaten: the shell took its press.
+    pub fn eat(&mut self, key: &str) {
+        if !self.eaten.iter().any(|e| e == key) {
+            self.eaten.push(key.to_string());
+        }
     }
 
     fn insert(&mut self, k: Key) -> Out {
@@ -344,7 +351,7 @@ impl Keys {
             return Out { eat: true, acts: Vec::new() };
         }
         let mut acts = vec![Act::Redraw];
-        // The first key in the address bar: a typed character or a delete replaces the URL; a move keeps it.
+        // The first key in the box: a typed character or a delete replaces the URL; a move keeps it.
         let fresh = std::mem::take(&mut self.fresh);
         if fresh && !k.mods() {
             if k.ch().is_some() || matches!(k.key, "Backspace" | "Delete") {
@@ -423,7 +430,11 @@ impl Keys {
             "ArrowRight" => self.caret = (self.caret + 1).min(len),
             "Home" => self.caret = 0,
             "End" => self.caret = len,
-            "ArrowUp" | "ArrowDown" if self.bar => acts = vec![Act::Suggest(if k.key == "ArrowUp" { -1 } else { 1 })],
+            "ArrowUp" | "ArrowDown" if self.bar => {
+                // The pick moves, and the address stays selected.
+                self.fresh = fresh;
+                acts = vec![Act::Suggest(if k.key == "ArrowUp" { -1 } else { 1 })];
+            }
             "ArrowUp" | "ArrowDown" if self.mode == Mode::Command => self.walk_history(k.key == "ArrowUp"),
             "Tab" if self.mode == Mode::Command => self.complete(),
             _ => {

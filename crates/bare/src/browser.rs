@@ -2241,6 +2241,7 @@ impl<E: Eng> Browser<E> {
         let mut ids = bare_observe::process::context();
         ids.document = self.observe_document;
         let _context = bare_observe::process::enter(ids);
+        self.dom.motion_time_free();
         let r = if name.is_empty() { self.it.run_script_o(source) } else { self.it.run_script_named_o(source, name) };
         self.observe_stats();
         // `BARE_RECLAIM_STRESS=1 cargo test`: collect and reclaim after each script, freed nodes poisoned (`browser_reclaim.rs`).

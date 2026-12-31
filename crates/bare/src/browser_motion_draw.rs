@@ -32,6 +32,8 @@ const FRAME_MS: f64 = 16.0;
 pub(super) struct Track {
     pub name: String,
     pub points: Vec<(f64, String, Ease)>,
+    /// The first and the last one are the value of the element: no step gives them.
+    pub implied: [bool; 2],
 }
 
 /// `animation-direction`.
@@ -159,20 +161,21 @@ pub(super) fn tracks(styles: &Rc<Styles>, base: &ComputedStyle, steps: &[Step], 
             }
             points.push((step.at, value, step.ease.clone().unwrap_or_else(|| ease.clone())));
         }
-        if points[0].0 > 0.0 {
+        let implied = [points[0].0 > 0.0, points[points.len() - 1].0 < 1.0];
+        if implied[0] {
             points.insert(0, (0.0, under.clone(), ease.clone()));
         }
-        if points[points.len() - 1].0 < 1.0 {
+        if implied[1] {
             points.push((1.0, under, ease.clone()));
         }
-        Some(Track { name, points })
+        Some(Track { name, points, implied })
     };
     names.iter().filter_map(track).collect()
 }
 
 impl Track {
     pub fn between(name: &str, from: String, to: String, ease: Ease) -> Track {
-        Track { name: name.into(), points: vec![(0.0, from, ease), (1.0, to, Ease::EASE)] }
+        Track { name: name.into(), points: vec![(0.0, from, ease), (1.0, to, Ease::EASE)], implied: [false; 2] }
     }
 
     fn at(&self, p: f64) -> String {
@@ -193,12 +196,16 @@ impl Live {
             Kind::Animation { count: INFINITE, .. } if self.dur_ms > 0.0 => f64::INFINITY,
             Kind::Animation { count, .. } => self.dur_ms * count as f64 / 1000.0,
             Kind::Transition { .. } => self.dur_ms,
+            Kind::Script(ref s) => s.end(),
         }
     }
 
     /// Where in the steps it is at `now`: 0 to 1, or `None` when it shows nothing.
-    fn place(&self, now: f64) -> Option<f64> {
-        let t = self.paused.unwrap_or(now) - self.start;
+    pub(super) fn place(&self, now: f64) -> Option<f64> {
+        if let Kind::Script(s) = &self.kind {
+            return s.place(now);
+        }
+        let t = self.active(now);
         let Kind::Animation { count, .. } = self.kind else {
             return (t < self.dur_ms).then(|| (t / self.dur_ms).max(0.0));
         };
@@ -224,10 +231,17 @@ impl Live {
     }
 
     /// What it shows at `now`, as declarations.
-    fn shows(&self, now: f64) -> Option<String> {
-        let p = self.place(now).filter(|_| !self.cancelled)?;
-        let end = if matches!(self.kind, Kind::Transition { .. }) { "!important;" } else { ";" };
-        Some(self.tracks.iter().map(|t| format!("{}:{}{end}", t.name, t.at(p))).collect())
+    /// `over`: the properties that a script animates, which a transition leaves alone.
+    fn shows(&self, now: f64, over: &[(NodeId, &str)]) -> Option<String> {
+        let p = self.place(now).filter(|_| !self.cancelled && !self.by.shell)?;
+        let transition = matches!(self.kind, Kind::Transition { .. });
+        let end = if transition { "!important;" } else { ";" };
+        Some(self.tracks.iter().filter(|t| !transition || !over.contains(&(self.node, &t.name))).map(|t| format!("{}:{}{end}", t.name, t.at(p))).collect())
+    }
+
+    /// The properties and their values at `now`.
+    pub(super) fn values(&self, now: f64) -> Vec<(String, String)> {
+        self.place(now).map(|p| self.tracks.iter().map(|t| (t.name.clone(), t.at(p))).collect()).unwrap_or_default()
     }
 
     /// The value of the first track at `now`, and how far the transition is.
@@ -238,18 +252,20 @@ impl Live {
 
     /// Does what it shows change with the time?
     fn moves(&self) -> bool {
-        !self.cancelled && !self.done && self.paused.is_none() && !self.tracks.is_empty()
+        !self.cancelled && !self.done && !self.by.shell && self.paused.is_none() && !self.tracks.is_empty() && !matches!(&self.kind, Kind::Script(s) if s.hold.is_some())
     }
 }
 
 impl State {
+    /// `line`: the time of the script animations.
     fn shown_at(&self, now: f64) -> BTreeMap<u64, (NodeId, String)> {
         let mut ids: Vec<(&u64, &Live)> = self.live.iter().filter(|l| !l.1.tracks.is_empty()).collect();
         // The transitions come last, and the later animation wins.
-        ids.sort_unstable_by_key(|(id, l)| (matches!(l.kind, Kind::Transition { .. }), **id));
+        ids.sort_unstable_by_key(|(id, l)| (matches!(l.kind, Kind::Transition { .. }), matches!(l.kind, Kind::Script(_)), **id));
+        let over: Vec<(NodeId, &str)> = ids.iter().filter(|(_, l)| matches!(l.kind, Kind::Script(_)) && l.place(now).is_some()).flat_map(|(_, l)| l.tracks.iter().map(|t| (l.node, &*t.name))).collect();
         let mut out: BTreeMap<u64, (NodeId, String)> = BTreeMap::new();
         for (_, l) in ids {
-            if let Some(t) = l.shows(now) {
+            if let Some(t) = l.shows(now, &over) {
                 out.entry(l.node.index() as u64).or_insert_with(|| (l.node, String::new())).1.push_str(&t);
             }
         }
@@ -258,9 +274,35 @@ impl State {
 }
 
 impl<E: Eng> Dom<E> {
+    /// The time that the transitions, the animations and `document.timeline` see. As in a browser it does not move within a task or a frame:
+    /// two reads in one script give the same value, and what starts in one script starts at one time. On the virtual clock it is the time of the page, which moves by hand.
+    pub(super) fn motion_time(&self) -> f64 {
+        let now = self.now_ms();
+        if self.time_is_virtual() {
+            return now;
+        }
+        let mut s = self.motion.s.borrow_mut();
+        if !self.motion.held.replace(true) && !(0.0..FRAME_MS).contains(&(now - s.time)) {
+            s.time = now;
+        }
+        s.time
+    }
+
+    /// A frame, or the end of an animation: the time of the animations is `now`.
+    pub(crate) fn motion_time_is(&self, now: f64) {
+        self.motion.held.set(true);
+        self.motion.s.borrow_mut().time = now;
+    }
+
+    /// A task or a script of the driver is over: the time of the animations can move again.
+    pub(crate) fn motion_time_free(&self) {
+        self.motion.held.set(false);
+    }
+
     /// Before a cascade: a page that changed shows its own values (`motion_seen` looks at them), any other page the values of now.
     pub(crate) fn motion_before(&self) {
-        if self.motion.s.borrow().live.is_empty() {
+        let none = |s: &State| s.live.is_empty() && s.shown.is_empty();
+        if none(&self.motion.s.borrow()) {
             return;
         }
         if !self.motion_key_changed(self.motion_key()) {
@@ -276,14 +318,15 @@ impl<E: Eng> Dom<E> {
 
     /// Give the document what the transitions and the animations show now. `force`: also when the last time was just now.
     pub(crate) fn motion_sample(&self, force: bool) {
-        let now = self.now_ms();
+        let now = self.motion_time();
         let (new, old) = {
             let mut s = self.motion.s.borrow_mut();
-            let due = force || s.live.values().any(Live::moves) && !(0.0..FRAME_MS).contains(&(now - s.sampled));
+            let due = force || s.stale || s.live.values().any(Live::moves) && !(0.0..FRAME_MS).contains(&(now - s.sampled));
             if !due || s.live.is_empty() && s.shown.is_empty() {
                 return;
             }
             s.sampled = now;
+            s.stale = false;
             (s.shown_at(now), std::mem::take(&mut s.shown))
         };
         let mut doc = self.doc.borrow_mut();
@@ -299,12 +342,15 @@ impl<E: Eng> Dom<E> {
 
     /// For a frame: show the values of now. `true` when they go on changing.
     pub(crate) fn motion_step(&self) -> bool {
-        if self.motion.s.borrow().live.is_empty() {
+        // No task is on: the picture shows the time of now.
+        self.motion_time_free();
+        let stale = self.motion.s.borrow().stale;
+        if self.motion.s.borrow().live.is_empty() && !stale {
             return false;
         }
         if !self.motion_key_changed(self.motion_key()) {
             self.motion_sample(false);
         }
-        self.motion.s.borrow().live.values().any(Live::moves)
+        stale || self.motion.s.borrow().live.values().any(Live::moves)
     }
 }

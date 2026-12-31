@@ -3989,6 +3989,11 @@ fn has_part(doc: &Document, node: NodeId, style: &ComputedStyle, which: u8) -> b
 }
 
 impl Styles {
+    /// Do they keep the cache of their cascade (`compute_kept`), which `restyle` and `style_steps` need?
+    pub fn keeps_cache(&self) -> bool {
+        self.kept.is_some()
+    }
+
     /// Does a style have a value of these groups (`rare::groups`)?
     /// These styles as the layout of `flow` reads them: its inline axis is x and its block axis is y (`flow.rs`).
     #[cold]

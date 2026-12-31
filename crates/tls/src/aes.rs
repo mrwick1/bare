@@ -6,7 +6,7 @@
 //! - NIST SP 800-38D (GCM), SP 800-38A (CBC), RFC 5652 section 6.3 (PKCS #7 padding).
 //!
 //! The cipher uses S-box tables, so it is not constant-time. It is for page data, not for TLS.
-//! GCM and CTR use AES-NI and PCLMULQDQ (the `hw` module of `aes_gcm.rs`) when the CPU has them. The table code is the fallback.
+//! GCM and CTR use the AES instructions (the `hw` module of `aes_gcm.rs`) when the CPU has them. The table code is the fallback.
 //! GCM takes a 96-bit IV only (the IV that the spec recommends).
 
 const SBOX: [u8; 256] = sbox();
@@ -176,7 +176,7 @@ pub enum Error {
 impl Aes {
     /// XOR the CTR keystream into `buf`. The low 32 bits of `block` count up from their value and wrap. The other 96 bits stay.
     pub fn ctr32_xor(&self, block: [u8; 16], buf: &mut [u8]) {
-        #[cfg(all(target_arch = "x86_64", not(feature = "force-portable")))]
+        #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(feature = "force-portable")))]
         if crate::aes_gcm::hw::available() {
             let nonce: &[u8; 12] = block[..12].try_into().expect("12 bytes");
             let ctr = u32::from_be_bytes([block[12], block[13], block[14], block[15]]);
@@ -214,7 +214,7 @@ fn gf_mul(x: u128, y: u128) -> u128 {
 }
 
 fn ghash(h: u128, aad: &[u8], ct: &[u8]) -> u128 {
-    #[cfg(all(target_arch = "x86_64", not(feature = "force-portable")))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(feature = "force-portable")))]
     if crate::aes_gcm::hw::available() {
         // SAFETY: `available` checked the CPU features.
         return u128::from_be_bytes(unsafe { crate::aes_gcm::hw::ghash(&crate::aes_gcm::hw::powers(&h.to_be_bytes()), aad, ct) });

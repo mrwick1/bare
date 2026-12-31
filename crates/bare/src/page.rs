@@ -1479,8 +1479,10 @@ impl Page {
                 if let Some(r) = r {
                     h.redraw = self.after(r);
                 }
-                if pressed && m.alt && (key_name == "ArrowLeft" || key_name == "ArrowRight") {
-                    h.redraw |= self.history_go(if key_name == "ArrowLeft" { -1 } else { 1 });
+                // Alt and an arrow; on a Mac Command and a bracket (Option and an arrow goes by word there).
+                let go = if cfg!(target_os = "macos") { (m.meta, "[", "]") } else { (m.alt, "ArrowLeft", "ArrowRight") };
+                if pressed && go.0 && (key_name == go.1 || key_name == go.2) {
+                    h.redraw |= self.history_go(if key_name == go.1 { -1 } else { 1 });
                 }
                 if pressed {
                     if let Some(k) = self.browser().and_then(|b| b.take_scroll_key()) {
@@ -1695,6 +1697,13 @@ impl Page {
         }
         self.settle();
         true
+    }
+
+    /// Would `history_go(-1)` and `history_go(1)` go anywhere?
+    pub(crate) fn history_ends(&mut self) -> (bool, bool) {
+        let n = self.browser().map(|b| b.navigation_stats()).unwrap_or_default();
+        let past = |d| matches!(&self.source, Source::Session(s) if s.has_document(d));
+        (n.history_index > 0 || past(-1), n.history_index + 1 < n.history_len || past(1))
     }
 
     /// Send the `scroll` events that a scroll queued, now (one for each target), instead of at the next task.

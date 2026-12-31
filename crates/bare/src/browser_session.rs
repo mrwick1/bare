@@ -851,6 +851,11 @@ impl Session {
         &self.used.loads
     }
 
+    /// Is there a document at `delta` from this one in the history, that loads again?
+    pub(crate) fn has_document(&self, delta: isize) -> bool {
+        self.at.checked_add_signed(delta).and_then(|i| self.hist.get(i)).is_some_and(|h| !h.post)
+    }
+
     /// The last document, while its `Browser` is alive (after `run`).
     pub fn browser(&mut self) -> Option<&mut AnyBrowser> {
         self.browser.as_mut()
