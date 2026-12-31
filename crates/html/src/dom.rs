@@ -495,7 +495,7 @@ pub struct Document {
     pseudo_of: HashMap<u32, [Option<pseudo::Gen>; 2], BuildHasherDefault<Fnv>>,
     /// How many times the text of a pseudo node changed.
     pseudo_texts: u64,
-    /// Moves when the pseudo nodes of the document are made again, or some are given back (`pseudo_stamp`).
+    /// How many times a pseudo node was shown, hidden, given another text or given back (`pseudo_stamp`).
     pseudo_stamp: u64,
     // The way back: the element and the side (`0` before, `1` after) of each `::before` and `::after` node.
     pseudo_hosts: HashMap<u32, (NodeId, u8), BuildHasherDefault<Fnv>>,

@@ -99,9 +99,9 @@ fn check(css: &str, mut seed: u64) -> usize {
         if rnd(4) == 0 {
             continue;
         }
-        let stamp = doc.pseudo_stamp();
+        let made = st.synced().made;
         sync(doc, &st);
-        kept += usize::from(doc.pseudo_stamp() == stamp);
+        kept += usize::from(st.synced().made == made);
         let full = fresh.compute(other);
         sync(other, &full);
         assert_eq!(boxes(doc, &st), boxes(other, &full), "step {step}");
@@ -133,17 +133,21 @@ fn a_step_of_an_animation_makes_no_box_again() {
     let mut st = rules.compute_kept(&doc);
     doc.track_damage(DAMAGE_FRAME);
     sync(&mut doc, &st);
-    let stamp = doc.pseudo_stamp();
+    let made = st.synced().made;
+    let window = rules.compute(&doc);
+    sync(&mut doc, &window);
     // The boxes of an element that moves get its colors: the text stays.
     for (el, text) in [(x, "width: 10px"), (x, "width: 20px"), (last, "color: red")] {
         doc.set_animated(el, Some(text));
         restyle(&mut doc, &rules, &mut st).expect("a restyle");
         sync(&mut doc, &st);
-        assert_eq!((doc.pseudo_stamp(), shown(&doc, last)), (stamp, "2".into()), "{text}");
+        // The styles of the window take turns with those of the scripts. They want the same boxes.
+        sync(&mut doc, &window);
+        assert_eq!((st.synced().made, shown(&doc, last)), (made, "2".into()), "{text}");
         assert_eq!(st.style(doc.pseudo(last, 0).unwrap()), st.generated(last, 0));
     }
     doc.set_attr(x, "class", "r");
     restyle(&mut doc, &rules, &mut st).expect("a restyle");
     sync(&mut doc, &st);
-    assert_eq!((doc.pseudo_stamp(), shown(&doc, last)), (stamp + 1, "7".into()));
+    assert_eq!((st.synced().made, shown(&doc, last)), (made + 1, "7".into()));
 }

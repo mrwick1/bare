@@ -25,13 +25,16 @@ pub(crate) struct Last {
     boxes: Vec<u32>,
     /// All the boxes are to be made again: a counter or a quote can have another value.
     all: bool,
+    /// How many times all were made.
+    #[cfg(test)]
+    pub(crate) made: u32,
 }
 
 const NEVER: u64 = u64::MAX;
 
 impl Default for Last {
     fn default() -> Last {
-        Last { stamp: NEVER, revision: 0, boxes: Vec::new(), all: false }
+        Last { stamp: NEVER, revision: 0, boxes: Vec::new(), all: false, #[cfg(test)] made: 0 }
     }
 }
 
@@ -76,6 +79,7 @@ fn sync_moved(doc: &mut Document, styles: &Styles) -> bool {
             }
         }
     }
+    last.stamp = doc.pseudo_stamp();
     true
 }
 
@@ -88,7 +92,11 @@ pub fn sync(doc: &mut Document, styles: &Styles) {
     }
     if !sync_moved(doc, styles) {
         sync_all(doc, styles);
-        *styles.synced() = Last { stamp: doc.stamp_pseudo(), revision: doc.pseudo_revision(reads_attrs(styles)), ..Last::default() };
+        let last = &mut *styles.synced();
+        (last.stamp, last.revision, last.all) = (doc.pseudo_stamp(), doc.pseudo_revision(reads_attrs(styles)), false);
+        last.boxes.clear();
+        #[cfg(test)]
+        (last.made += 1);
     }
     let letters: Vec<_> = styles.with_part(LETTER).into_iter().filter_map(|(el, s)| first_letter(doc, styles, doc.node_at(el as usize)?).map(|(n, a, b)| (n, (a, b, s)))).collect();
     styles.set_letters(letters);
