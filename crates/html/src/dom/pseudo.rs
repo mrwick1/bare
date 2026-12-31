@@ -96,6 +96,23 @@ impl Document {
         node
     }
 
+    /// Which `sync` made the pseudo nodes that the document has now. Styles that keep the number know if they are still theirs.
+    pub fn pseudo_stamp(&self) -> u64 {
+        self.pseudo_stamp
+    }
+
+    /// The pseudo nodes are those of other styles now: the new `pseudo_stamp`.
+    pub fn stamp_pseudo(&mut self) -> u64 {
+        self.pseudo_stamp += 1;
+        self.pseudo_stamp
+    }
+
+    /// A number that moves when the text of a pseudo node can change and no style did: a node joins or leaves the tree, or an attribute that counts
+    /// (`start`, `value`, `slot`) changes. With `all`, at each attribute: for `attr()`.
+    pub fn pseudo_revision(&self, all: bool) -> u64 {
+        self.revision - self.ui_revision - if all { 0 } else { self.quiet }
+    }
+
     /// How many times the text of a pseudo node changed.
     pub fn pseudo_texts(&self) -> u64 {
         self.pseudo_texts

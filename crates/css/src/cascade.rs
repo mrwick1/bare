@@ -2077,7 +2077,7 @@ impl RuleSet {
     #[inline(never)]
     fn walk<const WANT: bool, const PENDING: bool, const TRACK: bool>(&self, doc: &Document, want: Option<NodeId>, keep: bool) -> Styles {
         let mut way = Way { want, path: Vec::new(), sorted: Vec::new(), on: false, at: 0 };
-        let mut styles = Styles { styles: vec![ComputedStyle::initial()], of_node: vec![NONE; doc.len()], calcs: Vec::new(), grids: Vec::new(), customs: var::Sets::default(), spaced: false, wrapping: false, contents: false, texts: 0, used: 0, kept: None, partial: false, generated: HashMap::default(), pseudo_nodes: RefCell::default(), letters: RefCell::default() };
+        let mut styles = Styles { styles: vec![ComputedStyle::initial()], of_node: vec![NONE; doc.len()], calcs: Vec::new(), grids: Vec::new(), customs: var::Sets::default(), spaced: false, wrapping: false, contents: false, texts: 0, used: 0, kept: None, partial: false, generated: HashMap::default(), pseudo_nodes: RefCell::default(), letters: RefCell::default(), synced: RefCell::default() };
         // Style 0 is the starting style. It is the parent style of the `html` element.
         let mut cx = Cx { doc, el: Cell::default(), view: self.view(), boxed: Cell::new(false), root_font_size: 16.0, layer_order: self.layer_order(), declared: &self.side, inline: RefCell::default(), computed: RefCell::default(), grids: RefCell::default(), customs: RefCell::new(self.sets()), merges: RefCell::default(), zoom: std::cell::Cell::new((1.0, 1.0)), flow: Cell::default(), font: Cell::default(), own: Cell::default() };
         let style_atom = doc.find_atom("style");
@@ -2307,7 +2307,10 @@ impl RuleSet {
                 }
                 let old = std::mem::replace(&mut styles.of_node[node.index()], id);
                 let hidden = styles.styles[id as usize].get(Property::Display) == Value::Keyword(Keyword::None);
-                let boxes = if !self.generated.is_empty() && !hidden { self.style_generated::<PENDING>(doc, node, id, styles, &mut k.memo, &cx, &filter) } else { styles.generated.remove(&(node.index() as u32)).is_some() };
+                let boxes = if !self.generated.is_empty() && !hidden { self.style_generated::<PENDING>(doc, node, id, styles, &mut k.memo, &cx, &filter) } else { styles.take_generated(node) };
+                if old != id {
+                    styles.counts_moved(old, id);
+                }
                 if old != id || boxes {
                     // A new `::before` or `::after` box changes the layout of the element as a new style does: `change_of` tells it from
                     // the old number `NONE`, because the style of the element itself can be the same.
@@ -2373,9 +2376,10 @@ impl RuleSet {
     /// with no style can have one below it: a node that moved there keeps the style of its old place.
     fn unstyle(doc: &Document, styles: &mut Styles, mut nodes: Vec<NodeId>) {
         while let Some(n) = nodes.pop() {
-            styles.of_node[n.index()] = NONE;
+            let old = std::mem::replace(&mut styles.of_node[n.index()], NONE);
             if !styles.generated.is_empty() {
-                styles.generated.remove(&(n.index() as u32));
+                styles.counts_moved(old, NONE);
+                styles.take_generated(n);
             }
             nodes.extend(doc.children(n));
             nodes.extend(doc.shadow_root(n).into_iter().flat_map(|r| doc.children(r)));
@@ -2721,7 +2725,11 @@ impl RuleSet {
         let key = node.index() as u32;
         let none = [NONE; crate::selector::PARTS.len()];
         let old = if pair == none { styles.generated.remove(&key) } else { styles.generated.insert(key, pair) };
-        old.unwrap_or(none) != pair
+        let old = old.unwrap_or(none);
+        if old != pair {
+            styles.pair_moved(key, old, pair);
+        }
+        old != pair
     }
 
     /// The rules of `index` (the list of `generated` for `which`) that match `node`, sorted, in `out`. Gives `false` when none does. An element of a
@@ -3904,6 +3912,8 @@ pub struct Styles {
     pseudo_nodes: RefCell<HashMap<u32, u32, BuildHasherDefault<Fnv>>>,
     /// The first letters that `::first-letter` styles, by `NodeId::index` of the text node: the bytes, and the style. `generated::sync` fills it.
     letters: RefCell<Letters>,
+    /// What changed since the last `generated::sync`.
+    synced: RefCell<crate::generated::Last>,
 }
 
 /// What `RuleSet::restyle` needs from the cascade that made the styles: the style cache and the indexes of the value lists, so
@@ -3945,7 +3955,7 @@ impl StyleChain {
     /// No element has a style yet. It is the size of `doc`: the document must not change while the chain is used.
     pub fn new(rules: &RuleSet, doc: &Document) -> StyleChain {
         let kept = StyleKeep { memo: Memo::default(), calcs: HashMap::default(), grids: grid::Kept::default(), merges: Merges::default(), parts: Parts::default(), rem: 16.0, base: 1, has: crate::has_answers::Answers::lost() };
-        let styles = Styles { styles: vec![ComputedStyle::initial()], of_node: vec![NONE; doc.len()], calcs: Vec::new(), grids: Vec::new(), customs: rules.sets(), spaced: false, wrapping: false, contents: false, texts: 0, used: 0, kept: Some(Box::new(kept)), partial: true, generated: HashMap::default(), pseudo_nodes: RefCell::default(), letters: RefCell::default() };
+        let styles = Styles { styles: vec![ComputedStyle::initial()], of_node: vec![NONE; doc.len()], calcs: Vec::new(), grids: Vec::new(), customs: rules.sets(), spaced: false, wrapping: false, contents: false, texts: 0, used: 0, kept: Some(Box::new(kept)), partial: true, generated: HashMap::default(), pseudo_nodes: RefCell::default(), letters: RefCell::default(), synced: RefCell::default() };
         StyleChain {
             styles: Rc::new(styles),
             filter: AncestorFilter::new(rules.tracks()),
@@ -3982,7 +3992,7 @@ impl StyleMap {
     /// The copy as styles, to read the text of a value. Only the values of the elements are in it.
     #[cold]
     pub fn into_styles(self) -> Styles {
-        Styles { styles: self.styles, of_node: self.of_node, calcs: self.calcs, grids: self.grids, customs: var::Sets::default(), spaced: false, wrapping: false, contents: false, texts: !0, used: !0, kept: None, partial: true, generated: HashMap::default(), pseudo_nodes: RefCell::default(), letters: RefCell::default() }
+        Styles { styles: self.styles, of_node: self.of_node, calcs: self.calcs, grids: self.grids, customs: var::Sets::default(), spaced: false, wrapping: false, contents: false, texts: !0, used: !0, kept: None, partial: true, generated: HashMap::default(), pseudo_nodes: RefCell::default(), letters: RefCell::default(), synced: RefCell::default() }
     }
 
     /// The pixels and the percent of a `Length::Calc`.
@@ -4034,6 +4044,7 @@ impl Styles {
             generated: self.generated.clone(),
             pseudo_nodes: self.pseudo_nodes.clone(),
             letters: self.letters.clone(),
+            synced: RefCell::default(),
         }
     }
 
@@ -4152,6 +4163,53 @@ impl Styles {
         }
         let i = *self.pseudo_nodes.borrow().get(&(node.index() as u32))?;
         self.styles.get(i as usize)
+    }
+
+    /// `el` has no generated box now. Gives `true` when it had one.
+    fn take_generated(&mut self, el: NodeId) -> bool {
+        let key = el.index() as u32;
+        let Some(old) = self.generated.remove(&key) else { return false };
+        self.pair_moved(key, old, [NONE; crate::selector::PARTS.len()]);
+        true
+    }
+
+    /// The boxes of the element `el` have other styles.
+    fn pair_moved(&mut self, el: u32, old: [u32; crate::selector::PARTS.len()], new: [u32; crate::selector::PARTS.len()]) {
+        let counts = self.texts & crate::generated::ASKS != 0 && (0..2).any(|w| old[w] != new[w] && !self.same_count(old[w], new[w], &[Property::Content, Property::Quotes]));
+        self.synced.get_mut().moved(el, counts, self.generated.len());
+    }
+
+    /// An element has the style `new` and had `old`. Can a counter have another value now?
+    fn counts_moved(&mut self, old: u32, new: u32) {
+        if old != new && self.texts & crate::generated::ASKS != 0 && !self.same_count(old, new, &[]) {
+            self.synced.get_mut().counts();
+        }
+    }
+
+    /// Do two styles do the same to the counters, and have the same values of `more`?
+    fn same_count(&self, old: u32, new: u32, more: &[Property]) -> bool {
+        if old == NONE || new == NONE {
+            return old == new;
+        }
+        let (a, b) = (&self.styles[old as usize], &self.styles[new as usize]);
+        let (d, e) = (a.get(Property::Display), b.get(Property::Display));
+        let kind = |d: Value| [Keyword::None, Keyword::ListItem].map(|k| d == Value::Keyword(k));
+        let count = [Property::CounterReset, Property::CounterIncrement, Property::CounterSet];
+        kind(d) == kind(e) && (a.picture_set() == b.picture_set() || count.iter().chain(more).all(|&p| a.picture(p) == b.picture(p)))
+    }
+
+    /// The state of the last `generated::sync`.
+    pub(crate) fn synced(&self) -> std::cell::RefMut<'_, crate::generated::Last> {
+        self.synced.borrow_mut()
+    }
+
+    /// The node of a `::before` or `::after` box of `el` has the style of the box now, or none.
+    pub(crate) fn set_pseudo_node(&self, node: NodeId, el: NodeId, which: u8) {
+        let mut map = self.pseudo_nodes.borrow_mut();
+        match self.generated.get(&(el.index() as u32)).map(|p| p[which as usize]).filter(|&s| s != NONE) {
+            Some(s) => map.insert(node.index() as u32, s),
+            None => map.remove(&(node.index() as u32)),
+        };
     }
 
     /// Say the styles of the `::before` and `::after` nodes: node and style, for each element and side of `generated_pairs`.

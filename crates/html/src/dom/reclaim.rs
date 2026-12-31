@@ -247,6 +247,7 @@ impl Document {
         self.class_sets.get_mut().retain(|&k, _| !gone(k as u32));
         self.template_content.retain(|&k, _| !gone(k));
         self.shadow_of.retain(|&k, _| !gone(k));
+        self.pseudo_stamp += 1;
         pseudo::retain(&mut self.pseudo_of, &mut self.pseudo_hosts, &mut gone);
         self.shadow_host.retain(|&k, _| !gone(k));
         self.shadow_flags.retain(|&k, _| !gone(k));
