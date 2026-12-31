@@ -232,6 +232,9 @@ pub(crate) struct Computed<E: Eng> {
     pub(crate) kinds: RefCell<IdMap<<E as Eng>::Obj, u8>>,
     pub(crate) proto: OnceCell<<E as Eng>::Obj>,
     fixed: RefCell<Vec<<E as Eng>::Obj>>,
+    /// The answer that `fill` made for the indexed read that asked for it: the object, the index, the number of names, and the name there.
+    /// The read takes it at once, so a later read asks again: the names can change with each change of the page.
+    asked: RefCell<Option<(<E as Eng>::Obj, usize, usize, Option<<E as Eng>::Str>)>>,
     pub(crate) ext: RefCell<HashMap<String, Vec<SheetPart>>>,
     ext_bytes: Cell<usize>,
     /// The driver loads a sheet that a script adds after the task (`Browser::set_pending_sheets`): until then the sheet adds no rules.
@@ -1793,14 +1796,12 @@ fn get_computed_style<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a
     if d.computed.proto.get().is_none() {
         old::<E, _>(s, |it| crate::browser_style::ensure(d, it))?;
     }
-    let o = d.obj_s(s, *d.computed.proto.get().expect("ensured"))?;
+    // The object is the owner of its entries: its trace visits the element wrapper, and its prune drops the entries.
+    let o = d.new_source_s(s, crate::browser_sources::Source::Computed, Some(*d.computed.proto.get().expect("ensured")))?;
     d.computed.objs.borrow_mut().insert(o, el);
     if kind != 0 {
         d.computed.kinds.borrow_mut().insert(o, kind);
     }
-    // The object is the owner of its entries: its trace visits the element wrapper, and its prune drops the entries.
-    let key = d.st.borrow_mut().owners.key(crate::browser::Owner::Computed(o));
-    s.engine().set_host_owner_obj(o, key);
     Ok(d.obj_local(s, o))
 }
 
@@ -1854,19 +1855,30 @@ fn set_css_text<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: A
     Err(d.read_only_s(s, "cssText"))
 }
 
-fn names(s: &Snap) -> Vec<&str> {
-    let mut names = Property::LISTED.iter().map(|p| p.name()).collect::<Vec<_>>();
-    names.sort_unstable();
-    names.extend(s.styles.custom_properties(&s.style).iter().map(|(name, _)| &**name));
-    names
+impl<E: Eng> Dom<E> {
+    /// The number of names of a computed declaration (`length`), and its name `i`: the properties in order, then the custom ones.
+    fn computed_name(&self, it: &mut E::Vm, el: NodeId, kind: u8, i: usize) -> R<E, (usize, Option<String>)> {
+        static LISTED: std::sync::OnceLock<Vec<&str>> = std::sync::OnceLock::new();
+        if kind == EMPTY {
+            return Ok((0, None));
+        }
+        let Some(s) = self.snapshot_with(it, el, true)? else { return Ok((0, None)) };
+        let listed = LISTED.get_or_init(|| {
+            let mut names = Property::LISTED.iter().map(|p| p.name()).collect::<Vec<_>>();
+            names.sort_unstable();
+            names
+        });
+        let custom = s.styles.custom_properties(&s.style);
+        it.charge_o(custom.len() as u64 + 1)?;
+        let name = listed.get(i).copied().or_else(|| custom.get(i.checked_sub(listed.len())?).map(|(name, _)| &**name));
+        Ok((listed.len() + custom.len(), name.map(str::to_string)))
+    }
 }
 
 fn length<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let el = d.computed_el_s(s, this)?;
-    if d.computed_kind_s(s, this) == EMPTY {
-        return Ok(s.number(0.0));
-    }
-    let n = old::<E, _>(s, |it| Ok(d.snapshot_with(it, el, true)?.map_or(0, |s| Property::LISTED.len() + s.styles.custom_properties(&s.style).len())))?;
+    let kind = d.computed_kind_s(s, this);
+    let n = old::<E, _>(s, |it| d.computed_name(it, el, kind, 0))?.0;
     Ok(s.number(n as f64))
 }
 
@@ -1880,15 +1892,9 @@ fn item<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>)
     required_s::<E>(s, a, 1, "item")?;
     let v = arg_s::<E>(s, a, 0);
     let i = to_u32_s::<E>(s, v)? as usize;
-    if d.computed_kind_s(s, this) == EMPTY {
-        return d.js_str_s(s, "");
-    }
-    let name = old::<E, _>(s, |it| {
-        let Some(sn) = d.snapshot_with(it, el, true)? else { return Ok(String::new()) };
-        it.charge_o((Property::LISTED.len() + sn.styles.custom_properties(&sn.style).len()) as u64)?;
-        Ok(names(&sn).get(i).copied().unwrap_or("").to_string())
-    })?;
-    d.js_str_s(s, &name)
+    let kind = d.computed_kind_s(s, this);
+    let name = old::<E, _>(s, |it| d.computed_name(it, el, kind, i))?.1;
+    d.js_str_s(s, &name.unwrap_or_default())
 }
 
 fn named_get<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
@@ -1944,23 +1950,59 @@ pub(crate) fn fill<E: Eng>(d: &Dom<E>, it: &mut E::Vm, sproto: E::Obj) -> R<E, (
     Ok(())
 }
 
+/// `Host::indexed_len` of the computed declaration `o`.
+pub(crate) fn indexed_len<E: Eng>(d: &Dom<E>, o: E::Obj) -> Option<Result<usize, bare_js_api::Pending>> {
+    Some(match d.computed.asked.take() {
+        Some((of, _, len, _)) if of == o => Ok(len),
+        _ => Err(bare_js_api::Pending::Fill(0)),
+    })
+}
+
+/// `Host::indexed_item` of the computed declaration `o`.
+pub(crate) fn indexed_item<E: Eng>(d: &Dom<E>, o: E::Obj, index: usize) -> Option<Result<crate::eng::Slot<E>, bare_js_api::Pending>> {
+    // No declaration has so many names, and the last indexes are the fill steps of other sources.
+    let index = index.min(1 << 24);
+    Some(match d.computed.asked.take() {
+        Some((of, i, _, name)) if of == o && i == index => Ok(name.map_or(crate::eng::Slot::Absent, crate::eng::Slot::Str)),
+        _ => Err(bare_js_api::Pending::Fill(index as u32)),
+    })
+}
+
+/// `Host::fill` of the computed declaration `o`: answer the read at `index` that comes next.
+pub(crate) fn fill_index<E: Eng>(d: &Dom<E>, it: &mut E::Vm, o: E::Obj, index: u32) -> R<E, bool> {
+    let el = d.computed.objs.borrow().get(&o).copied();
+    let Some(el) = el else { return Ok(false) };
+    let kind = d.computed.kinds.borrow().get(&o).copied().unwrap_or(0);
+    let (len, name) = d.computed_name(it, el, kind, index as usize)?;
+    let name = match name {
+        Some(n) => match E::kind(d.js_str(it, &n)?) {
+            crate::eng::Val::String(s) => Some(s),
+            _ => unreachable!("js_str makes a string"),
+        },
+        None => None,
+    };
+    *d.computed.asked.borrow_mut() = Some((o, index as usize, len, name));
+    Ok(true)
+}
+
 // ------------------------------------------------------------------------------------------ GC hooks
 
 pub(crate) fn roots<E: Eng>(d: &Dom<E>, out: &mut Roots<'_, '_, E>) {
     out.extend(d.computed.fixed.borrow().iter().map(|&o| E::obj_raw(o)));
+    out.extend(d.computed.asked.borrow().iter().filter_map(|a| a.3).map(|s| E::str_raw(s)));
 }
 
 /// The owner `o` (a computed declaration) keeps its element's wrapper alive, and so the element's tree, attached or not.
-pub(crate) fn trace_owner<E: Eng>(d: &Dom<E>, st: &crate::browser::State<E>, o: E::Obj, t: &mut bare_js_api::Tracer<'_, E::Raw>) {
+pub(crate) fn trace_obj<E: Eng>(d: &Dom<E>, o: E::Obj, t: &mut bare_js_api::Tracer<'_, E::Raw>) {
     if let Some(&el) = d.computed.objs.borrow().get(&o)
-        && let Some(w) = st.by_node.get(&el)
+        && let Some(w) = d.st.borrow().by_node.get(&el)
     {
         t.visit(w);
     }
 }
 
 /// The owner `o` is dead: drop its entries.
-pub(crate) fn drop_owner<E: Eng>(d: &Dom<E>, o: E::Obj) {
+pub(crate) fn prune_obj<E: Eng>(d: &Dom<E>, o: E::Obj) {
     d.computed.objs.borrow_mut().remove(&o);
     let mut kinds = d.computed.kinds.borrow_mut();
     if !kinds.is_empty() {
