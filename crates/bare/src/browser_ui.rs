@@ -1509,12 +1509,14 @@ impl<E: Eng> Browser<E> {
             let Some(changed) = dom.restyle_frame(it, &mut f.styles, builds, &marks, &old, &new)? else { return Ok(None) };
             f.since = Some((builds, new));
             let doc = dom.doc.borrow();
-            // A picture of the same size moved no box: only paint reads it.
-            let mut out = if marks.iter().any(|m| matches!(m, Mark::Pixels { .. })) { Change::Paint } else { Change::Same };
+            // Only paint reads these: a picture of the same size moved no box, and paint reads the attributes of an SVG element.
+            let drawn = |m: &Mark| matches!(*m, Mark::Pixels { .. }) || matches!(*m, Mark::Attr { el, .. } if doc.is_foreign(el));
+            let mut out = if marks.iter().any(drawn) { Change::Paint } else { Change::Same };
             let mut moved = Vec::new();
             for (n, change) in f.styles.changes_of(&changed) {
                 match change {
-                    Change::Layout => moved.push(n),
+                    Change::Layout if !doc.in_drawing(n) => moved.push(n),
+                    Change::Layout | Change::Move if doc.in_drawing(n) => out = out.max(Change::Paint),
                     c => out = out.max(c),
                 }
             }
