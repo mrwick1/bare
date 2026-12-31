@@ -234,6 +234,8 @@ mod browser_first_line_still_tests;
 #[cfg(test)]
 mod browser_transform_move_tests;
 #[cfg(test)]
+mod browser_motion_quiet_tests;
+#[cfg(test)]
 mod browser_motion_pairs_tests;
 #[cfg(test)]
 mod browser_motion_walk_tests;

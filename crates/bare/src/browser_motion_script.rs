@@ -178,6 +178,7 @@ impl<E: Eng> Dom<E> {
         }
         let mut s = self.motion.s.borrow_mut();
         s.stale = true;
+        self.motion.moved.set(true);
         if fresh {
             // The next look finds the values of the steps. Under what the element shows now they need its own values: `motion_seen` looks at those.
             if s.shown.contains(&node) {
@@ -197,6 +198,7 @@ impl<E: Eng> Dom<E> {
             self.unschedule(k);
         }
         self.motion.s.borrow_mut().stale = true;
+        self.motion.moved.set(true);
         self.motion_look_again();
     }
 
@@ -209,6 +211,7 @@ impl<E: Eng> Dom<E> {
                 l.task = None;
             }
             s.stale = true;
+            self.motion.moved.set(true);
             s.fire.as_ref().map(|f| it.persistent_value(f))
         };
         self.motion_look_again();
