@@ -15,7 +15,22 @@ Another design: keep the content widths of each box for the next question. The f
 
 ## Numbers
 
-NUMBERS
+Open the page and take a picture. Machine: archMachine (Ryzen 9 5900HX), shared with other builds. 3 runs of each. Before: main d298b38da. Both sides were built on the Mac. M is a million instructions.
+
+| Page | Before (M) | After (M) |
+| --- | --- | --- |
+| Rust docs `Vec`, local copy | 3,529 to 3,534 | 2,540 to 2,541 (-28%) |
+| docs.python.org `os` | 1,911 to 1,914 | 1,546 to 1,547 (-19%) |
+| Wikipedia, Rust | 3,243 to 3,677 | 3,093 to 3,107 (-10%) |
+| docs.rs `tokio` | 925 to 976 | 822 to 946 (-13%) |
+| theguardian.com | 6,657 to 8,124 | 6,587 to 6,819 |
+| github.com, rust | 5,723 to 5,832 | 5,685 to 5,965 |
+| news.ycombinator.com | 205 to 207 | 205 to 206 |
+| stripe.com | 14,394 to 14,862 | 14,565 to 14,806 |
+
+The percent is of the medians. The last four are the same within their spread. The pictures are the same, but for stripe.com (an animation) and a 18x16 pixel icon area of github.com, which also differs between two runs of other builds.
+
+Cost rows (`layout`, `render`, `browser_load`, `scroll`, `frame`; 22 rows, 87fcf16df against this change): the mean is +0.039%, and no row is over the rule.
 
 ## Checks
 
