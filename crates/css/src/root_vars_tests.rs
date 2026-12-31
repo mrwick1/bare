@@ -138,3 +138,32 @@ fn random_changes_equal_a_full_cascade() {
     }
     assert!(few > 250 && full < 100, "few {few}, full {full}");
 }
+
+/// `[a=x]` reads a change only when its answer moves. With more tests than the table keeps, each change counts.
+#[test]
+fn a_value_that_no_selector_tests_styles_nothing() {
+    for many in [false, true] {
+        let mut css = "[data-s=open] p{left:1px} [data-s^=o] + p{left:2px} [style*=background] p{left:3px} p:not([data-s~=z]){top:4px} [lang|=en I] p{left:5px}".to_string();
+        if many {
+            css.extend((0..40).map(|i| format!("[data-s=v{i}] p{{width:{i}px}}")));
+        }
+        let mut doc = bare_html::tree::parse(&format!("<!doctype html><div>{}</div><p>t</p>", "<p>t</p>".repeat(50)));
+        let mut rules = RuleSet::new((800.0, 600.0));
+        rules.add(&mut doc, UA_CSS, Origin::UserAgent);
+        rules.add(&mut doc, &css, Origin::Author);
+        let mut st = rules.compute_kept(&doc);
+        doc.track_damage(DAMAGE_FRAME);
+        let div = elements(&doc).into_iter().find(|&n| doc.element_name(n) == "div").unwrap();
+        // The attribute, its value, and whether a selector sees it.
+        for (name, value, seen) in [("data-s", "1", false), ("data-s", "2", false), ("data-s", "open", true), ("data-s", "only", true), ("data-s", "or", false), ("data-s", "a z", true), ("data-s", "z", false),
+            ("style", "left:1px", false), ("style", "background:red", true), ("style", "background:blue", false), ("data-s", "v39", true), ("data-s", "v38", true), ("data-s", "", many)] {
+            doc.set_attr(div, name, value);
+            let n = restyle(&mut doc, &rules, &mut st).expect("no full cascade");
+            if !many {
+                let few = u64::from(name == "style");
+                assert!(seen || n <= few, "{name}={value}: {n}");
+            }
+            same(&doc, &rules, &st, &format!("{name}={value} {many}"));
+        }
+    }
+}

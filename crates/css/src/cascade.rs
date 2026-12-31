@@ -64,10 +64,10 @@ use crate::at_rules;
 use crate::calc::{self, Linear, Node};
 use crate::color::Color;
 use crate::grid::{self, Grid};
-use crate::matching::{compound_match, matches};
+use crate::matching::{compound_match, matches, test_value};
 use crate::parser::{AtBody, Rule, StyleRule, parse_block, parse_declarations, parse_stylesheet, parse_stylesheet_lazy};
 use crate::form::Form;
-use crate::selector::{Combinator, Mode, Selector, ShadowPseudo, Simple, parse_selector_list_in};
+use crate::selector::{AttrTest, Combinator, Mode, Selector, ShadowPseudo, Simple, parse_selector_list_in};
 use crate::flow::Flow;
 use crate::values::{Declared, Keyword, Length, Mask, Property, Side, Value, mirror, parse_declaration};
 use crate::var::{self, CustomDecl, VarDecl};
@@ -719,6 +719,18 @@ pub struct RuleSet {
     pending: Option<Box<HashMap<NodeId, Vec<InputDeclaration>>>>,
 }
 
+/// Where the selectors read one attribute.
+#[derive(Default)]
+struct AttrReach {
+    /// Each test of the value. A change that gives them all the same answer reaches nothing (`[style*=background]`, and a script that writes `--x`).
+    tests: Vec<(AttrTest, Scope)>,
+    /// The tests past `MAX_TESTS`: each change counts.
+    any: Scope,
+}
+
+/// So many tests of one attribute are compared for a change.
+const MAX_TESTS: usize = 32;
+
 /// The invalidation sets: for each class, id and attribute name that a selector reads, the widest `Scope` where it reads it.
 /// A change of `class` restyles only what the added and removed classes reach (`RuleSet::roots`). Blink and Stylo keep the
 /// same sets; theirs also keep the selectors on the right of the name, to restyle fewer descendants.
@@ -726,7 +738,7 @@ pub struct RuleSet {
 struct Reach {
     class: HashMap<ClassId, Scope, BuildHasherDefault<Fnv>>,
     id: HashMap<Box<str>, Scope, BuildHasherDefault<Fnv>>,
-    attr: HashMap<Atom, Scope, BuildHasherDefault<Fnv>>,
+    attr: HashMap<Atom, AttrReach, BuildHasherDefault<Fnv>>,
     /// `:link` and `:any-link` read `href`.
     link: Scope,
     /// What the arguments of `:has()` read.
@@ -744,7 +756,14 @@ impl Reach {
                 let slot = match s {
                     Simple::Id(id) => me.id.entry(id.clone()).or_default(),
                     Simple::Class(class) => me.class.entry(*class).or_default(),
-                    Simple::Attr { name, .. } => me.attr.entry(*name).or_default(),
+                    Simple::Attr { name, test } => {
+                        let r = me.attr.entry(*name).or_default();
+                        match r.tests.iter().position(|t| t.0 == *test) {
+                            Some(i) => &mut r.tests[i].1,
+                            None if r.tests.len() < MAX_TESTS => &mut r.tests.push_mut((test.clone(), Scope::None)).1,
+                            None => &mut r.any,
+                        }
+                    }
                     Simple::Link => &mut me.link,
                     Simple::Has(h) => {
                         me.has.add(h);
@@ -1115,7 +1134,10 @@ impl RuleSet {
                 }
                 let named = |list: &[&str]| list.contains(&doc.atom_str(name));
                 let r = self.reach();
-                let mut scope = r.attr.get(&name).copied().unwrap_or_default();
+                let mut scope = r.attr.get(&name).map_or(Scope::None, |r| {
+                    let moved = |t: &AttrTest| old.is_some_and(|v| test_value(t, v)) != new.is_some_and(|v| test_value(t, v));
+                    r.tests.iter().filter(|t| moved(&t.0)).fold(r.any, |s, t| s.max(t.1))
+                });
                 if sc.form != Scope::None {
                     // The elements whose form state changes, and then what the selectors that read it reach from them.
                     match form_reach(doc, el, doc.atom_str(name)) {
@@ -1278,7 +1300,7 @@ impl RuleSet {
                 + b.other.as_ref().map_or(0, one)
         });
         let side = self.side.borrow();
-        let reach = self.reach.get().map_or(0, |r| slots(&r.class) + slots(&r.id) + slots(&r.attr) + r.id.keys().map(|k| k.len()).sum::<usize>() + r.has.heap_bytes() + r.places.heap_bytes() + r.each_has.capacity() * size_of::<crate::has_answers::OneHas>() + r.each_has.iter().map(|h| h.heap_bytes()).sum::<usize>());
+        let reach = self.reach.get().map_or(0, |r| slots(&r.class) + slots(&r.id) + slots(&r.attr) + r.id.keys().map(|k| k.len()).sum::<usize>() + r.attr.values().map(|a| a.tests.capacity() * size_of::<(AttrTest, Scope)>()).sum::<usize>() + r.has.heap_bytes() + r.places.heap_bytes() + r.each_has.capacity() * size_of::<crate::has_answers::OneHas>() + r.each_has.iter().map(|h| h.heap_bytes()).sum::<usize>());
         self.entries.capacity() * size_of::<Entry>()
             + self.entries.iter().map(|e| e.selector.heap_bytes()).sum::<usize>()
             + self.bodies.capacity() * size_of::<Body>()
