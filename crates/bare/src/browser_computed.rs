@@ -1696,7 +1696,7 @@ fn restyle_marks<E: Eng>(it: &mut E::Vm, rules: &RuleSet, doc: &bare_html::dom::
             }
             Mark::Text { node } => doc.parent(node).is_some_and(sheet),
             Mark::Attr { el, .. } => sheet(el),
-            Mark::Ui { .. } | Mark::Image { .. } | Mark::Animated { .. } | Mark::Pixels { .. } | Mark::Container { .. } => false,
+            Mark::Ui { .. } | Mark::Image { .. } | Mark::Animated { .. } | Mark::Pixels { .. } | Mark::Container { .. } | Mark::State { .. } | Mark::Shadow { .. } => false,
         };
         if touched || !rules.roots(doc, m, &mut roots) {
             return Ok(None);

@@ -4,7 +4,7 @@ use bare_html::{dom::{DAMAGE_FRAME, Document, NodeData, NodeId}, tree::parse};
 
 use crate::cascade::{Origin, RuleSet, Styles, UA_CSS};
 
-fn elements(doc: &Document) -> Vec<NodeId> {
+pub(crate) fn elements(doc: &Document) -> Vec<NodeId> {
     let (mut all, mut i) = (vec![doc.root()], 0);
     while i < all.len() {
         let kids: Vec<_> = doc.children(all[i]).chain(doc.shadow_root(all[i]).into_iter().flat_map(|r| doc.children(r))).collect();
@@ -16,7 +16,7 @@ fn elements(doc: &Document) -> Vec<NodeId> {
 }
 
 /// The number of elements that got a style, or `None` when the page needs a full cascade.
-fn restyle(doc: &mut Document, rules: &RuleSet, st: &mut Styles) -> Option<u64> {
+pub(crate) fn restyle(doc: &mut Document, rules: &RuleSet, st: &mut Styles) -> Option<u64> {
     let mut roots = Vec::new();
     let marks = doc.take_damage(DAMAGE_FRAME)?;
     rules.place_roots(doc, &marks, &mut roots);
@@ -27,7 +27,7 @@ fn restyle(doc: &mut Document, rules: &RuleSet, st: &mut Styles) -> Option<u64> 
     rules.restyle(doc, st, &roots, &mut Vec::new()).then(|| rules.styled_elements() - before)
 }
 
-fn page(css: &str, body: &str) -> (Document, RuleSet) {
+pub(crate) fn page(css: &str, body: &str) -> (Document, RuleSet) {
     let mut doc = parse(&format!("<!doctype html><body>{body}</body>"));
     let mut rules = RuleSet::new((800.0, 600.0));
     rules.add(&mut doc, UA_CSS, Origin::UserAgent);

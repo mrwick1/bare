@@ -127,8 +127,8 @@ impl Answers {
         let mut above: HashSet<NodeId, BuildHasherDefault<Fnv>> = HashSet::default();
         let places = marks.iter().filter_map(|m| match *m {
             Mark::Link { parent, .. } | Mark::Unlink { parent, .. } => Some(parent),
-            Mark::Text { node: el } | Mark::Attr { el, .. } | Mark::Ui { el } => Some(el),
-            Mark::Image { .. } | Mark::Animated { .. } | Mark::Pixels { .. } | Mark::Container { .. } => None,
+            Mark::Text { node: el } | Mark::Attr { el, .. } | Mark::Ui { el } | Mark::State { el } => Some(el),
+            Mark::Shadow { .. } | Mark::Image { .. } | Mark::Animated { .. } | Mark::Pixels { .. } | Mark::Container { .. } => None,
         });
         for from in places.chain(user) {
             let mut up = Some(from);

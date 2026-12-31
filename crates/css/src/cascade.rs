@@ -829,6 +829,7 @@ pub fn slot_host(doc: &Document, mark: Mark) -> Option<NodeId> {
                 })
             }
         }
+        Mark::Shadow { host } => Some(host),
         Mark::Attr { el, name, .. } if Some(name) == slot => doc.parent(el).filter(|&p| doc.shadow_root(p).is_some()),
         Mark::Attr { el, name, .. } if Some(name) == doc.find_atom("name") && is_slot(el) => host_of_tree(el),
         _ => None,
@@ -904,6 +905,8 @@ pub struct Scopes {
     pub focus: Scope,
     /// `:checked` and the other form pseudo-classes. Some read other elements (a `fieldset` above, the radio group).
     pub form: Scope,
+    /// `:defined` and `:state()`.
+    pub state: Scope,
     /// Ids, classes and attributes (`:link` reads `href`).
     pub attr: Scope,
     /// `:has()`: what reads its answer. `RuleSet::has_roots` finds the answers that a change moves.
@@ -947,6 +950,7 @@ impl Scopes {
                     Simple::User(User::Active) => &mut me.active,
                     Simple::User(_) => &mut me.focus,
                     Simple::Form(_) => &mut me.form,
+                    Simple::Defined | Simple::State(_) => &mut me.state,
                     Simple::Id(_) | Simple::Class(_) | Simple::Attr { .. } | Simple::Link => &mut me.attr,
                     // `has_roots` follows what the arguments read (`Reach::has`), so they need no scope of their own.
                     Simple::Has(h) => {
@@ -1164,6 +1168,9 @@ impl RuleSet {
             Mark::Pixels { .. } => {}
             // The conditions and the units of what is inside read it.
             Mark::Container { el } => out.push((el, true)),
+            Mark::State { el } => Scopes::at(sc.state, el, doc, out),
+            // `slot_host` gave the host.
+            Mark::Shadow { .. } => {}
         }
         true
     }

@@ -1393,7 +1393,9 @@ pub(crate) fn dirty_boxes(doc: &Document, styles: &bare_css::cascade::Styles, ma
                 }
             }
             // Only selectors read the form state. A picture of the same size moved no box. What an animation shows is in the styles.
-            Mark::Ui { .. } | Mark::Animated { .. } | Mark::Container { .. } | Mark::Pixels { .. } => {}
+            Mark::Ui { .. } | Mark::Animated { .. } | Mark::Container { .. } | Mark::Pixels { .. } | Mark::State { .. } => {}
+            // `slot_host` gave the host and all that is in it.
+            Mark::Shadow { .. } => {}
             Mark::Image { el } => seed(el),
         }
     }
@@ -1509,8 +1511,9 @@ impl<E: Eng> Browser<E> {
             let Some(changed) = dom.restyle_frame(it, &mut f.styles, builds, &marks, &old, &new)? else { return Ok(None) };
             f.since = Some((builds, new));
             let doc = dom.doc.borrow();
-            // Only paint reads these: a picture of the same size moved no box, and paint reads the attributes of an SVG element.
-            let drawn = |m: &Mark| matches!(*m, Mark::Pixels { .. }) || matches!(*m, Mark::Attr { el, .. } if doc.is_foreign(el));
+            // Only paint reads these: a picture of the same size moved no box, and paint reads the attributes of an SVG element and the state of a
+            // modal dialog.
+            let drawn = |m: &Mark| matches!(*m, Mark::Pixels { .. } | Mark::State { .. }) || matches!(*m, Mark::Attr { el, .. } if doc.is_foreign(el));
             let mut out = if marks.iter().any(drawn) { Change::Paint } else { Change::Same };
             let mut moved = Vec::new();
             for (n, change) in f.styles.changes_of(&changed) {
