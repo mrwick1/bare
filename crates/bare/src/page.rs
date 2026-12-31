@@ -894,7 +894,7 @@ impl Page {
             }
             self.fonts_ready();
             // The version of the face set is part of the key: a face that loaded changes the width of text, so all is laid out again.
-            let doc = self.doc_id() + ((self.fonts.link.version() as usize) << 32);
+            let doc = self.frame_doc();
             let key = self.browser().map(|b| (doc, b.render_key()));
             if self.frame.is_none() && key.is_some() && key == self.waiting_sheet {
                 return;
@@ -930,6 +930,11 @@ impl Page {
                 }
             }
         }
+    }
+
+    /// The document and the version of its face set.
+    fn frame_doc(&mut self) -> usize {
+        self.doc_id() + ((self.fonts.link.version() as usize) << 32)
     }
 
     /// The loop of this page sleeps until `wake` is called from another thread. Then a reply or a next document in flight does not make
@@ -1077,10 +1082,18 @@ impl Page {
     }
 
     /// A new cascade, and a new layout unless only values that layout does not read changed. `refresh` could not update the frame.
-    fn render_all(&mut self, doc: usize, key: Option<(usize, [u64; 8])>) {
+    fn render_all(&mut self, mut doc: usize, key: Option<(usize, [u64; 8])>) {
         // Only the `:hover`, `:active`, focus or form state moved: the tree is the same, so a cascade whose values layout does not read keeps the layout.
-        let user_only = self.frame.is_some() && key.is_some_and(|k| k.0 == self.key.0 && k.1[..4] == self.key.1[..4]);
-        let styles = self.browser().map(|b| b.restyle());
+        let mut user_only = self.frame.is_some() && key.is_some_and(|k| k.0 == self.key.0 && k.1[..4] == self.key.1[..4]);
+        let mut styles = self.browser().map(|b| b.restyle());
+        // The rules are known now, and so are their `@font-face` rules: the first layout has the set, and asks for the files that it needs.
+        if matches!(styles, Some(Ok(_))) && self.fonts_ready_after() {
+            styles = self.browser().map(|b| b.restyle());
+            doc = self.frame_doc();
+            // This frame sees the new set: it owes no other pass.
+            self.fonts_moved();
+            (self.stale, user_only) = (false, false);
+        }
         let change = match (&styles, &self.frame) {
             (Some(Ok(new)), Some(f)) if user_only => f.styles.change(new),
             _ => Change::Layout,

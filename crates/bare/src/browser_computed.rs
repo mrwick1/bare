@@ -1162,7 +1162,8 @@ impl<E: Eng> Dom<E> {
         if want.is_none() && !keep {
             self.computed.reads.set(true);
         }
-        let read = want.is_none() && self.computed.reads.get();
+        // A window frame asks two times when an animation starts, and again when a font loads.
+        let read = want.is_none() && (keep || self.computed.reads.get());
         let old = if slot == 0 { built.read.take() } else { None };
         let marks = old.as_ref().filter(|_| read).and_then(|_| doc.take_damage(DAMAGE_STYLE));
         drop(doc);
@@ -1207,12 +1208,12 @@ impl<E: Eng> Dom<E> {
         self.computed.computes.set(self.computed.computes.get() + 1);
         // The cascade of a read keeps what `restyle` needs: the next read after a change updates it.
         let before = built.rules.tested_candidates();
-        let styles = Rc::new(if keep || read { built.rules.compute_kept(&doc) } else { built.rules.compute_for(&doc, want) });
+        let styles = Rc::new(if read { built.rules.compute_kept(&doc) } else { built.rules.compute_for(&doc, want) });
         // New styles may take the address of freed ones: the layout of a read (`layout_shared`, keyed by address) is not theirs.
         self.geometry.shared.borrow_mut().take();
         // The work cap bounds the compute. Charge the candidates the index tested, not nodes times all rules.
         it.charge_o(built.rules.tested_candidates() - before)?;
-        built.last[slot] = Some((key, keep || read, styles.clone()));
+        built.last[slot] = Some((key, read, styles.clone()));
         if t0.is_some() {
             crate::force::style("compute", t0, elements_under(&doc, doc.root(), u64::MAX));
         }
