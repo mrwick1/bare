@@ -505,11 +505,23 @@ impl<E: Eng> Dom<E> {
                     self.moved_texts(styles, k, &mut moved);
                 }
                 let dirty = kept.as_ref().map(|_| crate::browser_ui::dirty_boxes(&self.doc.borrow(), styles, &log.marks, &moved));
-                // A change that no box is known for: all is laid out again.
-                let dirty = dirty.filter(|d| !d.is_empty());
-                self.layout_areas(it, styles, Some((kept.take(), dirty.as_deref())))?
+                // No box changed, as in `refresh_once`: a node out of the page, or an attribute that only the styles read. The form state can change the
+                // text of a control, and no box is known for it: all is laid out again.
+                let root = self.doc.borrow().root().index();
+                if dirty.as_ref().is_some_and(|d| !d.get(root).is_some_and(|d| *d)) && !log.marks.iter().any(|m| matches!(m, bare_html::dom::Mark::Ui { .. })) {
+                    self.layout_moved(it, styles, kept)?
+                } else {
+                    // A change that no box is known for: all is laid out again.
+                    let dirty = dirty.filter(|d| !d.is_empty());
+                    self.layout_areas(it, styles, Some((kept.take(), dirty.as_deref())))?
+                }
             }
-            _ => self.layout_areas(it, styles, None)?,
+            // The first layout of a page can be the only one. A page that reads again after a new cascade goes on to read after each change: the
+            // layout keeps its results at once.
+            _ => {
+                let again = self.geometry.stats.get().layouts > 0;
+                self.layout_areas(it, styles, again.then_some((None, None)))?
+            }
         };
         let lay = Rc::new(Lay { layout, areas, bars, extents: Default::default() });
         *self.geometry.shared.borrow_mut() = Some(crate::browser_geometry::Shared { key, lay: lay.clone(), attrs: bare_css::generated::reads_attrs(styles), pictures, stale: false, log: None });
