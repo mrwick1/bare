@@ -18,9 +18,9 @@ const ADD: &str = "function add(u) { var l = document.createElement('link'); l.r
 fn start() -> (Server, Browser, Arc<AtomicBool>) {
     let open = Arc::new(AtomicBool::new(false));
     let gate = open.clone();
-    let srv = serve(move |r| {
+    let srv = serve(move |path| {
         let end = Instant::now() + Duration::from_secs(20);
-        while r.path.starts_with("/slow") && !gate.load(Ordering::SeqCst) && Instant::now() < end {
+        while path.starts_with("/slow") && !gate.load(Ordering::SeqCst) && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(1));
         }
         Reply::new(200, Some("text/css"), "p { color: red }")
