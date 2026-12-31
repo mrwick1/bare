@@ -114,6 +114,8 @@ mod hints_quirks_tests;
 #[cfg(test)]
 mod selector_eof_tests;
 #[cfg(test)]
+mod hidden_shadow_tests;
+#[cfg(test)]
 mod shadow_tests;
 #[cfg(test)]
 mod transform_origin_tests;

@@ -2382,12 +2382,6 @@ impl RuleSet {
         }
     }
 
-    /// Does the cascade of `doc` use the rules of a shadow tree, or slots? `style_hidden` cannot follow them: a change reaches through the host, a slot
-    /// and a part, and it gives up (the caller runs the whole cascade).
-    fn scoped(&self, doc: &Document) -> bool {
-        doc.has_shadow_roots() && (!self.lists.is_empty() || !self.parts.is_empty() || doc.has_slots())
-    }
-
     /// A `Cx` that adds to the value lists of `styles` and to the indexes of `k`, so that equal values keep their numbers.
     fn kept_cx<'a>(&'a self, doc: &'a Document, styles: &mut Styles, k: &mut StyleKeep) -> Cx<'a> {
         self.kept_cx_in(doc, styles, k, self.layer_order())
@@ -2434,17 +2428,15 @@ impl RuleSet {
     /// values that `compute_for(doc, Some(want))` gives. The elements on the way from the hidden ancestor down to `want` get
     /// their styles at the end of the list, and no node points to them, so `styles` still describe the page. The cost is the depth
     /// of `want`, not the size of the page. `None` when it cannot: the styles keep no cache or grew too much, the root element
-    /// is hidden (`rem`), or `want` is not on a way that the walk takes (a light child of a shadow host). Then use `compute_for`.
+    /// is hidden (`rem`), or `want` is not on a way that the walk takes (a light child of a shadow host that no slot takes). Then use `compute_for`.
     pub fn style_hidden(&self, doc: &Document, styles: &mut Styles, want: NodeId) -> Option<ComputedStyle> {
         let _observe = bare_observe::process::span("style", "hidden");
         if self.pending.is_some() { self.hidden_with::<true>(doc, styles, want) } else { self.hidden_with::<false>(doc, styles, want) }
     }
 
     fn hidden_with<const PENDING: bool>(&self, doc: &Document, styles: &mut Styles, want: NodeId) -> Option<ComputedStyle> {
-        if self.scoped(doc) {
-            return None;
-        }
-        let mut path: Vec<NodeId> = std::iter::successors(Some(want), |&n| doc.flat_parent(n)).collect();
+        // The way of `Way`: the tree of the cascade.
+        let mut path: Vec<NodeId> = std::iter::successors(Some(want), |&n| doc.style_parent(n)).collect();
         if path.pop() != Some(doc.root()) || path.is_empty() {
             return None;
         }
@@ -2460,12 +2452,10 @@ impl RuleSet {
             styles.kept = Some(k);
             return None;
         }
-        let in_shadow = |n: NodeId| doc.has_shadow_roots() && doc.parent(n).is_some_and(|p| doc.shadow_host(p).is_some());
+        let shadowed = doc.has_shadow_roots();
         let mut filter = AncestorFilter::new(self.tracks());
-        let mut shadow = false;
         for &a in &path[..first] {
             filter.add_element(doc, a);
-            shadow |= in_shadow(a);
         }
         let cx = self.kept_cx(doc, styles, &mut k);
         let style_atom = doc.find_atom("style");
@@ -2473,17 +2463,17 @@ impl RuleSet {
         let (mut candidates, mut matched): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
         let mut parent = styles.of_node[path[first - 1].index()];
         for &node in &path[first..] {
-            shadow |= in_shadow(node);
-            self.candidates(doc, node, &mut candidates, &filter);
-            if shadow {
-                candidates.retain(|&i| self.entries[i as usize].origin == Origin::UserAgent);
-            }
-            matched.clear();
-            for &i in &candidates {
-                let e = &self.entries[i as usize];
-                let possible = e.ancestors.iter().take_while(|&&h| h != 0).all(|&h| filter.may_contain(h));
-                if possible && matches(doc, node, &e.selector) {
-                    matched.push(i);
+            if shadowed {
+                self.match_shadowed(doc, node, scope_of(doc, node), &filter, &mut (&mut candidates, &mut matched), None);
+            } else {
+                self.candidates(doc, node, &mut candidates, &filter);
+                matched.clear();
+                for &i in &candidates {
+                    let e = &self.entries[i as usize];
+                    let possible = e.ancestors.iter().take_while(|&&h| h != 0).all(|&h| filter.may_contain(h));
+                    if possible && matches(doc, node, &e.selector) {
+                        matched.push(i);
+                    }
                 }
             }
             in_order(&mut matched);
