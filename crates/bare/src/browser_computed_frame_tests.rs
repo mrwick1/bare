@@ -70,9 +70,11 @@ fn a_new_frame_takes_the_cascade_of_the_reads_after_a_change() {
 fn a_page_that_only_draws_keeps_one_cascade() {
     let mut b = page();
     let mut f = frame(&mut b);
-    js(&mut b, "document.getElementById('x').className = 'b'");
-    assert_eq!(b.refresh(&mut f).expect("refresh"), Some(Change::Layout));
-    assert!(b.dom.last_styles().is_none(), "no second table of styles");
+    for class in ["b", "", "b"] {
+        js(&mut b, &format!("document.getElementById('x').className = '{class}'"));
+        assert_eq!(b.refresh(&mut f).expect("refresh"), Some(Change::Layout));
+        assert!(b.dom.last_styles().is_some_and(|s| std::rc::Rc::ptr_eq(&s, &f.styles)), "no second table of styles");
+    }
 }
 
 #[test]
