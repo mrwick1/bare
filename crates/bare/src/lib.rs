@@ -607,6 +607,8 @@ mod browser_routes_tests;
 #[cfg(test)]
 mod browser_stream_tests;
 #[cfg(test)]
+mod browser_loader_feed_wait_tests;
+#[cfg(test)]
 mod browser_loader_feed_tests;
 #[cfg(test)]
 mod browser_loader_feed_source_tests;
@@ -729,6 +731,8 @@ mod images_blob_url_tests;
 mod images_lazy_tests;
 #[cfg(test)]
 mod images_loading_tests;
+#[cfg(test)]
+mod images_together_tests;
 #[cfg(test)]
 mod images_lazy_look_tests;
 #[cfg(test)]

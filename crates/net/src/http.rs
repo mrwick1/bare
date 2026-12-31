@@ -126,9 +126,11 @@ struct Slots {
 struct Slot(Arc<Slots>, Server);
 
 impl Slots {
-    fn take(self: &Arc<Self>, server: &Server) -> Slot {
+    /// `low`: the request leaves two connections for the others.
+    fn take(self: &Arc<Self>, server: &Server, low: bool) -> Slot {
+        let most = parallel::MAX_PER_SERVER - if low { 2 } else { 0 };
         let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
-        while used.get(server).is_some_and(|&n| n >= parallel::MAX_PER_SERVER) {
+        while used.get(server).is_some_and(|&n| n >= most) {
             used = self.free.wait(used).unwrap_or_else(|e| e.into_inner());
         }
         *used.entry(server.clone()).or_default() += 1;
@@ -486,6 +488,9 @@ pub struct Client {
     // The cookies. In memory only. A fork shares it, so a new document of the same session keeps its cookies; a new client starts empty.
     big: bool,
     // A download client (`allow_big`): a `Content-Length` over `MAX_REPLY` does not fail the request. A fork does not copy it.
+    /// The jobs of this client are for files that the page can wait for (pictures): on HTTP/1.1 they leave connections to a server for the others.
+    /// A fork does not copy it, and `spawn` gives it to the job.
+    pub low: bool,
     pub(crate) site: Option<Arc<str>>,
     // The site of the document that this client serves (`cookie::site_of`), for `SameSite`. `None`: every request is first-party.
     pub(crate) require_corp: Option<Arc<Url>>,
@@ -616,7 +621,7 @@ impl Client {
 
     /// A second client that shares the connections, certificates, workers and reply cache.
     pub fn fork(&self) -> Client {
-        Client { idle: self.idle.clone(), sessions: self.sessions.clone(), slots: self.slots.clone(), cache: self.cache.clone(), disk: self.disk.clone(), roots: self.roots.clone(), workers: self.workers.clone(), jar: self.jar.clone(), hsts: self.hsts.clone(), site: self.site.clone(), require_corp: self.require_corp.clone(), worker_entry: self.worker_entry.clone(), identity: self.identity.clone(), tape: self.tape.clone(), capture: self.capture.clone(), routes: self.routes.clone(), log: self.log.clone(), completions: self.completions.clone(), queued_at: self.queued_at, big: false }
+        Client { idle: self.idle.clone(), sessions: self.sessions.clone(), slots: self.slots.clone(), cache: self.cache.clone(), disk: self.disk.clone(), roots: self.roots.clone(), workers: self.workers.clone(), jar: self.jar.clone(), hsts: self.hsts.clone(), site: self.site.clone(), require_corp: self.require_corp.clone(), worker_entry: self.worker_entry.clone(), identity: self.identity.clone(), tape: self.tape.clone(), capture: self.capture.clone(), routes: self.routes.clone(), log: self.log.clone(), completions: self.completions.clone(), queued_at: self.queued_at, big: false, low: false }
     }
 
     /// Give this client, and the forks that it makes from now on, a body capture (see `capture.rs`). It is off until `arm`.
@@ -1511,7 +1516,7 @@ impl Client {
             }
         }
         // An HTTP/1.1 connection, or the first one to a server that may answer with HTTP/2 (then the slot goes back).
-        let slot = self.slots.take(&server);
+        let slot = self.slots.take(&server, self.low);
         // An empty list stays in the map: the next connection that goes idle needs it, and the map has one key for each server.
         let idle = self.idle.lock().unwrap().get_mut(&server).and_then(Vec::pop);
         let (mut stream, reused) = match idle {
