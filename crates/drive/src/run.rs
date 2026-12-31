@@ -1701,8 +1701,8 @@ fn settle(p: &mut Page, end: Instant, window: bool) -> (Option<String>, Vec<Log>
     // When a look first found the page quiet, when its document last changed after that, and the revisions of that change. A page whose
     // timers always run is ready `IDLE_GRACE` after the last change, and `MOVING_GRACE` after the first quiet look at the latest.
     let mut quiet_since: Option<(Instant, Instant, (u64, u64))> = None;
-    // `window`, once a quiet page changed: when its window was painted, and a hash of those pixels (`None`: it showed others later).
-    let mut seen_window: Option<(Instant, Option<u64>)> = None;
+    // `window`, once a quiet page changed: when its window was last painted, a hash of those pixels, and how often it was painted.
+    let mut seen_window: Option<(Instant, u64, u8)> = None;
     let note = loop {
         let at_end = bare_net::vclock::instant() >= end;
         let r = ready(p, at_end);
@@ -1726,16 +1726,14 @@ fn settle(p: &mut Page, end: Instant, window: bool) -> (Option<String>, Vec<Log>
             if calm >= 2 || now >= *last + IDLE_GRACE || now >= *first + MOVING_GRACE {
                 break None;
             }
-            // Scripts change the page. The picture is ready when the window shows the same pixels `IDLE_GRACE` later. One comparison: a
-            // window that moves gets the whole `MOVING_GRACE`, and is not painted again and again.
-            let due = seen_window.is_none_or(|(at, old)| old.is_some() && now >= at + IDLE_GRACE);
-            if window && *last > *first && due {
+            // Scripts change the page. The picture is ready when the window shows the same pixels `IDLE_GRACE` later. It is painted 3 times
+            // at most: a window that still moves then gets the whole `MOVING_GRACE`.
+            if window && *last > *first && seen_window.is_none_or(|(at, _, n)| n < 3 && now >= at + IDLE_GRACE) {
                 let hash = p.capture().pixels.iter().fold(0u64, |h, &px| (h ^ u64::from(px)).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29));
-                match seen_window {
-                    None => seen_window = Some((now, Some(hash))),
-                    Some((_, old)) if old == Some(hash) => break None,
-                    Some(_) => seen_window = Some((now, None)),
+                if seen_window.is_some_and(|(_, old, _)| old == hash) {
+                    break None;
                 }
+                seen_window = Some((now, hash, seen_window.map_or(1, |s| s.2 + 1)));
             }
         } else if quiet && !r.ran && r.next.is_none() {
             // Empty and nothing can change it: no task, no request, no timer.

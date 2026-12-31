@@ -2,6 +2,7 @@
 
 mod common;
 
+use bare_drive::run::{Options, Redactor, Session};
 use std::time::{Duration, Instant};
 
 /// A script that moves the box `#far`, 3,000 px down, on each frame, for ever.
@@ -21,6 +22,23 @@ fn route(_: &str, target: &str, _: &str, _: Option<&str>) -> (u16, &'static str,
         // It moves in the window all the time: 1 px for each frame.
         _ => page("<div id=a style=\"background:#000;height:9px;width:9px;position:absolute\"></div><script>var n=0;function f(){a.style.left=++n+'px';requestAnimationFrame(f)}f()</script>".into()),
     }
+}
+
+#[test]
+fn a_picture_of_the_whole_page_waits_for_what_moves_below_the_window() {
+    let opt = Options { size: (300, 120), timeout: Duration::from_secs(5), out: None, window: false, progress: false };
+    let mut s = Session::new(&opt);
+    let steps = bare_drive::steps::parse(&format!("open {}/far\n", common::serve_route(route)), &Default::default()).unwrap();
+    assert!(s.step(&steps[0], &opt, &mut Redactor::default()));
+    let path = std::env::temp_dir().join(format!("bare-shot-window-{}.png", std::process::id()));
+    let mut time = |full| {
+        let t = Instant::now();
+        s.screenshot(path.clone(), None, full, &Redactor::default()).unwrap();
+        t.elapsed()
+    };
+    let (window, whole) = (time(false), time(true));
+    std::fs::remove_file(&path).unwrap();
+    assert!(window < Duration::from_millis(800) && whole >= Duration::from_secs(1), "{window:?} {whole:?}");
 }
 
 /// Run `open` and `shot x`. Gives the black pixels in the column 5 of `x.png`, the report and the time.
