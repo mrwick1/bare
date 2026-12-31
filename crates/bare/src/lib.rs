@@ -973,6 +973,8 @@ mod cache_store_profile_random_tests;
 #[cfg(test)]
 mod browser_background_tests;
 #[cfg(test)]
+mod browser_closing_frames_tests;
+#[cfg(test)]
 mod browser_create_document_tests;
 #[cfg(test)]
 mod browser_input_target_ranges_tests;

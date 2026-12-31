@@ -106,8 +106,12 @@ impl<E: Eng> Dom<E> {
         self.resize_wants_frame() | self.io_wants_frame() | self.vitals_wants_frame()
     }
 
-    /// The rendering step: callbacks, then the observers, in the order of the standard (see the header).
+    /// The rendering step: callbacks, then the observers, in the order of the standard (see the header). A page that closes (`Browser::hide`) runs
+    /// only until its last requests are done, and nobody sees it: as in Chrome it has no rendering step.
     pub(crate) fn frame_run(&self, it: &mut E::Vm) -> R<E, ()> {
+        if self.basics.hidden.get() {
+            return Ok(());
+        }
         let now = self.now_ms();
         self.motion_time_is(now);
         let ts = E::num(now);
