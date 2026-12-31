@@ -73,6 +73,8 @@ struct Inner {
     scroll: Scroll,
     /// The bars of the page at the last layout: vertical, horizontal.
     bars: (bool, bool),
+    /// Was the page laid out? Then `bars` are its bars.
+    laid: bool,
     /// Targets with a `scroll` event to send: `None` is the document.
     pending: Vec<Option<NodeId>>,
     queued: bool,
@@ -392,6 +394,9 @@ fn stuck(doc: &Document, styles: &Styles, areas: &Areas, s: &Scroll, n: NodeId) 
     (0.0, 0.0)
 }
 
+/// A page with this many nodes starts with a vertical bar (`Dom::layout_areas_from`), and keeps it when its content is this many windows high.
+const LONG_PAGE: (usize, f32) = (1000, 3.0);
+
 /// The page bars that `areas` needs when the window is `vp` and the bars are `bars` now.
 fn need_bars(a: &Areas, vp: (f32, f32), bars: (bool, bool)) -> (bool, bool) {
     let want = |k: Keyword, content: f32, avail: f32| match k {
@@ -415,16 +420,32 @@ impl<E: Eng> Dom<E> {
     /// `layout_areas` after `n` layouts that gave another set of bars each.
     pub(crate) fn layout_areas_from(&self, it: &mut E::Vm, styles: &Styles, mut keep: Option<(Option<Kept>, Option<&[bool]>)>, mut n: u32) -> R<E, (Layout, Areas, (bool, bool))> {
         let vp = self.plat.s.borrow().viewport;
-        let mut bars = self.scrolling.s.borrow().bars;
+        let (mut bars, laid) = {
+            let s = self.scrolling.s.borrow();
+            (s.bars, s.laid)
+        };
         let bar = scroll::Bar::page(&self.doc.borrow(), styles).width;
+        // The first layout of a long page: it needs a vertical bar, so start with one (as Chrome does), and do not lay out the page at the full width first.
+        let mut guess = !laid && {
+            let doc = self.doc.borrow();
+            doc.len() >= LONG_PAGE.0 && matches!(scroll::page_overflow(&doc, styles).1, Keyword::Scroll | Keyword::Auto | Keyword::Visible)
+        };
+        bars.0 |= guess;
         loop {
             let at = (vp.0 - if bars.0 { bar } else { 0.0 }, vp.1 - if bars.1 { bar } else { 0.0 });
             let mut layout = self.layout_at(it, styles, at, keep.take())?;
             let areas = scroll::areas(&self.doc.borrow(), styles, &layout);
-            let need = need_bars(&areas, vp, bars);
-            n += 1;
+            let mut need = need_bars(&areas, vp, bars);
+            if std::mem::take(&mut guess) && !(need.0 && areas.page.1 >= vp.1 * LONG_PAGE.1) {
+                // The page can fit in the window with no bar: start as every other page does.
+                need = (false, false);
+            } else {
+                n += 1;
+            }
             if need == bars || n >= 3 {
-                self.scrolling.s.borrow_mut().bars = bars;
+                let mut s = self.scrolling.s.borrow_mut();
+                (s.bars, s.laid) = (bars, true);
+                drop(s);
                 return Ok((layout, areas, bars));
             }
             // Another size: nothing of this layout can be used again, but the next one keeps what it makes.
