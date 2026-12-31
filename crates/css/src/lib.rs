@@ -14,6 +14,8 @@ pub mod font_set;
 pub mod modern_color;
 mod relative_color;
 #[cfg(test)]
+mod generated_moved_tests;
+#[cfg(test)]
 mod shadow_generated_tests;
 #[cfg(test)]
 mod restyle_inherit_tests;

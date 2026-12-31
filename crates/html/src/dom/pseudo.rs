@@ -74,7 +74,7 @@ impl Document {
     pub fn show_pseudo(&mut self, el: NodeId, which: u8, text: &str) -> NodeId {
         let key = el.index() as u32;
         if let Some(g) = self.pseudo_of.get_mut(&key).and_then(|p| p[which as usize].as_mut()) {
-            g.shown = true;
+            self.pseudo_stamp += u64::from(!std::mem::replace(&mut g.shown, true));
             let node = g.node;
             let t = self.nodes[node.index()].first_child.expect("a pseudo node holds a text node");
             if let NodeData::Text(span) = self.nodes[t.index()].data
@@ -82,10 +82,12 @@ impl Document {
             {
                 self.nodes[t.index()].data = NodeData::Text(self.push_text(text));
                 self.pseudo_texts += 1;
+                self.pseudo_stamp += 1;
                 self.pseudo_of.get_mut(&key).and_then(|p| p[which as usize].as_mut()).expect("found").at = self.pseudo_texts;
             }
             return node;
         }
+        self.pseudo_stamp += 1;
         let node = self.create_element(NAMES[which as usize]);
         let t = self.create_text(text);
         self.nodes[t.index()].parent = Some(node);
@@ -94,6 +96,18 @@ impl Document {
         self.pseudo_of.entry(key).or_default()[which as usize] = Some(Gen { node, shown: true, at: 0 });
         self.pseudo_hosts.insert(node.index() as u32, (el, which));
         node
+    }
+
+    /// A number that moves when a pseudo node is shown, hidden, given another text or given back. Two `Styles` can take turns on one document (the
+    /// scripts and the window): the nodes that one of them made are right for as long as the number is the same.
+    pub fn pseudo_stamp(&self) -> u64 {
+        self.pseudo_stamp
+    }
+
+    /// A number that moves when the text of a pseudo node can change and no style did: a node joins or leaves the tree, or an attribute that counts
+    /// (`start`, `value`, `slot`) changes. With `all`, at each attribute: for `attr()`.
+    pub fn pseudo_revision(&self, all: bool) -> u64 {
+        self.revision - self.ui_revision - if all { 0 } else { self.quiet }
     }
 
     /// How many times the text of a pseudo node changed.
@@ -110,7 +124,7 @@ impl Document {
     /// Hide the pseudo node of `el` on side `which`. It stays for the next `show_pseudo`.
     pub fn hide_pseudo(&mut self, el: NodeId, which: u8) {
         if let Some(g) = self.pseudo_of.get_mut(&(el.index() as u32)).and_then(|p| p[which as usize].as_mut()) {
-            g.shown = false;
+            self.pseudo_stamp += u64::from(std::mem::replace(&mut g.shown, false));
         }
     }
 

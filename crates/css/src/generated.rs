@@ -2,6 +2,9 @@
 //!
 //! The cascade cannot change the document, so the host calls `sync` after it, before each layout. A page with no pseudo-element pays two
 //! `is_empty` checks. A page whose boxes ask for a counter or a quote pays a walk of the elements.
+//!
+//! The host lays out again at each step of an animation and after each change of a script. The styles say which boxes moved since the last `sync`
+//! (`Last`), so a `sync` with the same tree looks at these boxes only, and walks only when a counter can have another value.
 
 use bare_html::dom::{Document, NodeData, NodeId};
 
@@ -12,6 +15,74 @@ use crate::rare::Atom;
 use crate::selector::LETTER;
 use crate::values::{Keyword, Property, Value};
 
+/// What moved in the styles since the last `sync`. The cascade writes it.
+#[derive(Clone)]
+pub(crate) struct Last {
+    /// `Document::pseudo_stamp` and `Document::pseudo_revision` after it. `NEVER` before the first one.
+    stamp: u64,
+    revision: u64,
+    /// The elements with a box that has another style, or that is new or gone.
+    boxes: Vec<u32>,
+    /// All the boxes are to be made again: a counter or a quote can have another value.
+    all: bool,
+    /// How many times all were made.
+    #[cfg(test)]
+    pub(crate) made: u32,
+}
+
+const NEVER: u64 = u64::MAX;
+
+impl Default for Last {
+    fn default() -> Last {
+        Last { stamp: NEVER, revision: 0, boxes: Vec::new(), all: false, #[cfg(test)] made: 0 }
+    }
+}
+
+impl Last {
+    /// The boxes of `el` moved. `len` is how many elements have one: a longer list costs more than all of them.
+    pub(crate) fn moved(&mut self, el: u32, counts: bool, len: usize) {
+        self.all |= counts || self.boxes.len() > len;
+        if self.stamp != NEVER && !self.all {
+            self.boxes.push(el);
+        }
+    }
+
+    pub(crate) fn counts(&mut self) {
+        self.all = true;
+    }
+}
+
+/// `sync` when the nodes are those of the last `sync` of `styles` and the tree is the same: only the boxes that moved. `false` when all are to be made.
+fn sync_moved(doc: &mut Document, styles: &Styles) -> bool {
+    let last = &mut *styles.synced();
+    if last.all || last.stamp != doc.pseudo_stamp() || last.revision != doc.pseudo_revision(reads_attrs(styles)) {
+        return false;
+    }
+    for el in last.boxes.drain(..) {
+        let Some(el) = doc.node_at(el as usize) else { return false };
+        for which in [crate::selector::BEFORE, crate::selector::AFTER] {
+            let shown = doc.pseudo(el, which);
+            let node = match styles.generated(el, which) {
+                // The text is as it was: a counter that can have moved makes all again.
+                Some(style) if reads(style) & ASKS != 0 => shown,
+                Some(style) => {
+                    let t = text(doc, styles, el, style, &|_| vec![0], &mut 0);
+                    Some(doc.show_pseudo(el, which, &t))
+                }
+                None => {
+                    doc.hide_pseudo(el, which);
+                    shown
+                }
+            };
+            if let Some(node) = node {
+                styles.set_pseudo_node(node, el, which);
+            }
+        }
+    }
+    last.stamp = doc.pseudo_stamp();
+    true
+}
+
 /// Show a pseudo node for each `::before` and `::after` box of `styles`, with the text of its `content`, and hide the others. Then
 /// `styles` gives the style of each node.
 pub fn sync(doc: &mut Document, styles: &Styles) {
@@ -19,6 +90,19 @@ pub fn sync(doc: &mut Document, styles: &Styles) {
         styles.set_letters([]);
         return;
     }
+    if !sync_moved(doc, styles) {
+        sync_all(doc, styles);
+        let last = &mut *styles.synced();
+        (last.stamp, last.revision, last.all) = (doc.pseudo_stamp(), doc.pseudo_revision(reads_attrs(styles)), false);
+        last.boxes.clear();
+        #[cfg(test)]
+        (last.made += 1);
+    }
+    let letters: Vec<_> = styles.with_part(LETTER).into_iter().filter_map(|(el, s)| first_letter(doc, styles, doc.node_at(el as usize)?).map(|(n, a, b)| (n, (a, b, s)))).collect();
+    styles.set_letters(letters);
+}
+
+fn sync_all(doc: &mut Document, styles: &Styles) {
     let mut pairs = styles.generated_pairs();
     for (el, which) in doc.shown_pseudo() {
         if pairs.binary_search(&(el.index() as u32, which)).is_err() {
@@ -50,12 +134,10 @@ pub fn sync(doc: &mut Document, styles: &Styles) {
         show(doc, el, which, t);
     }
     styles.set_pseudo_nodes(nodes);
-    let letters: Vec<_> = styles.with_part(LETTER).into_iter().filter_map(|(el, s)| first_letter(doc, styles, doc.node_at(el as usize)?).map(|(n, a, b)| (n, (a, b, s)))).collect();
-    styles.set_letters(letters);
 }
 
 /// The text of a box depends on the boxes before it: a counter or a quote.
-const ASKS: u8 = 1;
+pub(crate) const ASKS: u8 = 1;
 /// The text of a box reads an attribute (`attr(x)`).
 const ATTRS: u8 = 2;
 
