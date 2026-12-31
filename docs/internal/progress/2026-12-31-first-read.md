@@ -9,7 +9,7 @@ From the first read on, each has its own table, as before.
 
 ## Numbers
 
-Machine: archMachine (Ryzen 9 5900HX), shared with other builds. Before: 2c5efcbd5, the branch that main 2061dcb7f merged with no other change. Both sides were built on the Mac. Load and picture, 3 runs each. M is a million instructions.
+Machine: archMachine (Ryzen 9 5900HX), shared with other builds. Before: 90777b177, which differs from main 2061dcb7f in one test file only. Both sides were built on the Mac. Load and picture, 3 runs each. M is a million instructions.
 
 | Whole-page style passes in one load | Before | After |
 | --- | --- | --- |
