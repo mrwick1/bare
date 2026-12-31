@@ -37,7 +37,9 @@ Instructions (3 runs for a local page, 5 for a live page):
 
 Cost: a page that always moves in its window is painted 3 times more. Peak memory of such a small page: 25-31 MB before, 33-35 MB after.
 
-Pictures: 24 live sites with animations, first version of this change, and 12 of them again with the last version. Where two runs of the base give the same picture, base and new give the same picture.
+Pictures: 24 live sites with animations, first version of this change, and 12 of them again with the last version. Where two runs of the base give the same picture, base and new give the same picture, with one exception: tailwindcss.com can differ in 32 pixels. A code demo there starts to type later, and the old picture shows its caret (2x16 pixels). All the content is in both pictures.
+
+Limit: an animation in the window that starts more than 150 ms after the page is quiet, while something moves below the window, is not in the picture. This is already so on a page where nothing else moves.
 
 ## Tests
 `crates/drive/tests/shot_window_still_tests.rs` (5 tests): movement below the window is not waited for; an entrance of 600 ms in the window is done while something moves below it; a fetch is waited for; endless movement in the window gets the second; a picture of the whole page keeps the old rule. The other shot and settle tests of `bare-drive` pass (35 tests).
