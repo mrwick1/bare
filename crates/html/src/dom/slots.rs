@@ -195,7 +195,7 @@ impl Document {
 
     /// The parent of `id` in the flat tree (`flat_parent`), or in the tree of the cascade: with `style`, a slot is a node, the parent of the
     /// nodes that it takes. Else a slot makes no box and the nodes pass to its parent. `None` for a light child that no slot takes.
-    #[inline]
+    #[inline(never)]
     pub(super) fn shadowed_parent(&self, id: NodeId, p: NodeId, style: bool) -> Option<NodeId> {
         if self.slots().special(p) { self.special_parent(id, p, style) } else { Some(p) }
     }
