@@ -85,10 +85,12 @@ pub(crate) fn differs(cx: &Cx, node: NodeId) -> bool {
 
 fn within<T>(cx: &mut Cx, flow: Flow, run: impl FnOnce(&mut Cx) -> T) -> T {
     let before = (cx.tree.styles, cx.flow);
+    cx.turns += 1;
     if let Some(flows) = cx.flows {
         (cx.tree.styles, cx.flow) = (flows.styles(flow), flow);
     }
     let out = run(cx);
+    cx.turns -= 1;
     (cx.tree.styles, cx.flow) = before;
     out
 }

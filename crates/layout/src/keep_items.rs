@@ -81,9 +81,9 @@ impl Cx<'_> {
     /// `lay_item` for a layout that keeps its results.
     #[inline(never)]
     pub(crate) fn lay_kept(&mut self, node: NodeId, space: Space, forced: (f32, f32, f32), tall: Option<f32>, laid: &mut Option<Box<Laid>>) -> Done {
-        // A subgrid reads the tracks of its parent, a waiting marker and vertical text are state that the key does not hold, and a scroll
-        // container inside a scrollbar pass reads the bars of the pass before.
-        if self.subs.is_for(node) || self.marker.is_some() || self.flows.is_some() || self.again > 0 {
+        // A subgrid reads the tracks of its parent, a waiting marker is state that the key does not hold, what is inside vertical text is turned
+        // when it is done, and a scroll container inside a scrollbar pass reads the bars of the pass before.
+        if self.subs.is_for(node) || self.marker.is_some() || self.turns > 0 || self.again > 0 {
             return self.lay_new(node, space, forced, tall, laid);
         }
         let keep = self.keep.as_mut().expect("asked");
