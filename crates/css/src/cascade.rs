@@ -66,6 +66,7 @@ use crate::color::Color;
 use crate::grid::{self, Grid};
 use crate::matching::{compound_match, matches};
 use crate::parser::{AtBody, Rule, StyleRule, parse_block, parse_declarations, parse_stylesheet, parse_stylesheet_lazy};
+use crate::form::Form;
 use crate::selector::{Combinator, Mode, Selector, ShadowPseudo, Simple, parse_selector_list_in};
 use crate::flow::Flow;
 use crate::values::{Declared, Keyword, Length, Mask, Property, Side, Value, mirror, parse_declaration};
@@ -850,23 +851,21 @@ pub(crate) fn pseudo_args(selector: &Selector, mut f: impl FnMut(&[Simple])) -> 
 /// Which elements a change of the attribute `name` of `el` can move in or out of a form pseudo-class (`form.rs`). `Scope::None`:
 /// none. `Own`: `el` only. `Subtree`: `el` and the elements inside it. `None`: others too (the radio group, the default button of a
 /// form, the options of a `select`).
-pub(crate) fn form_reach(doc: &Document, el: NodeId, name: &str) -> Option<Scope> {
+pub(crate) fn form_reach(doc: &Document, el: NodeId, name: &str) -> Scope {
     let is = |tags: &[&str]| tags.iter().any(|t| doc.is_html(el, t));
-    Some(match name {
+    match name {
         // `:read-write` of the elements inside reads it.
         "contenteditable" => Scope::Subtree,
         _ if !is(&["button", "fieldset", "input", "optgroup", "option", "progress", "select", "textarea"]) => Scope::None,
         "value" | "placeholder" | "required" | "readonly" => Scope::Own,
-        "disabled" if is(&["option", "optgroup"]) => return None,
-        "disabled" if is(&["fieldset"]) => Scope::Subtree,
+        "disabled" if is(&["fieldset", "optgroup"]) => Scope::Subtree,
         "disabled" => Scope::Own,
         // The options of a `select`.
         "multiple" | "size" => Scope::Subtree,
-        "name" if radio(doc, el) => return None,
-        "type" if is(&["button"]) && crate::form::button_form(doc, el, name).is_none() => Scope::Own,
-        "type" | "checked" | "selected" => return None,
+        "name" if !crate::form::radio(doc, el) => Scope::None,
+        "name" | "type" | "checked" | "selected" => Scope::Own,
         _ => Scope::None,
-    })
+    }
 }
 
 /// The classes that are in only one of two `class` values.
@@ -875,10 +874,6 @@ pub(crate) fn changed_classes<'a>(old: &'a str, new: &'a str) -> impl Iterator<I
     missing(old, new).chain(missing(new, old))
 }
 
-/// Is `el` a radio button? Its checkedness and its `name` move its group in or out of `:indeterminate`.
-fn radio(doc: &Document, el: NodeId) -> bool {
-    doc.is_html(el, "input") && doc.find_atom("type").and_then(|t| doc.attr(el, t)).is_some_and(|t| t.trim().eq_ignore_ascii_case("radio"))
-}
 /// The attributes that presentational hints read (`hints.rs`). A cell reads the table above it, so they reach the subtree.
 const HINT_ATTRS: [&str; 18] = ["align", "border", "bordercolor", "cellpadding", "cellspacing", "clear", "color", "fill", "frameborder", "height", "noshade", "nowrap", "overflow", "size", "stroke", "valign", "viewBox", "width"];
 
@@ -905,6 +900,8 @@ pub struct Scopes {
     pub focus: Scope,
     /// `:checked` and the other form pseudo-classes. Some read other elements (a `fieldset` above, the radio group).
     pub form: Scope,
+    /// `:default` and `:indeterminate`: they read the other controls of the form or of the radio group.
+    pub group: Scope,
     /// `:defined` and `:state()`.
     pub state: Scope,
     /// Ids, classes and attributes (`:link` reads `href`).
@@ -949,7 +946,12 @@ impl Scopes {
                     Simple::User(User::Hover) => &mut me.hover,
                     Simple::User(User::Active) => &mut me.active,
                     Simple::User(_) => &mut me.focus,
-                    Simple::Form(_) => &mut me.form,
+                    Simple::Form(f) => {
+                        if matches!(f, Form::Default | Form::Indeterminate) {
+                            me.group = me.group.max(at);
+                        }
+                        &mut me.form
+                    }
                     Simple::Defined | Simple::State(_) => &mut me.state,
                     Simple::Id(_) | Simple::Class(_) | Simple::Attr { .. } | Simple::Link => &mut me.attr,
                     // `has_roots` follows what the arguments read (`Reach::has`), so they need no scope of their own.
@@ -1103,7 +1105,7 @@ impl RuleSet {
     /// The roots of `restyle` (element, whole subtree) for one change of the tree. `false`: restyle the whole page.
     /// A linked node gets its styles. `place_roots` finds the siblings whose place changed. An attribute change restyles what the selectors that read it reach (`Reach`): for `class`, the classes that
     /// were added or removed. A form pseudo-class reads the attributes of other elements (a `fieldset`, the radio group), so with
-    /// one, a change of the form state or of an attribute that it reads restyles all.
+    /// one, a change of the form state or of an attribute that it reads restyles those too (`form_roots`).
     pub fn roots(&self, doc: &Document, mark: Mark, out: &mut Vec<(NodeId, bool)>) -> bool {
         let sc = &self.scopes;
         out.extend(slot_host(doc, mark).map(|h| (h, true)));
@@ -1122,14 +1124,13 @@ impl RuleSet {
                 if sc.form != Scope::None {
                     // The elements whose form state changes, and then what the selectors that read it reach from them.
                     match form_reach(doc, el, doc.atom_str(name)) {
-                        Some(Scope::None) => {}
-                        Some(Scope::Own) => scope = scope.max(sc.form),
+                        Scope::None => {}
+                        Scope::Own => scope = scope.max(sc.form),
                         // After a `+` or `~`, the siblings of the elements inside are inside too.
-                        Some(Scope::Subtree) => scope = scope.max(sc.form.max(Scope::Subtree)),
-                        // The buttons of the form can be the default one now, or no longer.
-                        _ if let Some(form) = crate::form::button_form(doc, el, doc.atom_str(name)) => out.push((form, true)),
-                        // An element that is not in the document reaches no other element: linking it restyles its subtree.
-                        _ => return !Self::connected(doc, el),
+                        _ => scope = scope.max(sc.form.max(Scope::Subtree)),
+                    }
+                    if named(&["type", "checked", "name", "selected", "disabled"]) {
+                        self.form_roots(doc, el, named(&["type"]), out);
                     }
                 }
                 if named(&["style", "part"]) {
@@ -1155,11 +1156,8 @@ impl RuleSet {
                 Scopes::at(scope, el, doc, out);
             }
             Mark::Ui { el } if sc.form != Scope::None => {
-                // The checkedness of a radio button moves its group in or out of `:indeterminate`.
-                if radio(doc, el) {
-                    return !Self::connected(doc, el);
-                }
                 Scopes::at(sc.form, el, doc, out);
+                self.form_roots(doc, el, false, out);
             }
             Mark::Ui { .. } => {}
             // The size of the picture is in the hints of the element.
@@ -1173,6 +1171,23 @@ impl RuleSet {
             Mark::Shadow { .. } => {}
         }
         true
+    }
+
+    /// The roots for the other controls whose form state a change of `el` can move. `typed`: its `type` changed.
+    fn form_roots(&self, doc: &Document, el: NodeId, typed: bool, out: &mut Vec<(NodeId, bool)>) {
+        if let Some(select) = crate::form::select_of(doc, el) {
+            Scopes::at(self.scopes.form.max(Scope::Subtree), select, doc, out);
+        } else if self.scopes.group != Scope::None && (typed || crate::form::radio(doc, el)) {
+            let mut last = None;
+            for n in crate::form::group(doc, el, typed) {
+                // `Scopes::at` gives all the siblings after the first one.
+                let parent = doc.parent(n);
+                if self.scopes.group != Scope::Siblings || last != Some(parent) {
+                    Scopes::at(self.scopes.group, n, doc, out);
+                }
+                last = Some(parent);
+            }
+        }
     }
 
     fn reach(&self) -> &Reach {
@@ -1221,11 +1236,6 @@ impl RuleSet {
     #[cfg(test)]
     pub(crate) fn has_reads(&self, doc: &Document, mark: Mark) -> bool {
         self.reach().has.read(doc, mark)
-    }
-
-    /// Is `el` in the document (also through a shadow root)?
-    fn connected(doc: &Document, el: NodeId) -> bool {
-        std::iter::successors(Some(el), |&n| doc.parent(n).or_else(|| doc.shadow_host(n))).last() == Some(doc.root())
     }
 
     /// Was this set built for a window of `viewport` pixels, the media features of this thread and these sheets (the text of each, in the order of the page, after the
