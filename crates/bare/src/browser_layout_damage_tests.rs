@@ -78,7 +78,7 @@ ol { counter-reset: n } ol li::before { counter-increment: n; content: counter(n
 /// A `:has()` that is not at the subject of its compound makes each class change restyle the whole page: a page without it restyles in place.
 pub(crate) const HAS: &str = "div:has(.a) > span { color: #00c }";
 
-/// With a `::first-line` rule a change of color counts as a layout change (`browser_computed.rs`): a page with one never keeps its layout after a style change.
+/// With a `::first-line` style in the page a change of color counts as a layout change (`Styles::change_of`).
 pub(crate) const FIRST_LINE: &str = "#b1::first-line { font-size: 18px }";
 
 pub(crate) const BODY: &str = "

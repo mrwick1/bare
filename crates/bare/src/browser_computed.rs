@@ -1182,15 +1182,12 @@ impl<E: Eng> Dom<E> {
             // The plan above read the sheets of the document as they are now, and it gave the same rules.
             if let Some(changed) = restyle_marks(it, &built.rules, &doc, st, &marks, &old, &new, Some((&built.edits, &built.trees, built.refont)))? {
                 crate::force::style("restyle", t0, changed.len() as u64);
-                // The styles change in place and keep their address: a layout made from them stays only if no size changed. With a `::first-line` rule
-                // a color counts too (`Tree::line_style`).
-                let lines = built.rules.has_first_line();
-                let least = if lines { Change::Paint } else { Change::Layout };
+                // The styles change in place and keep their address: a layout made from them stays only if no size changed.
                 let (mut moved, mut turned) = (Vec::new(), false);
                 for (n, change) in st.changes_of(&changed) {
                     match change {
                         c if c >= Change::Move && doc.in_drawing(n) => {}
-                        c if c >= least => moved.push(n),
+                        Change::Layout => moved.push(n),
                         c => turned |= c == Change::Move,
                     }
                 }

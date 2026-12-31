@@ -230,6 +230,8 @@ mod browser_click_layout_tests;
 #[cfg(test)]
 mod browser_layout_damage_tests;
 #[cfg(test)]
+mod browser_first_line_still_tests;
+#[cfg(test)]
 mod browser_transform_move_tests;
 #[cfg(test)]
 mod browser_motion_pairs_tests;
