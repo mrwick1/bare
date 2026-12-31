@@ -224,6 +224,8 @@ mod browser_layout_damage_tests;
 #[cfg(test)]
 mod browser_transform_move_tests;
 #[cfg(test)]
+mod browser_motion_pairs_tests;
+#[cfg(test)]
 mod browser_motion_walk_tests;
 #[cfg(test)]
 mod browser_kept_read_tests;
