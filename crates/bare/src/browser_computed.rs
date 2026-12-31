@@ -1183,6 +1183,7 @@ impl<E: Eng> Dom<E> {
                 let (mut moved, mut turned) = (Vec::new(), false);
                 for (n, change) in st.changes_of(&changed) {
                     match change {
+                        c if c >= Change::Move && doc.in_drawing(n) => {}
                         c if c >= least => moved.push(n),
                         c => turned |= c == Change::Move,
                     }

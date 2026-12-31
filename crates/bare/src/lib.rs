@@ -92,6 +92,8 @@ mod page_still_tests;
 #[cfg(test)]
 mod page_still_font_tests;
 #[cfg(test)]
+mod browser_drawing_mark_tests;
+#[cfg(test)]
 mod browser_pixels_mark_tests;
 #[cfg(test)]
 mod session_viewport_tests;

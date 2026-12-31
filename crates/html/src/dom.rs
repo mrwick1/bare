@@ -1408,14 +1408,23 @@ impl Document {
 
     /// Can layout read the attribute `name` of `el` only through the styles (never by itself, as it reads `width` of an `img`)? The list is short on
     /// purpose: a name that is not in it moves `layout_revision`. `content: attr(x)` reads any attribute: a host that has one keeps to `style_revision`.
+    /// Layout reads nothing of an element in a drawing (`in_drawing`).
     pub fn quiet_attr(&self, el: NodeId, name: Atom) -> bool {
-        if self.is_foreign(el) {
-            return false;
+        if self.is_foreign(el) && self.in_drawing(el) {
+            return true;
         }
         name == Atom::ID || name == Atom::CLASS || {
             let n = self.atom_str(name);
             matches!(n, "style" | "title" | "role" | "tabindex") || n.starts_with("data-") || n.starts_with("aria-")
         }
+    }
+
+    /// Is `el` an SVG element inside an `svg`? It makes no box: only paint reads it, and no change of it moves a box of the page.
+    pub fn in_drawing(&self, el: NodeId) -> bool {
+        if self.element_ns(el) != Ns::Svg {
+            return false;
+        }
+        std::iter::successors(self.parent(el), |&p| self.parent(p)).take_while(|&p| self.element_ns(p) == Ns::Svg).any(|p| self.element_name(p) == "svg")
     }
 
     /// An animation came to its end: what looks at the page after a change (an observer) looks again.
@@ -1627,13 +1636,12 @@ impl Document {
             self.animated = None;
         }
         self.animations += 1;
-        // Only its own style changed. A mark of the attribute would say that the text is the same as before. A part of a drawing counts as a
-        // new picture, as its `style` attribute does (`quiet_attr`).
+        // Only its own style changed. A mark of the attribute would say that the text is the same as before.
+        self.quiet_animations += 1;
+        self.mark(Mark::Animated { el });
+        // Paint reads the text of an SVG element, not only its style: the drawing has new pixels.
         if self.is_foreign(el) {
-            self.mark(Mark::Image { el });
-        } else {
-            self.quiet_animations += 1;
-            self.mark(Mark::Animated { el });
+            self.mark(Mark::Pixels { el });
         }
         true
     }
