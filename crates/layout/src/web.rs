@@ -145,7 +145,11 @@ pub fn text_requests(doc: &Document, styles: &Styles) -> Vec<u16> {
                     continue;
                 }
                 let Some(chain) = Face::of(tree.style(n)).chain() else { continue };
-                let seen = ascii.entry(chain).or_default();
+                // All its letters count as asked for when no family of the list has a file to load.
+                let seen = ascii.entry(chain).or_insert_with(|| if with(|r| r.unloaded(chain)) == Some(true) { 0 } else { u128::MAX });
+                if *seen == u128::MAX {
+                    continue;
+                }
                 for c in text.chars().map(|c| if c.is_ascii_whitespace() { ' ' } else { c }) {
                     let new = if c.is_ascii() { std::mem::replace(seen, *seen | 1 << c as u32) & 1 << c as u32 == 0 } else { others.insert((chain, c)) };
                     if new {
@@ -715,6 +719,13 @@ impl Registry {
             }
         }
         (self.other(ch, c, false).map_or(Pick::Built, Pick::Web), asked)
+    }
+
+    /// Does a family of the list have a face that is not loaded?
+    fn unloaded(&self, chain: u16) -> bool {
+        let (chains, set) = (self.chains.borrow(), self.set.borrow());
+        let faces = chains.get(chain as usize).into_iter().flat_map(|ch| &ch.fams).filter_map(|f| if let Fam::Rules { faces, .. } = f { Some(faces) } else { None });
+        faces.flatten().any(|&f| set.face(f).is_some_and(|w| matches!(w.state, State::Unloaded)))
     }
 
     /// Ask for the file of the face that draws a letter, if it is not loaded. It stops there: `pick` would load an installed font for the time until
