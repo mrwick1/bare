@@ -394,6 +394,8 @@ impl Page {
             return false;
         }
         let Some(doc) = self.source.browser().map(|b| b.document()) else { return false };
+        // The text of `::before` and `::after` (often an icon font) is in the tree after this, as before a layout.
+        bare_css::generated::sync(&mut doc.borrow_mut(), styles);
         let asked = bare_layout::web::text_requests(&doc.borrow(), styles);
         for face in asked {
             self.font_request(face);
@@ -404,7 +406,7 @@ impl Page {
 
     /// Does the first frame of the page wait for its faces (`fonts_first`)?
     pub(crate) fn fonts_hold(&mut self) -> bool {
-        self.fonts.first && self.fonts_pending() && self.fonts.since.is_some_and(|t| bare_net::vclock::since(t) < FIRST_WAIT)
+        self.fonts_pending() && self.fonts.first && self.fonts.since.is_some_and(|t| bare_net::vclock::since(t) < FIRST_WAIT)
     }
 
     /// Do the faces still load, for less than `WAIT`? A driver waits for them before a capture, and not before an `expect`.

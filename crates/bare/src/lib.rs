@@ -79,6 +79,8 @@ mod fonts_load_tests;
 mod fonts_page_tests;
 #[cfg(test)]
 mod page_first_frame_tests;
+#[cfg(test)]
+mod page_ask_fonts_tests;
 pub mod control;
 pub mod force;
 #[cfg(test)]
