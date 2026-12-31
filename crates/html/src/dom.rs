@@ -2107,6 +2107,7 @@ impl Document {
         let root = self.new_node(NodeData::ShadowRoot);
         self.shadow_of.insert(host.index() as u32, root);
         self.shadow_host.insert(root.index() as u32, (host, open));
+        self.slots_shadow(host, root);
         // The flat tree changed: the light children of the host are not rendered now.
         self.revision += 1;
         self.sheets_moved();

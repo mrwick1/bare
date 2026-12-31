@@ -11,6 +11,23 @@ pub(super) struct Slots {
     assigned: HashMap<u32, Vec<NodeId>, BuildHasherDefault<Fnv>>,
     /// Each taken node: its slot and its place in the list of the slot.
     of: HashMap<u32, (NodeId, u32), BuildHasherDefault<Fnv>>,
+    /// A bit for each host, shadow root and slot of a shadow tree. The flat tree has the same links as the light tree at any other parent.
+    bits: Vec<u64>,
+}
+
+impl Slots {
+    fn mark(&mut self, n: usize) {
+        if self.bits.len() <= n / 64 {
+            self.bits.resize(n / 64 + 1, 0);
+        }
+        self.bits[n / 64] |= 1 << (n % 64);
+    }
+
+    /// Is `n` a host, a shadow root or a slot of a shadow tree?
+    #[inline(always)]
+    fn special(&self, n: NodeId) -> bool {
+        self.bits.get(n.index() / 64).is_some_and(|b| b >> (n.index() % 64) & 1 != 0)
+    }
 }
 
 impl Document {
@@ -30,6 +47,14 @@ impl Document {
     pub(super) fn slots_moved(&mut self) {
         if self.slots.get_mut().is_some() {
             self.slots_drop();
+        }
+    }
+
+    /// `host` gets the empty shadow root `root`: it takes no light child yet.
+    pub(super) fn slots_shadow(&mut self, host: NodeId, root: NodeId) {
+        if let Some(s) = self.slots.get_mut() {
+            s.mark(host.index());
+            s.mark(root.index());
         }
     }
 
@@ -88,6 +113,10 @@ impl Document {
     /// children of the host (elements by their `slot` attribute, text by the empty name).
     fn make_slots(&self) -> Slots {
         let mut out = Slots::default();
+        for (&host, &root) in &self.shadow_of {
+            out.mark(host as usize);
+            out.mark(root.index());
+        }
         let Some(slot) = self.find_atom("slot") else { return out };
         let name = self.find_atom("name");
         let mut first: HashMap<&str, NodeId> = HashMap::new();
@@ -98,6 +127,7 @@ impl Document {
             while let Some(n) = stack.pop() {
                 if matches!(self.nodes[n.index()].data, NodeData::Element { name: tag, .. } if tag == slot) && self.element_ns(n) == Ns::Html {
                     out.assigned.insert(n.index() as u32, Vec::new());
+                    out.mark(n.index());
                     first.entry(name.and_then(|a| self.attr(n, a)).unwrap_or("")).or_insert(n);
                 }
                 let at = stack.len();
@@ -147,7 +177,11 @@ impl Document {
 
     /// Is `el` a `<slot>` element of a shadow tree?
     pub fn is_slot(&self, el: NodeId) -> bool {
-        !self.shadow_of.is_empty() && self.slots().assigned.contains_key(&(el.index() as u32))
+        if self.shadow_of.is_empty() {
+            return false;
+        }
+        let slots = self.slots();
+        slots.special(el) && slots.assigned.contains_key(&(el.index() as u32))
     }
 
     /// The top node of the tree of `n`: the document node, a shadow root, or the root of a detached tree.
@@ -163,6 +197,11 @@ impl Document {
     /// nodes that it takes. Else a slot makes no box and the nodes pass to its parent. `None` for a light child that no slot takes.
     #[inline(never)]
     pub(super) fn shadowed_parent(&self, id: NodeId, p: NodeId, style: bool) -> Option<NodeId> {
+        if self.slots().special(p) { self.special_parent(id, p, style) } else { Some(p) }
+    }
+
+    #[inline(never)]
+    fn special_parent(&self, id: NodeId, p: NodeId, style: bool) -> Option<NodeId> {
         let NodeData::Element { name, .. } = self.nodes[p.index()].data else { return Some(self.shadow_host(p).unwrap_or(p)) };
         if self.shadow_root(p).is_some() {
             let slot = self.assigned_slot(id)?;
@@ -209,6 +248,9 @@ impl Document {
     /// after when the sequence ends.
     fn step(&self, cur: NodeId) -> (Option<NodeId>, Option<NodeId>) {
         let Some(p) = self.parent(cur) else { return (None, None) };
+        if !self.slots().special(p) {
+            return (self.next_sibling(cur), None);
+        }
         if self.shadow_root(p).is_some() {
             return match self.slots().of.get(&(cur.index() as u32)) {
                 Some(&(s, i)) => (self.slots().assigned.get(&(s.index() as u32)).and_then(|l| l.get(i as usize + 1)).copied(), Some(s)),
