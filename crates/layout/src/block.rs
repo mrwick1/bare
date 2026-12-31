@@ -893,7 +893,9 @@ fn absolute(cx: &mut Cx, node: NodeId, stat: Rect, cb: Rect, anchors: &mut crate
         _ => None,
     };
     let marker = cx.marker.take();
-    let done = sized(cx, node, Space { width: cb.w, height: Some(cb.h) }, Some((w, ml, mr)), fill, Pos::default());
+    let space = Space { width: cb.w, height: Some(cb.h) };
+    // It is its own formatting context, as a flex item is: a window layout keeps its result for the next one.
+    let done = if cx.keep.is_some() { cx.lay_kept(node, space, (w, ml, mr), fill, &mut None) } else { sized(cx, node, space, Some((w, ml, mr)), fill, Pos::default()) };
     cx.marker = marker;
     let content = done.height - bp_y;
     let (y, _, mt, _) = axis(cx, cb.h, top, bottom, Some(content), my, bp_y, sy, |_, h| h);
