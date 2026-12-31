@@ -116,6 +116,8 @@ mod selector_eof_tests;
 #[cfg(test)]
 mod hidden_shadow_tests;
 #[cfg(test)]
+mod root_vars_tests;
+#[cfg(test)]
 mod shadow_tests;
 #[cfg(test)]
 mod transform_origin_tests;
