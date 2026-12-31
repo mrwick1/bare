@@ -230,6 +230,8 @@ mod browser_motion_pairs_tests;
 #[cfg(test)]
 mod browser_motion_walk_tests;
 #[cfg(test)]
+mod browser_first_letter_kept_tests;
+#[cfg(test)]
 mod browser_kept_read_tests;
 #[cfg(test)]
 mod browser_frame_damage_tests;

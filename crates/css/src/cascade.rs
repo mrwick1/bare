@@ -3849,6 +3849,9 @@ impl Way {
     }
 }
 
+/// The first letters that `::first-letter` styles, by `NodeId::index` of the text node: the bytes, and the number of the style.
+pub type Letters = HashMap<u32, (u32, u32, u32), BuildHasherDefault<Fnv>>;
+
 /// The styles of a document.
 #[derive(Clone)]
 pub struct Styles {
@@ -3883,7 +3886,7 @@ pub struct Styles {
     /// the nodes are made after the cascade, and the styles may be shared then.
     pseudo_nodes: RefCell<HashMap<u32, u32, BuildHasherDefault<Fnv>>>,
     /// The first letters that `::first-letter` styles, by `NodeId::index` of the text node: the bytes, and the style. `generated::sync` fills it.
-    letters: RefCell<HashMap<u32, (u32, u32, u32), BuildHasherDefault<Fnv>>>,
+    letters: RefCell<Letters>,
 }
 
 /// What `RuleSet::restyle` needs from the cascade that made the styles: the style cache and the indexes of the value lists, so
@@ -4161,6 +4164,18 @@ impl Styles {
     /// The elements with a style for the part `which`.
     pub(crate) fn with_part(&self, which: u8) -> Vec<(u32, u32)> {
         self.generated.iter().filter(|(_, p)| p[which as usize] != NONE).map(|(&el, p)| (el, p[which as usize])).collect()
+    }
+
+    /// The first letters of the last `generated::sync`, for a host that keeps a layout (`letters_since`).
+    pub fn letters(&self) -> Letters {
+        self.letters.borrow().clone()
+    }
+
+    /// The text nodes that got, lost or changed a first letter since `letters` gave `then`: another text can be the first one of an element when a
+    /// node far from it goes, and no change names it.
+    pub fn letters_since(&self, then: &Letters) -> Vec<u32> {
+        let now = self.letters.borrow();
+        now.iter().filter(|(n, l)| then.get(n) != Some(l)).map(|(&n, _)| n).chain(then.keys().filter(|n| !now.contains_key(n)).copied()).collect()
     }
 
     pub(crate) fn set_letters(&self, list: impl IntoIterator<Item = (NodeId, (u32, u32, u32))>) {
