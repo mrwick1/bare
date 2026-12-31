@@ -234,6 +234,8 @@ mod browser_motion_walk_tests;
 #[cfg(test)]
 mod browser_first_letter_kept_tests;
 #[cfg(test)]
+mod browser_element_marks_tests;
+#[cfg(test)]
 mod browser_page_bar_tests;
 #[cfg(test)]
 mod browser_read_layout_again_tests;

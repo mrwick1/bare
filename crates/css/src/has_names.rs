@@ -46,6 +46,8 @@ pub(crate) struct HasNames {
     form: bool,
     /// `:focus-visible`: the ring can come or go alone (`Mark::Ui`).
     ring: bool,
+    /// `:defined` and `:state()`.
+    state: bool,
     /// The union of the values of all the names.
     near: u8,
     /// A compound with no key: each linked or unlinked element matters (and text, for `PARENT`).
@@ -139,10 +141,11 @@ impl HasNames {
                 Simple::Not(args) | Simple::Is(args) => args.iter().for_each(|a| self.names(a)),
                 Simple::Complex(c) => c.args.iter().for_each(|a| self.complex(a, false)),
                 Simple::Has(_) | Simple::Host(_) | Simple::Container(_) => self.all = true,
+                Simple::Defined | Simple::State(_) => self.state = true,
                 // `place` reads those of the place. A tag, the root and the anchor do not change. A user state has roots of its own
-                // (`RuleSet::has_roots`), and a change of `:defined` or `:state()` restyles the whole page.
+                // (`RuleSet::has_roots`).
                 Simple::FirstChild | Simple::LastChild | Simple::OnlyChild | Simple::Nth(_) | Simple::Empty => {}
-                Simple::Tag(_) | Simple::Root | Simple::Scope(_) | Simple::User(_) | Simple::Defined | Simple::State(_) | Simple::Never | Simple::Gen(_) => {}
+                Simple::Tag(_) | Simple::Root | Simple::Scope(_) | Simple::User(_) | Simple::Never | Simple::Gen(_) => {}
             }
         }
     }
@@ -188,8 +191,9 @@ impl HasNames {
             Mark::Unlink { parent, node, .. } => self.reads_link(doc, parent, node, false),
             Mark::Text { node } => doc.parent(node).is_some_and(|p| self.reads_text(doc, p)),
             Mark::Ui { .. } => self.form || self.ring,
-            // No selector in an argument reads a picture or the size of a container.
-            Mark::Image { .. } | Mark::Animated { .. } | Mark::Pixels { .. } | Mark::Container { .. } => false,
+            Mark::State { .. } => self.state,
+            // No selector in an argument reads a picture, the size of a container or a shadow tree.
+            Mark::Shadow { .. } | Mark::Image { .. } | Mark::Animated { .. } | Mark::Pixels { .. } | Mark::Container { .. } => false,
             Mark::Attr { el, name, old } => {
                 let (old, new) = (old.map(|s| doc.text(s)), doc.attr(el, name));
                 if old == new {

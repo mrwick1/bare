@@ -622,6 +622,11 @@ pub enum Mark {
     Pixels { el: NodeId },
     /// The size of the container `el` moved, or it became one or is none now (`set_containers`).
     Container { el: NodeId },
+    /// The custom element state of `el` (`set_custom_state`) or its `:state()` names (`set_states`) changed: selectors read them, and paint reads
+    /// the one of a modal dialog.
+    State { el: NodeId },
+    /// `host` got a shadow root (`attach_shadow`): its light children are not rendered now.
+    Shadow { host: NodeId },
 }
 
 /// A box with a `container-type`, as `@container` and the units `cqw`, `cqh` see it.
@@ -1541,7 +1546,7 @@ impl Document {
         // `:defined` may match another element now.
         self.revision += u64::from(old != state);
         if old != state {
-            self.mark_full();
+            self.mark(Mark::State { el });
         }
     }
 
@@ -1570,7 +1575,7 @@ impl Document {
             self.states.insert(el.index() as u32, states);
         }
         self.revision += 1;
-        self.mark_full();
+        self.mark(Mark::State { el });
     }
 
     /// Set the form state of `el` that the host keeps outside the tree (`UI_*` bits; 0 clears it). Selectors read it for `:checked`,
@@ -1806,7 +1811,7 @@ impl Document {
     }
 
     /// The changes since the last call of `reader`, oldest first. `None` when the reader is off, or when a change happened that
-    /// the log does not describe (a custom element state, a shadow root, the parser cut, `touch`), or more than `MAX_MARKS`
+    /// the log does not describe (the parser cut, `touch`), or more than `MAX_MARKS`
     /// changes: then the host must update all of its view, and call `track_damage` again.
     pub fn take_damage(&mut self, reader: usize) -> Option<Vec<Mark>> {
         let d = self.watcher.as_mut()?.damage.as_mut()?;
@@ -2105,7 +2110,7 @@ impl Document {
         // The flat tree changed: the light children of the host are not rendered now.
         self.revision += 1;
         self.sheets_moved();
-        self.mark_full();
+        self.mark(Mark::Shadow { host });
         root
     }
 
@@ -2447,10 +2452,10 @@ impl Document {
     }
 
     /// Can `node` (with its subtree) change `sheet_nodes` when it joins or leaves the tree? A `link`, `style` or `base` can, and so can a node
-    /// that has children. A node with no children that is none of the three cannot. A list that is not made (no read yet) has nothing to drop, so a page that never reads it pays one test.
+    /// that has children or a shadow tree. A node with none of these that is none of the three cannot. A list that is not made (no read yet) has nothing to drop, so a page that never reads it pays one test.
     fn may_hold_sheet(&mut self, node: NodeId) -> bool {
         let n = &self.nodes[node.index()];
-        self.sheet_list.get_mut().is_some() && (n.first_child.is_some() || matches!(n.data, NodeData::Element { name, .. } if self.is_sheet_name(name)))
+        self.sheet_list.get_mut().is_some() && (n.first_child.is_some() || matches!(n.data, NodeData::Element { name, .. } if self.is_sheet_name(name)) || self.shadow_of.contains_key(&(node.index() as u32)))
     }
 
     /// The list of `sheet_nodes` is out of date.
@@ -3301,6 +3306,22 @@ mod tests {
     fn text_of(doc: &Document, id: NodeId) -> &str {
         let NodeData::Text(span) = doc.data(id) else { panic!("not text") };
         doc.text(*span)
+    }
+
+    /// A host with no light child joins and leaves the tree: the sheet in its shadow tree counts.
+    #[test]
+    fn the_sheet_list_has_the_sheet_of_a_host_with_no_light_child() {
+        let mut doc = Document::new();
+        let (top, host) = (doc.create_element("div"), doc.create_element("div"));
+        doc.move_to(top, doc.root(), None);
+        let root = doc.attach_shadow(host, true);
+        let style = doc.create_element("style");
+        doc.move_to(style, root, None);
+        assert_eq!(doc.sheet_nodes().len(), 0);
+        doc.move_to(host, top, None);
+        assert_eq!(doc.sheet_nodes().len(), 1);
+        doc.detach(host);
+        assert_eq!(doc.sheet_nodes().len(), 0);
     }
 
     /// `sheet_nodes` checks itself against a walk at each read (in tests). This makes random trees with `link`, `style`, `base`, `template`, SVG,
