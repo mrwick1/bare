@@ -204,7 +204,7 @@ impl HasNames {
                     || name == Atom::CLASS && !self.class.is_empty() && changed_classes(was, is).filter_map(|c| doc.class_lookup(c)).any(|c| self.class.contains_key(&c))
                     || name == Atom::ID && (self.id.contains_key(was) || self.id.contains_key(is))
                     || self.href.is_some() && doc.atom_str(name) == "href"
-                    || self.form && form_reach(doc, el, doc.atom_str(name)) != Some(Scope::None)
+                    || self.form && form_reach(doc, el, doc.atom_str(name)) != Scope::None
             }
         }
     }
