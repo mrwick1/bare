@@ -644,14 +644,13 @@ fn item(cx: &mut Cx, container: NodeId, node: NodeId, last: Option<NodeId>, spac
         let tall = space.height.filter(|_| stretch).map(|h| (h - it.margin(2) - it.margin(3) - bpy).max(0.0));
         measured = block::picture_basis(cx, node, tall, (Some(space.width), space.height), block::Through::Own).map(|(w, _)| (w, w));
     }
-    let known = least.is_some() || tree.scrolls(node);
     let mut measure = |cx: &mut Cx| *measured.get_or_insert_with(|| intrinsic::sizes(cx, node));
     let basis = match style.get(P::FlexBasis) {
         Value::Keyword(K::Content) => None,
         Value::Keyword(K::Auto) => size,
         v => resolve(cx, v, main_base).map(content).or(size),
     };
-    it.unmeasured = row && !wrap && known && !it.picture && basis.is_none() && it.grow >= 1.0 && it.shrink >= 1.0;
+    it.unmeasured = it.grow >= 1.0 && it.shrink >= 1.0 && row && !wrap && !it.picture && basis.is_none() && (least.is_some() || tree.scrolls(node));
     it.base = if it.unmeasured { 0.0 } else { basis.unwrap_or_else(|| measure(cx).1) };
     it.min = match least {
         Some(v) => content(v),

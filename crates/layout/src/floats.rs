@@ -109,7 +109,12 @@ impl Floats {
     }
 
     /// Are all floats above `y`? Then a box from `y` down is laid out as with no float.
+    #[inline]
     pub fn past(&self, y: f32) -> bool {
+        self.steps.is_empty() || self.past_all(y)
+    }
+
+    fn past_all(&self, y: f32) -> bool {
         let past = self.bottom().is_none_or(|b| b <= y);
         if !past {
             self.met.set(self.met.get().wrapping_add(1));
