@@ -16,6 +16,7 @@ use crate::values::{Keyword, Property, Value};
 /// `styles` gives the style of each node.
 pub fn sync(doc: &mut Document, styles: &Styles) {
     if !doc.has_pseudo() && !styles.has_generated() {
+        styles.set_letters([]);
         return;
     }
     let mut pairs = styles.generated_pairs();
@@ -70,8 +71,9 @@ pub fn reads_attrs(styles: &Styles) -> bool {
     styles.texts() & ATTRS != 0
 }
 
-/// Can a text get or lose its `::first-letter` when nothing at its element changed?
-pub fn reads_far(styles: &Styles) -> bool {
+/// Does any element have a `::first-letter`? Then a text can get or lose it when nothing at the text changed. After `sync`, `Styles::letters_since`
+/// has these texts.
+pub fn has_letters(styles: &Styles) -> bool {
     !styles.with_part(LETTER).is_empty()
 }
 

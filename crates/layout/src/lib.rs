@@ -270,7 +270,7 @@ fn layout_with<'a>(doc: &'a Document, styles: &'a Styles, viewport: (f32, f32), 
         }
         cx.out[done.fragment].end = cx.out.len() as u32;
     }
-    let kept = cx.keep.take().map(|k| k.finish(&cx.out, &cx.rel, &cx.bars, &cx.lines, height, doc.pseudo_texts()));
+    let kept = cx.keep.take().map(|k| k.finish(&cx.out, &cx.rel, &cx.bars, &cx.lines, height, doc.pseudo_texts(), styles.letters()));
     if cx.statics > 0 {
         fragment::drop_statics(&mut cx.out);
     }

@@ -5,13 +5,13 @@ use crate::browser_layout_damage_tests::{BODY, CSS, KINDS, LIB, bitmap, edit, fr
 use crate::page::Page;
 
 /// How many fragments the last layout copied from the one before it. `None`: it kept nothing.
-fn reused(p: &mut Page) -> Option<usize> {
+pub(crate) fn reused(p: &mut Page) -> Option<usize> {
     let b = p.browser().unwrap();
     let shared = b.dom.geometry.shared.borrow();
     shared.as_ref()?.lay.layout.kept.as_ref().map(|k| k.reused())
 }
 
-fn rows(n: usize, css: &str) -> Page {
+pub(crate) fn rows(n: usize, css: &str) -> Page {
     let list: String = (0..n).map(|i| format!("<div class=r id=r{i}>row {i} <span>text</span></div>")).collect();
     page(&format!("<!doctype html><style>body {{ margin: 0 }} {css}</style><div id=u>{list}</div>"))
 }
@@ -19,7 +19,7 @@ fn rows(n: usize, css: &str) -> Page {
 const READ: &str = "[].map.call(document.querySelectorAll('*'), function (e) { var r = e.getBoundingClientRect(); return [e.id, r.x, r.y, r.width, r.height].join() }).join(' ')";
 
 /// Make the edits one by one, with a read after each. Each read must be what a new layout of the same page gives.
-fn steps(mut make: impl FnMut() -> Page, edits: &[&str]) -> Page {
+pub(crate) fn steps(mut make: impl FnMut() -> Page, edits: &[&str]) -> Page {
     let (mut kept, mut twin) = (make(), make());
     js(&mut kept, READ);
     for e in edits {

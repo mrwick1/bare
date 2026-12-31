@@ -497,8 +497,8 @@ impl<E: Eng> Dom<E> {
                 self.layout_moved(it, styles, Rc::try_unwrap(lay).ok().and_then(|mut l| l.layout.take_kept()))?
             }
             // The styles changed in place since the last layout. A page that does that does it again, so this layout keeps its results, and it uses
-            // the ones of the last layout, if that kept any and nothing far from a change reads it.
-            Some((log, lay)) if !self.reads_far(styles) => {
+            // the ones of the last layout, if that kept any.
+            Some((log, lay)) => {
                 let mut kept = Rc::try_unwrap(lay).ok().and_then(|mut l| l.layout.take_kept());
                 let mut moved = log.moved;
                 if let Some(k) = &kept {
@@ -526,21 +526,16 @@ impl<E: Eng> Dom<E> {
     }
 
     /// Add the elements that have a `::before` or `::after` with another text than in the layout that made `kept` to `moved`. A counter or a quote counts the boxes
-    /// before it, and `attr()` reads an attribute, so no change names these boxes.
+    /// before it, and `attr()` reads an attribute, so no change names these boxes. The same for the texts with another `::first-letter`.
     pub(crate) fn moved_texts(&self, styles: &Styles, kept: &Kept, moved: &mut Vec<NodeId>) {
-        if bare_css::generated::reads_text(styles)
+        if (bare_css::generated::reads_text(styles) || bare_css::generated::has_letters(styles) || !kept.letters().is_empty())
             && let Ok(mut doc) = self.doc.try_borrow_mut()
         {
             bare_css::generated::sync(&mut doc, styles);
             self.geometry.synced.set(true);
             moved.extend(doc.pseudo_since(kept.texts()));
+            moved.extend(styles.letters_since(kept.letters()).into_iter().filter_map(|n| doc.node_at(n as usize)));
         }
-    }
-
-    /// Can a change move a box that is not above or in the changed one? `::first-letter` and `::first-line` go to another block when the first
-    /// one leaves.
-    fn reads_far(&self, styles: &Styles) -> bool {
-        bare_css::generated::reads_far(styles) || self.font_rules().is_none_or(|r| r.has_first_line())
     }
 
     /// The page as scrolling sees it now: runs the cascade and the layout, then `f`. `f` may change the offsets: the changes are
