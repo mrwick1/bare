@@ -102,6 +102,8 @@ pub(crate) struct Sheets {
     fed_tasks: usize,
     /// What a finished pass saw: the stamp that `still` compares. A task that leaves it as it is does not start another pass.
     fed_stamp: Option<(Stamp, String)>,
+    /// The same for a pass that ended with downloads on their way (live), and their keys in `Net::waits`.
+    held: Option<(Stamp, String, Vec<String>)>,
     /// `(link, url)` pairs that got their `load` or `error`.
     notified: HashSet<(NodeId, String)>,
 }
@@ -171,6 +173,19 @@ impl<E: Eng> Run<'_, E> {
         *was == self.stamp(&s) && self.b.document_url().as_ref() == Some(url)
     }
 
+    /// Would a pass find what the last one found, and wait for the same downloads? None of them has ended, so it would only read every sheet again:
+    /// a page that waits for a sheet turns many times.
+    fn held(&mut self) -> bool {
+        let mut s = self.dom.scripts.sheets.borrow_mut();
+        let Some((was, url, keys)) = &s.held else { return false };
+        if keys.iter().any(|k| self.net.started.get(k).is_none_or(|t| t.done())) || *was != self.stamp(&s) || self.b.document_url().as_ref() != Some(url) {
+            return false;
+        }
+        self.net.waits.clone_from(keys);
+        s.fed_tasks = self.res.tasks;
+        true
+    }
+
     fn stamp(&self, s: &Sheets) -> Stamp {
         let vp = self.dom.plat.s.borrow().viewport;
         let doc = self.dom.doc.borrow();
@@ -186,6 +201,9 @@ impl<E: Eng> Run<'_, E> {
     /// One pass: supply every active sheet that the document needs. See the module comment.
     pub(super) fn feed_styles(&mut self) -> Flow {
         self.budget()?;
+        if self.held() {
+            return Ok(());
+        }
         let doc_url = self.b.document_url();
         let page = doc_url.as_deref().and_then(|u| crate::browser_doc_url::doc_url(u).ok());
         let Some(page) = page else { return Ok(()) };
@@ -196,7 +214,7 @@ impl<E: Eng> Run<'_, E> {
             let mut s = self.dom.scripts.sheets.borrow_mut();
             s.stats.feeds += 1;
             s.fed_tasks = self.res.tasks;
-            s.fed_stamp = None;
+            (s.fed_stamp, s.held) = (None, None);
             let now = base.to_string();
             if s.base.as_deref() != Some(&now) {
                 // A key whose text now means another URL must be fetched again (from the cache, if the URL is known).
@@ -234,6 +252,8 @@ impl<E: Eng> Run<'_, E> {
             }
             // Live: the sheets that are left are on their way. A later turn supplies them.
             if self.net.waits.len() != waits && self.dom.scripts.sheets.borrow().stats.supplied == supplied {
+                let mut s = self.dom.scripts.sheets.borrow_mut();
+                s.held = doc_url.map(|u| (self.stamp(&s), u, self.net.waits.clone()));
                 return Ok(());
             }
         }

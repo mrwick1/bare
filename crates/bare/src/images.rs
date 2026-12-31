@@ -442,8 +442,10 @@ impl Page {
         // The styles of the frame say which CSS pictures the page needs. Make the frame when there is none, and when no picture is on its way
         // (a capture needs it anyway): not at each arrival, that would lay the page out again for each picture. A font that is on its way changes
         // the layout too, and the capture waits for it.
-        if self.images_level() > 0 && (self.frame.is_none() || !self.images.pending() && !self.fonts_pending()) {
+        if self.images_level() > 0 && (self.frame.is_none() && !self.fonts_hold() || !self.images.pending() && !self.fonts_pending()) {
+            self.fonts.hold = true;
             self.frame_now();
+            self.fonts.hold = false;
         }
         // Look now: a loaded page with no picture needs no tick to say so.
         if self.images_step().0 {
@@ -528,7 +530,10 @@ impl Page {
         // A new lazy element is not in the frame: it waits for the next one.
         self.stale |= self.images.lazy_new;
         self.lazy_step(None);
-        self.css_scan();
+        if let Some(f) = &self.frame {
+            let styles = f.styles.clone();
+            self.css_scan(&styles);
+        }
         // The document URL, for the `Referer` of each picture.
         let doc = self.source.browser().and_then(|b| b.document_url());
         while self.images.jobs.len() + self.images.css_jobs.len() < INFLIGHT {
@@ -712,18 +717,17 @@ impl Page {
         self.images.pending()
     }
 
-    /// Ask for the CSS pictures that the styles of the frame use and that were not asked for yet. The unique styles are read when the
+    /// Ask for the CSS pictures that `styles` (of the frame) use and that were not asked for yet. The unique styles are read when the
     /// styles of the frame are new, so a page with no such picture pays one pass over a few hundred styles for each new frame.
-    fn css_scan(&mut self) {
-        let Some(f) = &self.frame else { return };
-        let read = (std::rc::Rc::as_ptr(&f.styles) as usize, f.styles.unique(), self.epoch);
+    pub(crate) fn css_scan(&mut self, styles: &bare_css::cascade::Styles) {
+        let read = (std::ptr::from_ref(styles) as usize, styles.unique(), self.epoch);
         if self.images.css_read == read {
             return;
         }
         self.images.css_read = read;
         let mut ids = Vec::new();
         let mut list = Vec::new();
-        for style in f.styles.each().filter(|s| s.has(bare_css::rare::groups::BOX | bare_css::rare::groups::LIST)) {
+        for style in styles.each().filter(|s| s.has(bare_css::rare::groups::BOX | bare_css::rare::groups::LIST)) {
             let set = style.pictures();
             use bare_css::values::{Property as P, Value};
             for (p, v) in set.iter() {
@@ -731,7 +735,7 @@ impl Page {
                     Value::Number(x) if matches!(p, P::BackgroundImage | P::MaskImage) => ids.push(x as u32),
                     // Several layers, or the picture of a border or of a list marker.
                     Value::Grid(g) if matches!(p, P::BackgroundImage | P::MaskImage | P::BorderImageSource | P::ListStyleImage) => {
-                        if let bare_css::grid::Grid::Rare(r) = f.styles.grid(g) {
+                        if let bare_css::grid::Grid::Rare(r) = styles.grid(g) {
                             let from = ids.len();
                             ids.extend(r.0.iter().filter_map(|a| if let bare_css::rare::Atom::Url(x) = a { Some(*x) } else { None }));
                             if p == P::ListStyleImage {

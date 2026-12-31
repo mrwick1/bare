@@ -1094,6 +1094,9 @@ impl Page {
             self.fonts_moved();
             (self.stale, user_only) = (false, false);
         }
+        if self.fonts.hold && self.frame.is_none() && let Some(Ok(new)) = &styles && self.fonts_first(new) {
+            return;
+        }
         let change = match (&styles, &self.frame) {
             (Some(Ok(new)), Some(f)) if user_only => f.styles.change(new),
             _ => Change::Layout,
