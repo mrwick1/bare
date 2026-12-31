@@ -324,6 +324,12 @@ impl Realm {
         View::of(o).is_some_and(View::immutable)
     }
 
+    /// Is the native `id` the getter of `length`?
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn is_typed_length(&self, id: usize) -> bool {
+        std::ptr::fn_addr_eq(self.natives[id].f, length as crate::builtins::NativeFn)
+    }
+
     pub(crate) fn typed_len(&self, o: Obj) -> usize {
         View::of(o).and_then(|v| v.len(self)).unwrap_or(0)
     }

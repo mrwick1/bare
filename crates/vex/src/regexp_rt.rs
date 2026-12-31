@@ -25,7 +25,7 @@ use crate::interp::STOP;
 use crate::interp_rt::{ErrKind, Key, Put, R, Realm};
 use crate::object::{K_REGEXP, Obj};
 use crate::regexp::{self, CompileError, ExecError, FLAG_LETTERS, Flags, Scratch};
-use crate::shapes::{A_W, ShapeId};
+use crate::shapes::{A_W, Map, ShapeId};
 use crate::string::{Chars, Str};
 use crate::value::Value;
 
@@ -34,6 +34,7 @@ pub(crate) mod protocol;
 
 /// How many verified patterns the cache keeps.
 const CACHE: usize = 32;
+const LITERALS: usize = 512;
 
 struct CachedPattern {
     src: Str,
@@ -67,6 +68,8 @@ pub struct Rx {
     nspans: usize,
     /// Ordered by last use, newest last.
     cache: Vec<CachedPattern>,
+    /// The pattern and the program of the literals, by the cell of the pattern (an atom does not move) and the flags. At `LITERALS` it starts again.
+    literals: Map<(usize, u8), (Str, Value)>,
 }
 
 /// The flag getters, in the order of the bits of `Flags::bits`.
@@ -82,6 +85,20 @@ const INDEX: usize = 4;
 const INPUT: usize = 5;
 const GROUPS: usize = 6;
 
+/// The bits of valid flags (`Flags::bits`); `None` for others.
+fn flag_bits(flags: Str) -> Option<u8> {
+    let Some(Chars::One(letters)) = flags.chars() else { return None };
+    let mut bits = 0u8;
+    for c in letters {
+        let bit = 1 << FLAG_LETTERS.iter().position(|l| l == c)?;
+        if bits & bit != 0 {
+            return None;
+        }
+        bits |= bit;
+    }
+    (bits & 0x60 != 0x60).then_some(bits)
+}
+
 impl Rx {
     pub(crate) fn mark(&self, m: &mut Marker) {
         m.value(self.proto.value());
@@ -90,6 +107,10 @@ impl Rx {
         self.cache.iter().for_each(|c| {
             m.value(c.src.value());
             m.value(c.program);
+        });
+        self.literals.values().for_each(|(src, program)| {
+            m.value(src.value());
+            m.value(*program);
         });
     }
 
@@ -107,6 +128,7 @@ impl Rx {
             c.src.fix(m);
             c.program.fix(m);
         }
+        self.literals.values_mut().for_each(|(_, program)| program.fix(m));
     }
 
     fn cached(&self, src: Str, bits: u8) -> Option<usize> {
@@ -191,7 +213,7 @@ impl Realm {
         }
         self.rx = Some(Box::new(Rx {
             proto, shape, proto_shape, ctor, ctor_shape, species_slot, species, exec, flags_getters, methods, iterator_shape: None,
-            keys: ks, scratch: Scratch::new(), out: Vec::new(), nspans: 0, cache: Vec::new(),
+            keys: ks, scratch: Scratch::new(), out: Vec::new(), nspans: 0, cache: Vec::new(), literals: Map::default(),
         }));
     }
 
@@ -281,19 +303,40 @@ impl Realm {
                 s
             }
         };
+        Ok(self.regexp_object(shape, src, bits, program))
+    }
+
+    fn regexp_object(&mut self, shape: ShapeId, src: Str, bits: u8, program: Value) -> Value {
         let o = Obj::new(&mut self.heap, &self.shapes, shape).expect("memory");
         o.set_kind(K_REGEXP);
         o.set_slot(&self.shapes, SRC as u32, src.value());
         o.set_slot(&self.shapes, FL as u32, Value::int(bits as i32));
         o.set_slot(&self.shapes, PROG as u32, program);
         o.set_slot(&self.shapes, LAST as u32, Value::int(0));
-        Ok(o.value())
+        o.value()
     }
 
     /// The object of `Op::NewRegExp`: `src` and `flags` are atoms.
+    #[inline(never)]
     pub(crate) fn regexp_literal(&mut self, src: Str, flags: Str) -> R<Value> {
+        let key = flag_bits(flags).map(|bits| (src.value().bits() as usize, bits));
+        if let Some(rx) = &self.rx
+            && let Some(key) = key
+            && let Some(&(src, program)) = rx.literals.get(&key)
+        {
+            return Ok(self.regexp_object(rx.shape, src, key.1, program));
+        }
         let f = self.text(flags);
-        self.new_regexp(None, src, &f)
+        let v = self.new_regexp(None, src, &f)?;
+        if let Some(key) = key.filter(|_| src.is_atom()) {
+            let program = Realm::obj(v).expect("a new object").slot(&self.shapes, PROG as u32);
+            let rx = self.rx();
+            if rx.literals.len() == LITERALS {
+                rx.literals.clear();
+            }
+            rx.literals.insert(key, (src, program));
+        }
+        Ok(v)
     }
 
     fn regexp_error(&mut self, e: &CompileError, src: Str) -> Value {

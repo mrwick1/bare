@@ -1,5 +1,7 @@
 # Design: minimal browser chrome (M2)
 
+Replaced by [design-no-bars.md](design-no-bars.md) on 2026-12-30. The band is gone.
+
 Tracker: [daily-browser.md](daily-browser.md), M2.
 
 ## Problem

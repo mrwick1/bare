@@ -44,8 +44,8 @@ pub(crate) struct Machine {
 /// 13 000 levels and at most `STACK_BUDGET` of memory (pages are touched only when used).
 const RED_ZONE: usize = 512 << 10;
 const GROW_BY: usize = 4 << 20;
-/// A debug build has frames of about 150 KB per level (release: 5 to 7 KB), so its budget is bigger to keep the same depth.
-const STACK_BUDGET: usize = if cfg!(debug_assertions) { 384 << 20 } else { 64 << 20 };
+/// A debug build has frames of more than 200 KB per level (release: 5 to 7 KB), so its budget is bigger to keep the same depth.
+const STACK_BUDGET: usize = if cfg!(debug_assertions) { 640 << 20 } else { 64 << 20 };
 /// The first levels run on the stack of the thread, as before.
 const FREE_LEVELS: u32 = 4;
 

@@ -469,6 +469,7 @@ ops! {
     ForInNext AsBxX "w j R" "`a` = the next enumerable key of the for-in record in the 3 registers from `x`, or jump at the end.",
     AddKey Abc "w r r" "As `Add` for a computed member key. Short string and integer concatenations can return an atom.",
     ForEachStep AbcX "W r r j" "Read index `c` of `b`. Write (value, index, receiver) from `a`. On absence the value is undefined and control jumps.",
+    ArrayPut Abc "r r r" "`CreateDataPropertyOrThrow(a, b, c)` for a fresh object `a` and an integer `b` of 0 or more. Only the prelude emits it (`arrayPut`).",
     InitSuperFields Abc "r" "Initialize the fields of the derived class on the newly bound receiver in `a`.",
     ThrowSuperDelete Abc "" "Throw a ReferenceError on deletion of a super property.",
     YieldResult Abx "r T" "Suspend and pass the iterator result in `a` to the caller.",
@@ -505,7 +506,8 @@ impl Op {
 
     pub(crate) fn emitted_flags(self) -> u8 {
         match self {
-            Op::CreateArgs | Op::CreateRest => CF_ARGS,
+            Op::CreateArgs => CF_ARGS,
+            Op::CreateRest => CF_REST,
             Op::CallSuper | Op::CallSuperSpread | Op::GetSuper | Op::GetSuperElem | Op::GetSuperElemRef | Op::SetSuper | Op::SetSuperElem => CF_LINK,
             _ => 0,
         }
@@ -742,13 +744,15 @@ pub struct Handler {
     pub depth: u16,
 }
 
-/// `Code::flags`: the function reads all its arguments (`CreateArgs`, `CreateRest`), so a call keeps them.
+/// `Code::flags`: the function reads all its arguments (`CreateArgs`), so a call keeps them.
 pub const CF_ARGS: u8 = 1;
 /// `Code::flags`: the function (or a function inside it) uses `super`, so `Closure` gives the new function the home object and the
 /// constructor link of the function that makes it.
 pub const CF_LINK: u8 = 2;
 /// `Code::flags`: the function is a generator, so `Closure` gives the new function the prototype `%GeneratorFunction.prototype%`.
 pub const CF_GEN: u8 = 4;
+/// `Code::flags`: the last parameter is a rest parameter. Without `CF_ARGS` a call makes its array, and `CreateRest` moves it to the register.
+pub const CF_REST: u8 = 8;
 
 /// The code of one function. It holds no pointer to a realm's heap: its atoms are shared atoms, so all realms of a session can use it.
 #[derive(Debug)]

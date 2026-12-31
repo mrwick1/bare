@@ -7,9 +7,11 @@
 //! - A time is kept in microseconds (`1.5s` is 1_500_000). An iteration count is kept in thousandths (`infinite` is `i64::MAX`).
 //! - The initial value of each of the eight properties is `Value::Keyword(None)`: the engine reads it as the initial list
 //!   (`all`, `0s`, `0s`, `ease`; `none`, `0s`, `0s`, `1`).
+//! - A time or a count can be a `calc()`, `min()`, `max()` or `clamp()` of plain values. A calculation out of the range gives the end of the range.
 //! - Not valid, so dropped: a negative duration or iteration count, an unknown unit, a part that appears twice in one item.
 
-use crate::values::{Declared, Property, Side, Value};
+use crate::calc::Calc;
+use crate::values::{Declared, Length, Property, Side, Value};
 
 /// What a motion property holds: one entry for each item of the comma list.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -54,6 +56,32 @@ fn split(s: &str, at: fn(char) -> bool) -> Vec<&str> {
     out
 }
 
+/// The value of a `calc()`, `min()`, `max()` or `clamp()` that holds times and numbers: a time is so many pixels, one for each millisecond.
+fn math(t: &str) -> Option<Calc> {
+    use crate::tokenizer::{Token, tokenize};
+    if !t.ends_with(')') {
+        return None;
+    }
+    let mut tokens: Vec<Token> = tokenize(t).collect();
+    tokens.pop();
+    let Token::Function(name) = tokens.first()? else { return None };
+    let unit = |v: f32, u: &str| match () {
+        _ if u.eq_ignore_ascii_case("ms") => Some(Length::Px(v)),
+        _ if u.eq_ignore_ascii_case("s") => Some(Length::Px(v * 1000.0)),
+        _ => None,
+    };
+    if crate::calc::is_calc(name) { crate::calc::parse(&tokens[1..], unit) } else { crate::calc::parse_fn(name, &tokens[1..], unit) }
+}
+
+/// The time of one item of a list. A calculation below `least` gives `least`; a plain value below it is not good.
+fn time_from(t: &str, least: i64) -> Option<i64> {
+    match math(t) {
+        Some(Calc::Length(ms)) => Some(((f64::from(ms.px()) * 1000.0).round().clamp(-1e15, 1e15) as i64).max(least)),
+        Some(_) => None,
+        None => time(t).filter(|t| *t >= least),
+    }
+}
+
 fn time(t: &str) -> Option<i64> {
     let t = t.to_ascii_lowercase();
     let (n, scale) = match t.strip_suffix("ms") {
@@ -68,7 +96,11 @@ fn count(t: &str) -> Option<i64> {
     if t.eq_ignore_ascii_case("infinite") {
         return Some(INFINITE);
     }
-    let v: f64 = t.parse().ok().filter(|v: &f64| v.is_finite() && *v >= 0.0)?;
+    let v: f64 = match math(t) {
+        Some(Calc::Number(n)) => f64::from(n).max(0.0),
+        Some(_) => return None,
+        None => t.parse().ok().filter(|v: &f64| v.is_finite() && *v >= 0.0)?,
+    };
     Some((v * 1000.0).round().min(1e12) as i64)
 }
 
@@ -138,8 +170,8 @@ pub fn declaration(name: &str, value: &str, important: bool, side: &mut Side, ou
         "animation-name" => items.iter().all(|i| ident(i.trim())).then(|| emit(AnimationName, keep(Motion::Names(items.iter().map(|i| i.trim().to_string()).collect())))),
         "transition-timing-function" => items.iter().all(|i| timing(i.trim())).then(|| emit(TransitionTimingFunction, keep(Motion::Names(items.iter().map(|i| i.trim().to_ascii_lowercase()).collect())))),
         "transition-duration" | "animation-duration" | "transition-delay" | "animation-delay" => {
-            let delay = name.ends_with("delay");
-            let times: Option<Vec<i64>> = items.iter().map(|i| time(i.trim()).filter(|t| delay || *t >= 0)).collect();
+            let least = if name.ends_with("delay") { i64::MIN } else { 0 };
+            let times: Option<Vec<i64>> = items.iter().map(|i| time_from(i.trim(), least)).collect();
             times.map(|t| emit(one[0], keep(Motion::Times(t))))
         }
         "animation-iteration-count" => {
@@ -188,9 +220,9 @@ fn shorthand(items: &[&str], animation: bool) -> Option<Lists> {
         let (mut name, mut dur, mut delay, mut tf, mut cnt) = (None, None, None, None, None);
         let (mut dir, mut fill, mut state) = (None, None, None);
         for p in parts {
-            let dup = if let Some(t) = time(p) {
+            let dup = if let Some(t) = time_from(p, i64::MIN) {
                 if dur.is_none() {
-                    dur = Some(t).filter(|t| *t >= 0);
+                    dur = time_from(p, 0);
                     dur.is_none()
                 } else {
                     delay.replace(t).is_some()

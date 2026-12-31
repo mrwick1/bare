@@ -31,6 +31,11 @@ pub fn set_prefers_dark(dark: bool) {
     DARK.store(dark, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The colour scheme of the desktop, as `set_prefers_dark` set it.
+pub fn prefers_dark() -> bool {
+    DARK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The media features that an embedder can set for the pages of one thread (`Browser::set_emulation`). The default is the
 /// desktop: a mouse, hover, no motion preference, one device pixel for each CSS pixel, and the scheme of `set_prefers_dark`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -72,7 +77,7 @@ pub fn prefs() -> Prefs {
 
 /// The colour scheme that `prefers-color-scheme` matches: `"dark"` or `"light"`.
 pub fn color_scheme() -> &'static str {
-    if prefs().dark.unwrap_or_else(|| DARK.load(std::sync::atomic::Ordering::Relaxed)) { "dark" } else { "light" }
+    if prefs().dark.unwrap_or_else(prefers_dark) { "dark" } else { "light" }
 }
 
 /// Does this `@media` prelude match a window of `viewport` pixels? An empty prelude matches.

@@ -8,9 +8,10 @@
 //! `--run` loads the page and runs its classic scripts, its timers and `fetch` calls (see `browser_loader.rs`), then prints a short
 //! sanitized status. It prints no source, headers, bodies or query strings.
 //! `--paint=out.png page.html` paints a local file into a PNG of the window size, with no network (see `paint_file`).
-//! `--window page.html` opens a Wayland window that shows the painted page (see `show_window`). `--window http://...` opens an
+//! `--window page.html` opens a window (Wayland, or Cocoa on a Mac) that shows the painted page (see `show_window`). `--window http://...` opens an
 //! interactive one: scripts run, and the pointer and the keyboard work (see `page.rs`).
-//! The interactive window shows tabs, back, forward, reload and an address bar above the page; `--no-chrome` hides them.
+//! The page has the whole window. The top edge, a box and a strip of the pages come over it when asked for (`shell.rs`); `--no-chrome`: no edge and
+//! no strip.
 //! `--window` with no URL opens the tabs of the last window of the profile; with a URL, the URL opens after them in a new tab.
 //! `--width=900` sets the width of the window (1280 if not given).
 //! `--profile NAME` (or a path): the interactive window keeps its cookies and `localStorage` in that profile (`profile.rs`). The
@@ -394,8 +395,9 @@ fn show_interactive(url: Option<&str>, viewport: (f32, f32), profile: Option<&st
         Ok(note) => eprintln!("bare: {note}"),
         Err(e) => eprintln!("bare: {e}; the window runs without a sandbox"),
     }
-    let stack = if cfg!(debug_assertions) { 64 << 20 } else { 8 << 20 };
-    let worker = std::thread::Builder::new().stack_size(stack).spawn(move || {
+    #[cfg(not(target_os = "linux"))]
+    eprintln!("bare: this system has no sandbox yet; the window runs without one");
+    let run = move || {
         let size = (viewport.0 as u32, viewport.1 as u32);
         // The tabs of the last window: a URL opens after them, as a new tab; with no URL the last current tab shows again.
         let mut tabs = profile.as_ref().and_then(|p| p.load_tabs()).unwrap_or_default();
@@ -421,7 +423,7 @@ fn show_interactive(url: Option<&str>, viewport: (f32, f32), profile: Option<&st
         if url == "about:blank" {
             shell.ask_address();
         }
-        // `--no-chrome`: the keyboard-only window, with no band of tabs and tools.
+        // `--no-chrome`: the keyboard-only window, with no edge and no strip.
         shell.set_chrome(!std::env::args().any(|a| a == "--no-chrome"));
         let config = bare_window::Config { title: format!("bare: {url}"), app_id: "bare".into(), size };
         let opened = bare_window::Window::open(&config).inspect(|w| {
@@ -440,7 +442,13 @@ fn show_interactive(url: Option<&str>, viewport: (f32, f32), profile: Option<&st
                 1
             }
         }
-    });
+    };
+    // AppKit wants the main thread. Its stack has 8 MiB, which is enough for a release build only.
+    if cfg!(target_os = "macos") {
+        return run();
+    }
+    let stack = if cfg!(debug_assertions) { 64 << 20 } else { 8 << 20 };
+    let worker = std::thread::Builder::new().stack_size(stack).spawn(run);
     worker.map_or(1, |w| w.join().unwrap_or(1))
 }
 

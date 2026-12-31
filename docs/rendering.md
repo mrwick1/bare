@@ -43,4 +43,4 @@ It draws backgrounds, borders, background and mask images, inline SVG (paths, sh
 
 ## Window
 
-`window` shows the pixel buffer in a Wayland window with shared memory (`wl_shm`), with no copy of the picture. It asks for a new frame once after each change and at most once for each frame that the compositor shows. Pointer and keyboard input become DOM events through the same path that `bare-drive` uses. An idle window uses no CPU. Other platforms plug in behind the same small `App` interface.
+`window` shows the pixel buffer in a Wayland window with shared memory (`wl_shm`), with no copy of the picture. It asks for a new frame once after each change and at most once for each frame that the compositor shows. Pointer and keyboard input become DOM events through the same path that `bare-drive` uses. An idle window uses no CPU. On a Mac with Apple silicon the window is a Cocoa one, and the pixels are in an `IOSurface`, also with no copy. Other platforms plug in behind the same small `App` interface.

@@ -261,9 +261,10 @@ struct Idbs {
     disk: Option<Arc<crate::browser_idb::log::Disk>>,
 }
 
-/// The `indexedDB` stores of a session, sent to a worker thread (`WebStorage::idb_share`).
+/// The `indexedDB` stores, the caches and the permissions of a session, sent to a worker thread (`WebStorage::idb_share`).
 pub(crate) struct IdbShare {
     idb: Arc<Mutex<Idbs>>,
+    perms: Arc<Mutex<Perms>>,
     caches: Arc<Mutex<crate::cache_store::Caches>>,
     lim: StorageLimits,
 }
@@ -271,7 +272,7 @@ pub(crate) struct IdbShare {
 impl IdbShare {
     /// The storage of a worker thread: the `indexedDB` stores of the session, and its own empty `localStorage` and cookie jar.
     pub(crate) fn storage(self) -> WebStorage {
-        WebStorage { idb: self.idb, caches: self.caches, ..WebStorage::new(self.lim) }
+        WebStorage { idb: self.idb, perms: self.perms, caches: self.caches, ..WebStorage::new(self.lim) }
     }
 }
 
@@ -356,7 +357,7 @@ impl WebStorage {
 
     /// The `indexedDB` stores of this session, for a worker on another thread (`WebStorage` is not `Send`).
     pub(crate) fn idb_share(&self) -> IdbShare {
-        IdbShare { idb: self.idb.clone(), caches: self.caches.clone(), lim: self.lim }
+        IdbShare { idb: self.idb.clone(), perms: self.perms.clone(), caches: self.caches.clone(), lim: self.lim }
     }
 
     /// The `indexedDB` store of `origin`, made when it is new.

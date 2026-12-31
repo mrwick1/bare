@@ -2,6 +2,8 @@
 
 Status: approved by the owner on 2026-11-24. Build W1 in the steps of section 5.
 
+Update 2026-12-30: a dedicated worker of a live page now runs on its own thread (W3), in [progress/2026-12-30-worker-threads-live.md](progress/2026-12-30-worker-threads-live.md). W1 stays for a page that is not live and for the virtual clock.
+
 Base: main `62ad2894`. Measurement: archMachine, 2026-11-24, release `bare-drive`, Teams signed out (`https://teams.microsoft.com/v2/`), 30 s.
 
 This document is step 5 of D1 in [design-gmail-frames.md](design-gmail-frames.md) ("Dedicated worker page on the page thread"). D1 is the chosen model: a child frame or a worker is a separate page with its own heap, on the same thread. Steps 1 to 3 (clone between heaps, ports, child pages for iframes) are built (`browser_child.rs`, `browser_port_hub.rs`). This document gives the worker step in detail.

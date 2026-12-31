@@ -62,6 +62,9 @@ mod data_lit;
 pub mod interp_rt;
 #[allow(unsafe_code)]
 pub mod interp;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[allow(unsafe_code)]
+pub mod jit;
 #[allow(unsafe_code)]
 pub mod api;
 #[allow(unsafe_code)]
@@ -88,11 +91,15 @@ mod loose_eq_tests;
 #[cfg(test)]
 mod top_lex_tests;
 #[cfg(test)]
+mod array_put_tests;
+#[cfg(test)]
 mod elem_write_tests;
 #[cfg(test)]
 mod made_room_tests;
 #[cfg(test)]
 mod index_name_tests;
+#[cfg(test)]
+mod rare_ops_tests;
 mod bi_text;
 #[cfg(test)]
 mod bi_text_ops_tests;

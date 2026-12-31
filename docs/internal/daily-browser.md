@@ -35,7 +35,7 @@ Known limits: the first script of a page reads `devicePixelRatio` 1 when it runs
 
 ## M2 Minimal chrome
 
-Design: [design-chrome.md](design-chrome.md).
+Design: [design-chrome.md](design-chrome.md), replaced by [design-no-bars.md](design-no-bars.md) on 2026-12-30.
 
 Steps:
 

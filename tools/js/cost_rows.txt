@@ -178,6 +178,10 @@ examples/resources_load large 1
 examples/resources_load large 10
 examples/resources_load dups 1
 examples/resources_load dups 10
+examples/animate_load together 1
+examples/animate_load forwards 1
+examples/animate_load one 1
+examples/animate_load style 1
 examples/handler_load 1
 examples/handler_load 10
 examples/scroll_load 1000 300

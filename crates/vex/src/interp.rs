@@ -19,7 +19,7 @@
 //! | `fp-4` | the number of contexts that this function pushed (the handlers need it) |
 //! | `fp-3` | the register of the caller that gets the result, bit 24 for a construct call, bit 25 for `super()` |
 //! | `fp-2` | `new.target` (`undefined` for a plain call) |
-//! | `fp-1` | the arguments object, for a function that reads all its arguments (`Code::flags` `CF_ARGS`), else `undefined` |
+//! | `fp-1` | the arguments object, for a function that reads all its arguments (`Code::flags` `CF_ARGS`); else the array of the rest parameter (`CF_REST`); else `undefined` |
 //!
 //! A call writes the record and copies the arguments to registers `0..nparams` (missing ones are `undefined`; extra ones are dropped,
 //! except that a function with `CF_ARGS` gets all of them as the arguments object, made at the call). It does **not** fill the other
@@ -56,7 +56,7 @@
 //! safe form of each, in `docs/internal/progress.md` (S2.6): (1) and (2) together save 8 to 18% of the instructions of a micro loop, (3) another 6 to 9%.
 use crate::atoms::SharedAtoms;
 use crate::builtins::Outcome;
-use crate::bytecode::{Asm, CF_ARGS, CF_GEN, CF_LINK, Code, ITER_REGS, Ins, Op, STR_EMPTY, STR_SLOT, decode};
+use crate::bytecode::{Asm, CF_ARGS, CF_GEN, CF_LINK, CF_REST, Code, ITER_REGS, Ins, Op, STR_EMPTY, STR_SLOT, decode};
 use crate::codes::Codes;
 use crate::gc::Marker;
 use crate::interp_rt::{ErrKind, Feedback, Got, Key, Put, Realm, put_element};
@@ -186,14 +186,14 @@ impl Mode for Cold {
 /// The ops that the cold function runs: the arms of the cold `match` of `Vm::exec`. The hot `match` has no arm for them but this one.
 macro_rules! cold_ops {
     () => {
-        Op::TypeofGlobal | Op::TypeofName | Op::GetName | Op::SetName | Op::DeleteGlobal | Op::Delete | Op::Exp | Op::DeclGlobal |
+        Op::TypeofName | Op::GetName | Op::SetName | Op::DeleteGlobal | Op::Delete | Op::Exp | Op::DeclGlobal |
         Op::DeclEval | Op::InitEval | Op::InitEvalScope | Op::ScopeGet | Op::ScopeSet | Op::ScopeObject | Op::FindScope | Op::EvalCall |
-        Op::CheckLex | Op::DeclLex | Op::DeclLexC | Op::CreateRest | Op::Lazy | Op::NewDataLit | Op::NewRegExp | Op::LoadBigInt | Op::GetTemplate |
+        Op::CheckLex | Op::DeclLex | Op::DeclLexC | Op::Lazy | Op::NewDataLit | Op::LoadBigInt | Op::GetTemplate |
         Op::ArraySpread | Op::ArrayHole | Op::CallSpread | Op::NewSpread | Op::CopyProps | Op::ObjRest | Op::SetProto |
         Op::DefAccessor | Op::DefAccessorElem | Op::DefMethod | Op::DefMethodElem | Op::SetHome | Op::MakeClass | Op::MakeDerived |
-        Op::SetFnName | Op::DefaultCtor | Op::SetFields | Op::NewPrivateName | Op::GetPrivate | Op::SetPrivate | Op::HasPrivate |
+        Op::SetFnName | Op::DefaultCtor | Op::SetFields | Op::NewPrivateName | Op::HasPrivate |
         Op::DefPrivate | Op::DefPrivateMethod | Op::DefPrivateAccessor | Op::GetSuper | Op::GetSuperElem | Op::GetSuperElemRef | Op::SetSuper |
-        Op::SetSuperElem | Op::InitSuperFields | Op::ThrowSuperDelete | Op::CallSuper | Op::CallSuperSpread | Op::RetDerived | Op::GenInit | Op::Yield | Op::YieldResult | Op::RetGen | Op::IterOpen | Op::IterClose | Op::ForInNext | Op::YieldStarStep | Op::YieldOpen | Op::AsyncInit | Op::Await | Op::RetAsync |
+        Op::SetSuperElem | Op::InitSuperFields | Op::ThrowSuperDelete | Op::CallSuper | Op::CallSuperSpread | Op::RetDerived | Op::GenInit | Op::Yield | Op::YieldResult | Op::RetGen | Op::IterOpen | Op::IterClose | Op::YieldStarStep | Op::YieldOpen | Op::AsyncInit | Op::Await | Op::RetAsync |
         Op::AIterOpen | Op::AIterNext | Op::AIterUnpack | Op::AYsUnpack | Op::AIterClose | Op::AIterCloseT | Op::AIterCheck | Op::AYsCall |
         Op::ThrowConst
     };
@@ -358,7 +358,7 @@ impl Realm {
         }
         if kept {
             // The stub had the parameter registers of the code: the frame has the arguments already.
-            if ncode.nparams as usize != np || ncode.flags & CF_ARGS != 0 {
+            if ncode.nparams as usize != np || ncode.flags & (CF_ARGS | CF_REST) != 0 {
                 return Err("a lazy function does not have the parameters that its stub had".into());
             }
         } else {
@@ -369,7 +369,7 @@ impl Realm {
             }
             stack[fp + given..fp + np].fill(Value::UNDEFINED);
             if ncode.flags & CF_ARGS == 0 {
-                stack[fp - REC + 9] = Value::UNDEFINED;
+                stack[fp - REC + 9] = if ncode.flags & CF_REST != 0 { self.rest_of(all.value(), np - 1) } else { Value::UNDEFINED };
             }
         }
         Ok(())
@@ -588,8 +588,8 @@ impl Vm {
         if stack.len() < need {
             stack.resize(need.max(256), Value::UNDEFINED);
         }
-        let args_obj = if code.flags & CF_ARGS != 0 {
-            realm.new_args(args)
+        let args_obj = if code.flags & (CF_ARGS | CF_REST) != 0 {
+            realm.frame_args(code, args)
         } else {
             Value::UNDEFINED
         };
@@ -674,17 +674,47 @@ impl Vm {
         let saved = (realm.es.top, realm.es.pc, realm.es.base);
         (realm.es.top, realm.es.base) = (Default::default(), stack.as_ptr() as usize);
         let r = if realm.cross_realm_enabled() {
-            Self::run_loop::<true>(realm, stack, fbs, prog, ci, fp, pc)
+            Self::run_loop::<true, false>(realm, stack, fbs, prog, ci, fp, pc)
+        } else if Self::has_jit(realm) {
+            match Self::jit_start(realm, stack, fbs, prog, ci, fp, pc) {
+                Ok((ci, fp, pc)) => Self::run_loop::<false, true>(realm, stack, fbs, prog, ci, fp, pc),
+                Err(e) => Err(Exit::Throw(e)),
+            }
         } else {
-            Self::run_loop::<false>(realm, stack, fbs, prog, ci, fp, pc)
+            Self::run_loop::<false, false>(realm, stack, fbs, prog, ci, fp, pc)
         };
         (realm.es.top, realm.es.pc, realm.es.base) = saved;
         r
     }
 
-    fn run_loop<const REALMS: bool>(realm: &mut Realm, stack: &mut Vec<Value>, fbs: &mut Vec<Option<Box<Feedback>>>, prog: &Codes, mut ci: usize, mut fp: usize, mut pc: usize) -> Result<Value, Exit> {
+    /// Is the compiler to machine code on (`jit`)? The loop has a copy of its own for it, so that the other copy does not count.
+    fn has_jit(_realm: &Realm) -> bool {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        return _realm.jit.is_some();
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        false
+    }
+
+    /// The call that starts a run: machine code goes first, when the code has some (`jit`). Gives the place where the loop goes on.
+    #[allow(unused_mut, unused_variables, clippy::ptr_arg)]
+    fn jit_start(realm: &mut Realm, stack: &mut Vec<Value>, fbs: &mut Vec<Option<Box<Feedback>>>, prog: &Codes, mut ci: usize, mut fp: usize, mut pc: usize) -> Result<(usize, usize, usize), Value> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if pc == 0
+            && let code = &prog[ci]
+            && let Some(at) = realm.jit_entry(feedback(fbs, prog.len(), ci, code), ci, code, 0)
+        {
+            let left = crate::jit::run(realm, stack, fbs, prog, at, ci, fp);
+            (ci, fp, pc) = (left.ci, left.fp, left.pc);
+            if let Some(e) = left.err {
+                unwind(realm, prog, stack, &mut ci, &mut fp, &mut pc, e)?;
+            }
+        }
+        Ok((ci, fp, pc))
+    }
+
+    fn run_loop<const REALMS: bool, const JIT: bool>(realm: &mut Realm, stack: &mut Vec<Value>, fbs: &mut Vec<Option<Box<Feedback>>>, prog: &Codes, mut ci: usize, mut fp: usize, mut pc: usize) -> Result<Value, Exit> {
         loop {
-            match Vm::exec::<Hot, REALMS>(realm, stack, fbs, prog, ci, fp, pc) {
+            match Vm::exec::<Hot, REALMS, JIT>(realm, stack, fbs, prog, ci, fp, pc) {
                 Flow::Done(r) => return r,
                 Flow::Go(c, f, p) => (ci, fp, pc) = (c, f, p),
             }
@@ -696,7 +726,7 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn run_cold<const REALMS: bool>(realm: &mut Realm, stack: &mut Vec<Value>, fbs: &mut Vec<Option<Box<Feedback>>>, prog: &Codes, ci: usize, fp: usize, pc: usize) -> Flow {
-        Vm::exec::<Cold, REALMS>(realm, stack, fbs, prog, ci, fp, pc)
+        Vm::exec::<Cold, REALMS, false>(realm, stack, fbs, prog, ci, fp, pc)
     }
 
     /// Separate single-realm and realm-aware loops, each with a hot and cold part. `exec::<Hot>` is the hot loop: it runs from `pc` of the frame `(ci, fp)` (0, or the resume point of a generator) until the entry
@@ -721,7 +751,7 @@ impl Vm {
     /// `reload!()` after it (`regs`, `code`, `words` and `fb`). `ret!` moves `fp` first, then calls `reload!`.
     #[allow(unused_assignments, clippy::ptr_arg)]
     #[inline(never)]
-    fn exec<M: Mode, const REALMS: bool>(realm: &mut Realm, stack: &mut Vec<Value>, fbs: &mut Vec<Option<Box<Feedback>>>, prog: &Codes, mut ci: usize, mut fp: usize, pc0: usize) -> M::Out {
+    fn exec<M: Mode, const REALMS: bool, const JIT: bool>(realm: &mut Realm, stack: &mut Vec<Value>, fbs: &mut Vec<Option<Box<Feedback>>>, prog: &Codes, mut ci: usize, mut fp: usize, pc0: usize) -> M::Out {
         let mut code: &Code = &prog[ci];
         let mut words: &[u32] = &code.words;
         let mut fb: &mut Feedback = feedback(fbs, prog.len(), ci, code);
@@ -875,6 +905,11 @@ impl Vm {
                         pc = $next;
                         continue;
                     }
+                }
+                if fb.caches[$site].len && let Some(v) = Realm::fast_len(recv) {
+                    r!($dst) = v;
+                    pc = $next;
+                    continue;
                 }
                 gate!();
                 let n = name!($site);
@@ -1079,8 +1114,8 @@ impl Vm {
                 let (np, argc, ab) = (ncode.nparams as usize, $argc as usize, $ab as usize);
                 let (callee, this, nt): (Value, Value, Value) = ($callee, $this, $nt);
                 if REALMS { realm.activate_function(callee); }
-                let argsw = if ncode.flags & CF_ARGS != 0 {
-                    realm.new_args(&stack[ab..ab + argc])
+                let argsw = if ncode.flags & (CF_ARGS | CF_REST) != 0 {
+                    realm.frame_args(ncode, &stack[ab..ab + argc])
                 } else {
                     undef
                 };
@@ -1181,6 +1216,20 @@ impl Vm {
                 continue;
             }};
         }
+        // At a call (`pc` is 0) or after a back edge: go on in machine code, when the code has some there (`jit`).
+        macro_rules! jit_at {
+            () => {
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                if JIT && let Some(at) = realm.jit_entry(fb, ci, code, pc) {
+                    let left = crate::jit::run(realm, stack, fbs, prog, at, ci, fp);
+                    (ci, fp, pc) = (left.ci, left.fp, left.pc);
+                    reload!();
+                    if let Some(e) = left.err {
+                        throw!(e);
+                    }
+                }
+            };
+        }
         // Call with a frame record. `$argbase`: the first argument register. `$this`: the value of `this`.
         macro_rules! call {
             ($a:expr, $b:expr, $argbase:expr, $argc:expr, $this:expr, $next:expr) => {{
@@ -1193,6 +1242,7 @@ impl Vm {
                 };
                 enter!(callee, ni, cctx, $this, undef, $a as i32, pc, $next, fp + $argbase as usize, $argc);
                 pc = 0;
+                jit_at!();
                 continue;
             }};
         }
@@ -1470,16 +1520,7 @@ impl Vm {
                             std::hint::cold_path();
                             gate!();
                             let n = name!(bx!());
-                            let g = realm.global.value();
-                            let v = match realm.lex_get(n) {
-                                Some(res) => tri!(res),
-                                None => {
-                                    if realm.is_lazy_regexp(n) {
-                                        realm.rx();
-                                    }
-                                    tri!(realm.get_prop(g, Key::Name(n)))
-                                }
-                            };
+                            let v = tri!(realm.typeof_global(fb, bx!(), n));
                             r!(a!()) = realm.typeof_name(v);
                             pc = next;
                         }
@@ -1543,9 +1584,7 @@ impl Vm {
                         Op::CreateRest => {
                             std::hint::cold_path();
                             gate!();
-                            let all = Realm::obj(record(stack, fp, 9)).expect("the arguments of a function with CF_ARGS");
-                            let vals: Vec<Value> = (b!() as u32..all.len()).map(|i| all.get_element(i).unwrap_or(undef)).collect();
-                            r!(a!()) = Obj::array(&mut realm.heap, &realm.shapes, realm.state.s_array, &vals).expect("memory").value();
+                            r!(a!()) = realm.rest_of(record(stack, fp, 9), b!());
                             pc = next;
                         }
                         Op::Lazy => {
@@ -1737,12 +1776,6 @@ impl Vm {
                                 r!(base + 4) = Value::int(if state == crate::iter::YS_RETURN { crate::generator::MODE_RETURN } else { crate::generator::MODE_NEXT });
                                 jump!(true, nextx!(), sbx!())
                             }
-                        }
-                        Op::NewRegExp => {
-                            std::hint::cold_path();
-                            gate!();
-                            r!(a!()) = tri!(realm.regexp_literal(atom!(b!()), atom!(c!())));
-                            pc = next;
                         }
                         Op::LoadBigInt => {
                             std::hint::cold_path();
@@ -2639,7 +2672,8 @@ impl Vm {
                             return M::done(Err(Exit::Fuel));
                         }
                         realm.fuel -= 1;
-                        jump!(true, next, sj!())
+                        jump!(true, next, sj!());
+                        jit_at!();
                     }
                     Op::JmpIf => jump!(Realm::truthy(r!(a!())), next, sbx!()),
                     Op::JmpIfNot => jump!(!Realm::truthy(r!(a!())), next, sbx!()),
@@ -2752,6 +2786,21 @@ impl Vm {
                         pc = next;
                     }
                     Op::Throw => { std::hint::cold_path(); throw!(r!(a!())) }
+                    Op::ArrayPut => {
+                        std::hint::cold_path();
+                        gate!();
+                        tri!(crate::bi_array::prelude_put(realm, r!(a!()), r!(b!()), r!(c!())));
+                        pc = next;
+                    }
+                    Op::ForInNext => {
+                        let base = $x as usize;
+                        let Some(found) = realm.for_in_quick(r!(base), r!(base + 2), r!(base + 1)) else { run_cold!() };
+                        if let Some((key, i)) = found {
+                            r!(a!()) = key;
+                            r!(base + 1) = Value::int(i);
+                        }
+                        jump!(found.is_none(), nextx!(), sbx!())
+                    }
                     Op::ForInOpen => {
                         std::hint::cold_path();
                         let recv = r!(b!());
@@ -2772,6 +2821,39 @@ impl Vm {
                         // Not a number: the loop of the rare ops makes the text.
                         let Some(n) = r!(b!()).as_int().zip(r!(c!()).as_int()).and_then(|(i, j)| i.checked_add(j)) else { run_cold!() };
                         r!(a!()) = Value::int(n);
+                        pc = next;
+                    }
+                    Op::TypeofGlobal => {
+                        let cc = global_cache!(bx!());
+                        if cc.shape != realm.shapes.watch_tag() {
+                            run_cold!()
+                        }
+                        // SAFETY: as for `GetGlobal`.
+                        r!(a!()) = realm.typeof_name(unsafe { cc.global_slot().read() });
+                        pc = next;
+                    }
+                    Op::GetPrivate => {
+                        let Some(v) = realm.private_field(r!(b!()), r!(c!())) else { run_cold!() };
+                        r!(a!()) = v;
+                        pc = next;
+                    }
+                    Op::SetPrivate => {
+                        if !realm.set_private_field(r!(a!()), r!(b!()), r!(c!())) {
+                            run_cold!()
+                        }
+                        pc = next;
+                    }
+                    Op::CreateRest => {
+                        // With an arguments object too, the loop of the rare ops makes the array.
+                        if code.flags & CF_ARGS != 0 {
+                            run_cold!()
+                        }
+                        r!(a!()) = record(stack, fp, 9);
+                        pc = next;
+                    }
+                    Op::NewRegExp => {
+                        gate!();
+                        r!(a!()) = tri!(realm.regexp_literal(atom!(b!()), atom!(c!())));
                         pc = next;
                     }
                     cold_ops!() => run_cold!(),
@@ -2843,7 +2925,7 @@ fn default_ctors() -> [Code; 2] {
     }
     let asm = a.finish().expect("the default constructor assembles");
     let mut derived = Code::new(3, 1);
-    derived.flags = CF_ARGS | CF_LINK;
+    derived.flags = CF_REST | CF_LINK;
     derived.words = asm.words.into();
     derived.roots = RootMaps::new(3);
     derived.roots.add(asm.pcs[0], [0]);

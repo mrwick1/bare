@@ -397,6 +397,11 @@ impl<E: Eng> Dom<E> {
         }
     }
 
+    /// Does the time move only by hand?
+    pub(crate) fn time_is_virtual(&self) -> bool {
+        bare_net::vclock::on() || self.sched.borrow().virtual_now.is_some()
+    }
+
     /// Milliseconds since the time origin, on the clock in use.
     pub(crate) fn now_ms(&self) -> f64 {
         if bare_net::vclock::on() {
@@ -1946,6 +1951,7 @@ impl<E: Eng> Browser<E> {
         ids.document = self.observe_document;
         let _context = bare_observe::process::enter(ids);
         let _observe = bare_observe::process::span("scheduler", "pump");
+        dom.motion_time_free();
         // An empty queue can still carry a sticky failed-job error.
         self.it.host_scope_o(|it| it.host_checkpoint().map(|_| ()))?;
         let mut ran = 0usize;
@@ -1988,6 +1994,7 @@ impl<E: Eng> Browser<E> {
                 let _task = bare_observe::process::span("scheduler", "task");
                 dom.run_task(&mut self.it, run)?;
             }
+            dom.motion_time_free();
             // No script runs and no host call is on the stack: the nodes of dead trees can go back to the arena.
             dom.reclaim(false);
             // On the benchmark clock a task takes time: more tasks become due, and a reply that was on its way arrives.

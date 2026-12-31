@@ -65,7 +65,7 @@ const PROTO_EDGE: u64 = 0x80;
 
 /// A key hasher for keys that are cell addresses (aligned to 16) or small numbers: multiply, then rotate the high bits down.
 #[derive(Default)]
-struct Fx(u64);
+pub(crate) struct Fx(u64);
 
 impl Hasher for Fx {
     fn finish(&self) -> u64 {
@@ -79,7 +79,7 @@ impl Hasher for Fx {
     }
 }
 
-type Map<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
+pub(crate) type Map<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
 
 /// The id of a shape. It is the shape word of the header of the objects that have the shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -402,6 +402,12 @@ impl Shapes {
     #[inline]
     pub fn watch_tag(&self) -> u32 {
         self.watch_tag.get()
+    }
+
+    /// The address of the tag, for machine code (`jit`).
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn watch_tag_ptr(&self) -> *const u32 {
+        self.watch_tag.as_ptr()
     }
 
     /// Invalidate the global caches if the watched object is at `addr`.

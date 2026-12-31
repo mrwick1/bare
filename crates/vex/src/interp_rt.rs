@@ -42,7 +42,7 @@
 //!
 //! The slow operator paths use the conversions here. `ToPrimitive` calls script and native methods (`builtins.rs`).
 use crate::atoms::{Atoms, SharedAtoms};
-use crate::bytecode::Code;
+use crate::bytecode::{CF_ARGS, Code};
 use crate::cell::Layout;
 use crate::gc::{Marker, collect};
 use crate::heap::Heap;
@@ -112,11 +112,14 @@ const PROTO_REFILLS: u32 = 16;
 /// the place of the slot (`Obj::loc`). `to` is the shape id after an add (0: the property is there already). `poly` is the index of
 /// the pool entry in the state `POLY`.
 #[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
 pub struct Cache {
     pub shape: u32,
     pub loc: u32,
     pub to: u32,
     pub state: u8,
+    /// The site read the `length` of an array or a string: the loop asks [`Realm::fast_len`] before the slow path.
+    pub len: bool,
     pub poly: u16,
 }
 
@@ -130,7 +133,7 @@ impl Cache {
 
     fn global_entry(tag: u32, slot: *mut Value) -> Cache {
         let a = slot.expose_provenance() as u64;
-        Cache { shape: tag, loc: a as u32, to: (a >> 32) as u32, state: MONO, poly: 0 }
+        Cache { shape: tag, loc: a as u32, to: (a >> 32) as u32, state: MONO, len: false, poly: 0 }
     }
 
     /// The record's entry as a pool entry (`Poly::e`): `(shape or receiver key, loc, to)`.
@@ -179,6 +182,19 @@ struct Poly {
     e: [(u32, u32, u32); POLY_MAX],
 }
 
+/// An entry of [`Realm::mega`]: what a read of `name` on an object with the shape `shape` finds. An own data property has `holder`
+/// `None`. An entry of a prototype is valid while its epoch is the current one, as [`ProtoHit`].
+#[derive(Clone, Copy, Default)]
+struct MegaHit {
+    name: u64,
+    shape: u32,
+    loc: u32,
+    proto: Option<ProtoHit>,
+}
+
+/// Entries of [`Realm::mega`], a power of two.
+const MEGA_LEN: usize = 1024;
+
 /// The feedback vector of one code for one realm.
 #[derive(Debug, Default)]
 pub struct Feedback {
@@ -193,6 +209,12 @@ pub struct Feedback {
     /// The template object of each tagged template site (`GetTemplate`): the site and the object.
     pub tmpl: Vec<(u32, Value)>,
     pub ready: bool,
+    /// The calls and the back edges since the machine code of the code was asked for (`jit`).
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) heat: u32,
+    /// The machine code of the code. It has the address of `caches`.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) jit: Option<Box<crate::jit::Attached>>,
 }
 
 impl Poly {
@@ -260,7 +282,7 @@ impl Feedback {
         let c = &mut self.caches[site];
         match c.state {
             FRESH => c.state = SEEN,
-            SEEN => *c = if to & PROTO != 0 { Cache { shape: 0, loc: to & !PROTO, to: shape, state: MONO, poly: 0 } } else { Cache { shape, loc, to, state: MONO, poly: 0 } },
+            SEEN => *c = if to & PROTO != 0 { Cache { shape: 0, loc: to & !PROTO, to: shape, state: MONO, len: false, poly: 0 } } else { Cache { shape, loc, to, state: MONO, len: false, poly: 0 } },
             MONO => match u16::try_from(self.poly.len()) {
                 Ok(i) => {
                     let mut p = Poly { n: 2, ..Poly::default() };
@@ -458,6 +480,12 @@ pub struct Realm {
     pub(crate) fuel: u64,
     /// Machines (a JS stack and a feedback vector) that no nested call uses now, and the nesting of nested calls: `reenter.rs`.
     pub(crate) pool: Vec<Machine>,
+    /// The reads of the sites with too many shapes (`MEGA`), by shape and name. Empty until the first one, and after each collection:
+    /// a collection can free a shape id or an atom.
+    mega: Vec<MegaHit>,
+    /// The compiler to machine code. `None`: off.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) jit: Option<Box<crate::jit::Jit>>,
     pub(crate) nest: u32,
     /// Bytes of Rust stack in the segments that nested calls grew (`Realm::grow`); the budget of `reenter.rs` bounds it.
     pub(crate) grown: usize,
@@ -739,8 +767,24 @@ pub(crate) fn put_element(o: Value, key: Value, v: Value) -> bool {
 }
 
 impl Realm {
-    /// Make an arguments object with own properties for its length and iterator.
+    /// The word `fp-1` of a frame of `code` with `CF_ARGS` or `CF_REST`: the arguments object, or the array of the rest parameter.
     #[inline(never)]
+    pub(crate) fn frame_args(&mut self, code: &Code, args: &[Value]) -> Value {
+        if code.flags & CF_ARGS != 0 {
+            return self.new_args(args);
+        }
+        let rest = args.get(code.nparams as usize - 1..).unwrap_or(&[]);
+        Obj::array(&mut self.heap, &self.shapes, self.state.s_array, rest).expect("memory").value()
+    }
+
+    /// The array of the rest parameter `i` from the arguments object `all`.
+    pub(crate) fn rest_of(&mut self, all: Value, i: usize) -> Value {
+        let all = Realm::obj(all).expect("the arguments of the frame");
+        let vals: Vec<Value> = (i as u32..all.len()).map(|i| all.get_element(i).unwrap_or(Value::UNDEFINED)).collect();
+        Obj::array(&mut self.heap, &self.shapes, self.state.s_array, &vals).expect("memory").value()
+    }
+
+    /// Make an arguments object with own properties for its length and iterator.
     pub(crate) fn new_args(&mut self, args: &[Value]) -> Value {
         if self.args_iter.is_undefined() {
             self.args_iter = self.array_values();
@@ -860,6 +904,9 @@ impl Realm {
             dctor: [0, 0],
             fuel: u64::MAX,
             pool: Vec::new(),
+            mega: Vec::new(),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            jit: Realm::jit_from_env(),
             nest: 0,
             grown: 0,
             api: Default::default(),
@@ -1000,6 +1047,7 @@ impl Realm {
         crate::source_map::give_back_due();
         // A holder may be gone: every prototype entry is stale from now on (the module comment).
         self.shapes.bump_proto_epoch();
+        self.mega = Vec::new();
         fbs.iter_mut().flatten().for_each(|f| f.collected());
         self.pool.iter_mut().flat_map(|p| p.fbs.iter_mut().flatten()).for_each(|f| f.collected());
         if self.shapes.epoch() != self.epoch {
@@ -2114,13 +2162,66 @@ impl Realm {
         }
     }
 
+    /// The `length` of an array or a string: it is in the elements or in the cell, not in a shape.
+    #[inline(never)]
+    pub fn fast_len(recv: Value) -> Option<Value> {
+        let n = match Realm::obj(recv) {
+            Some(o) if o.is_indexed() && !o.has_flag(F_ARGS) => o.len() as usize,
+            Some(_) => return None,
+            None => Realm::str_of(recv)?.len(),
+        };
+        Some(Realm::num(n as f64))
+    }
+
+    /// The place of `name` for the shape id `id` in [`Realm::mega`].
+    fn mega_at(id: u32, name: Str) -> (usize, u64) {
+        let bits = name.cell().as_ptr().addr();
+        (((bits >> 4) ^ (id as usize).wrapping_mul(0x9E37_79B1) >> 7) & (MEGA_LEN - 1), bits as u64)
+    }
+
+    /// `o.name` at a site with too many shapes, when the table of the realm has it.
+    fn mega_get(&self, o: Obj, id: u32, name: Str) -> Option<Got> {
+        let (i, bits) = Realm::mega_at(id, name);
+        let h = self.mega.get(i).filter(|h| h.shape == id && h.name == bits)?;
+        match h.proto {
+            // SAFETY: `loc` was made by `Obj::loc` for this shape id, a tree shape, and no collection ran since (it empties the table).
+            None => Some(Got::Val(unsafe { o.read_loc(h.loc) })),
+            // SAFETY: the epoch is current, so `holder` is alive and `loc` is its slot.
+            Some(p) => (p.epoch & !ACC == self.shapes.proto_epoch()).then(|| p.got(unsafe { p.holder.read_loc(p.loc) })),
+        }
+    }
+
+    /// After the plain read of `o.name` at a site with too many shapes: put what it found in the table of the realm. It leaves out what
+    /// [`Realm::fill_proto`] leaves out, and an own accessor.
+    fn mega_fill(&mut self, o: Obj, name: Str) {
+        let id = o.shape(&self.shapes);
+        if name == self.k_prototype || name == self.k_length || o.is_kind(K_WRAP) || o.is_kind(crate::object::K_TYPED)
+            || o.has_flag(F_HOST | F_LAZYM) || !self.shapes.cacheable(id)
+        {
+            return;
+        }
+        let (loc, proto) = match self.shapes.find(id, name) {
+            Some(e) if e.attrs() & A_ACC == 0 => (o.loc(&self.shapes, e.slot()), None),
+            Some(_) => return,
+            None => match self.proto_target(self.proto_of(o), name, false) {
+                Some(p) => (0, Some(p)),
+                None => return,
+            },
+        };
+        if self.mega.is_empty() {
+            self.mega = vec![MegaHit::default(); MEGA_LEN];
+        }
+        let (i, bits) = Realm::mega_at(id.raw(), name);
+        self.mega[i] = MegaHit { name: bits, shape: id.raw(), loc, proto };
+    }
+
     /// `recv.name` at a site, with the cache work of the module comment. The loop tried the hit already.
     pub fn get_field_slow(&mut self, fb: &mut Feedback, site: usize, name: Str, recv: Value) -> R<Got> {
         #[cfg(test)]
         SLOW_GETS.with(|n| n.set(n.get() + 1));
-        // The length of an array is in its elements, not in its shape.
-        if name == self.k_length && let Some(o) = Realm::obj(recv).filter(|o| self.is_array(*o)) {
-            return Ok(Got::Val(Realm::num(o.len() as f64)));
+        if name == self.k_length && let Some(v) = Realm::fast_len(recv) {
+            fb.caches[site].len = true;
+            return Ok(Got::Val(v));
         }
         let Some(o) = Realm::obj(recv) else {
             // The `length` of a string is no property of the prototype chain.
@@ -2137,6 +2238,9 @@ impl Realm {
         }
         self.lazy_prep(o, name);
         let id = o.shape(&self.shapes);
+        if fb.caches[site].state == MEGA && let Some(got) = self.mega_get(o, id.raw(), name) {
+            return Ok(got);
+        }
         if fb.caches[site].state == POLY
             && let Some((loc, 0)) = fb.poly_find(site, id.raw())
         {
@@ -2160,7 +2264,9 @@ impl Realm {
             fb.caches[site].state = SEEN;
         }
         let got = self.get_prop_g(recv, Key::Name(name))?;
-        if was != FRESH && was != MEGA {
+        if was == MEGA {
+            self.mega_fill(o, name);
+        } else if was != FRESH {
             self.fill_proto(fb, site, o, name, false);
         }
         Ok(got)
@@ -2416,6 +2522,19 @@ impl Realm {
             return Err(self.error(ErrKind::Reference, &format!("{n} is not defined")));
         }
         Ok(got)
+    }
+
+    /// The value that `TypeofGlobal` names: `undefined` for a name that is not there. A site caches the same slots as `GetGlobal`.
+    pub(crate) fn typeof_global(&mut self, fb: &mut Feedback, site: usize, name: Str) -> R<Value> {
+        let g = self.global;
+        if self.has_lex(name) || self.shapes.find(g.shape(&self.shapes), name).is_some_and(|e| e.attrs() & A_ACC == 0) {
+            let Got::Val(v) = self.get_global_slow(fb, site, name)? else { unreachable!("a data property") };
+            return Ok(v);
+        }
+        if self.is_lazy_regexp(name) {
+            self.rx();
+        }
+        self.get_prop(g.value(), Key::Name(name))
     }
 
     /// `SetGlobal` (`strict` false) and `SetGlobalS`: a global lexical binding first; then a writable own data property
@@ -2871,6 +2990,12 @@ impl Realm {
             return None;
         }
         self.function_other(v)
+    }
+
+    /// The shape of a plain function and the places of its code and its context, for the calls of machine code.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn func_places(&self) -> (u32, u32, u32) {
+        (self.func_shape, self.loc_code, self.loc_ctx)
     }
 
     /// [`Realm::function`] for a function of another shape (it has own properties), and for a value that is no function.

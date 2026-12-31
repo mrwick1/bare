@@ -186,6 +186,21 @@ impl Realm {
         Ok(None)
     }
 
+    /// `get_own_of` for a check by a script. The host keeps the lazy names of a prototype at the end of its chain, so a miss asks there too:
+    /// `hasOwnProperty.call(Element.prototype, 'animate')` finds the name before the first read of it.
+    fn get_own_asked(&mut self, v: Value, key: Key) -> R<Option<Own>> {
+        let own = self.get_own_of(v, key)?;
+        let Some(o) = Realm::obj(v).filter(|o| own.is_none() && self.api.hs.active && !o.is_kind(K_PROXY)) else { return Ok(own) };
+        let mut c = self.proto_of(o);
+        while let Some(x) = c.filter(|x| !x.is_kind(K_PROXY)) {
+            if x.has_flag(F_LAZYM) {
+                return if self.hs_lazy(x, Some(key))? { self.get_own_of(v, key) } else { Ok(None) };
+            }
+            c = self.proto_of(x);
+        }
+        Ok(None)
+    }
+
     /// The own string keys of an object in the order of the specification: array indexes ascending, then the names as they were added.
     /// `enumerable` leaves out the properties that are not enumerable (and `length` of an array).
     pub(crate) fn own_key_list(&mut self, o: Obj, enumerable: bool) -> Vec<Value> {
@@ -193,6 +208,11 @@ impl Realm {
             self.fn_prep_all(o);
         }
         let id = o.shape(&self.shapes);
+        if enumerable && o.is_object_layout() && !o.is_kind(crate::object::K_TYPED) && !o.is_kind(crate::object::K_WRAP) && !self.shapes.may_have_indexed_name(id) {
+            let mut out = Vec::with_capacity(self.shapes.get(id).slots as usize);
+            out.extend(self.shapes.entries(id).filter(|e| e.attrs() & A_E != 0 && !e.key().is_symbol() && !self.is_hidden_key(e.key())).map(|e| e.key().value()));
+            return out;
+        }
         let mut idx: Vec<(u32, Value)> = Vec::new();
         let mut names: Vec<Value> = Vec::new();
         for e in self.shapes.entries(id) {
@@ -383,6 +403,24 @@ impl Realm {
         Ok(keys)
     }
 
+    /// [`Realm::for_in_next`] while the object keeps its opening shape: no code of the page runs. `None`: take all the steps.
+    #[inline(never)]
+    pub(crate) fn for_in_quick(&self, keys: Value, source: Value, cursor: Value) -> Option<Option<(Value, i32)>> {
+        let (id, mut cursor) = (keys.as_for_in_shape()?, cursor.as_int()?);
+        let o = Realm::obj(source)?;
+        if cursor < 0 || o.shape(&self.shapes) != id || o.has_flag(F_HOST | F_LAZYM | F_LAZYTAB) {
+            return None;
+        }
+        while let Some(e) = self.shapes.tree_entries(id).get(cursor as usize) {
+            cursor += 1;
+            let k = e.key();
+            if e.attrs() & A_E != 0 && !k.is_symbol() && !self.is_hidden_key(k) {
+                return Some(Some((k.value(), cursor)));
+            }
+        }
+        Some(None)
+    }
+
     /// Advance to an opening key. After a shape change, a complemented cursor keeps the loop in descriptor-checking mode.
     pub(crate) fn for_in_next(&mut self, keys: Value, source: Value, mut cursor: i32) -> R<Option<(Value, i32)>> {
         let source = Realm::obj(source);
@@ -469,6 +507,10 @@ impl Realm {
         }
         let entries: Vec<_> = self.shapes.entries(o.shape(&self.shapes)).collect();
         for e in entries {
+            // A private field and an internal slot stay writable: they are not properties.
+            if self.is_hidden_key(e.key()) && !e.key().is_symbol() {
+                continue;
+            }
             let at = e.attrs();
             let new = if at & A_ACC != 0 { at & !A_C } else if freeze { at & !(A_W | A_C) } else { at & !A_C };
             if new != at {
@@ -515,7 +557,9 @@ impl Realm {
                 return false;
             }
         }
-        self.shapes.entries(o.shape(&self.shapes)).all(|e| e.attrs() & A_C == 0 && (!frozen || e.attrs() & A_ACC != 0 || e.attrs() & A_W == 0))
+        self.shapes.entries(o.shape(&self.shapes)).all(|e| {
+            e.attrs() & A_C == 0 && (!frozen || e.attrs() & A_ACC != 0 || e.attrs() & A_W == 0) || self.is_hidden_key(e.key()) && !e.key().is_symbol()
+        })
     }
 
     // ---- defining ----
@@ -1192,7 +1236,7 @@ pub(crate) fn object_own_names(rt: &mut Realm, _this: Value, args: &[Value]) -> 
 pub(crate) fn object_own_descriptor(rt: &mut Realm, _this: Value, args: &[Value]) -> R<Value> {
     let v = to_obj(rt, arg(args, 0))?;
     let key = rt.key_of(arg(args, 1))?;
-    Ok(match rt.get_own_of(v, key)? {
+    Ok(match rt.get_own_asked(v, key)? {
         Some(p) => rt.from_own(p),
         None => Value::UNDEFINED,
     })
@@ -1268,7 +1312,7 @@ fn object_is_sealed(rt: &mut Realm, _this: Value, args: &[Value]) -> R<Value> {
 fn object_has_own(rt: &mut Realm, _this: Value, args: &[Value]) -> R<Value> {
     let v = to_obj(rt, arg(args, 0))?;
     let key = rt.key_of(arg(args, 1))?;
-    Ok(Value::bool(rt.get_own_of(v, key)?.is_some()))
+    Ok(Value::bool(rt.get_own_asked(v, key)?.is_some()))
 }
 
 fn object_from_entries(rt: &mut Realm, _this: Value, args: &[Value]) -> R<Value> {
@@ -1303,7 +1347,7 @@ fn this_object(rt: &mut Realm, this: Value) -> R<Value> {
 fn has_own(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
     let key = rt.key_of(arg(args, 0))?;
     let v = this_object(rt, this)?;
-    Ok(Value::bool(rt.get_own_of(v, key)?.is_some()))
+    Ok(Value::bool(rt.get_own_asked(v, key)?.is_some()))
 }
 
 fn property_is_enumerable(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
