@@ -49,6 +49,8 @@ pub const BUDGET: usize = 64 << 20;
 const INFLIGHT: usize = 4;
 /// A driver that takes a capture waits this long, after the first request, for the faces that are still on their way.
 pub const WAIT: Duration = Duration::from_secs(3);
+/// The first layout of a page waits this long for the faces of its text. A lazy picture is asked for after that layout, so the wait is short.
+const FIRST_WAIT: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 pub(crate) struct Fonts {
@@ -69,6 +71,9 @@ pub(crate) struct Fonts {
     pub(crate) failed: usize,
     /// When the faces that are on their way were first asked for.
     since: Option<Instant>,
+    /// The next first frame may wait for the faces of its text (`Page::fonts_first`), and the document was asked about them.
+    pub(crate) hold: bool,
+    first: bool,
 }
 
 /// What a finished job gives: the decoded file and the tables for its default instance. The tables are made on the worker, so the page
@@ -380,6 +385,26 @@ impl Page {
                 b.fonts_wake();
             }
         }
+    }
+
+    /// Ask for the faces that the text of the page needs, from the styles of its first frame. Gives whether one is on its way: a layout now would
+    /// be thrown away when it loads.
+    pub(crate) fn fonts_first(&mut self, styles: &bare_css::cascade::Styles) -> bool {
+        if std::mem::replace(&mut self.fonts.first, true) || self.fonts.set().is_empty() || !self.frame_path().is_empty() {
+            return false;
+        }
+        let Some(doc) = self.source.browser().map(|b| b.document()) else { return false };
+        let asked = bare_layout::web::text_requests(&doc.borrow(), styles);
+        for face in asked {
+            self.font_request(face);
+        }
+        self.css_scan(styles);
+        self.fonts.pending()
+    }
+
+    /// Does the first frame of the page wait for its faces (`fonts_first`)?
+    pub(crate) fn fonts_hold(&mut self) -> bool {
+        self.fonts.first && self.fonts_pending() && self.fonts.since.is_some_and(|t| bare_net::vclock::since(t) < FIRST_WAIT)
     }
 
     /// Do the faces still load, for less than `WAIT`? A driver waits for them before a capture, and not before an `expect`.

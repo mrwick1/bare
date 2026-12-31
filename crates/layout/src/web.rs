@@ -21,17 +21,19 @@
 //! and the host read a face from a style, and most have no `Cx`. A page with no `@font-face` installs nothing, and `Face::of` pays no
 //! lookup for it. A style whose `font-family` is a keyword (`serif`, `monospace`, `sans-serif`) reads the registry only with installed fonts.
 
+use crate::boxes::{Kind, Tree};
 use crate::face_tables::{FaceTables, Fx};
 use crate::face_wide::is_wide;
 use crate::font::{self, Face, Units, FINE};
-use bare_css::cascade::ComputedStyle;
+use bare_css::cascade::{ComputedStyle, Styles};
 use bare_css::families;
 use bare_css::font_face::Style as Slope;
 use bare_css::font_set::{covers, FontSet, Request, State, WebFace};
 use bare_css::rare::font_list;
 use bare_css::values::{Keyword, Property, Value};
+use bare_html::dom::{Document, NodeData, NodeId};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasherDefault;
 use std::ops::Range;
 use std::rc::Rc;
@@ -124,6 +126,41 @@ pub fn take_requests() -> Vec<u16> {
 pub struct Installed {
     pub face: WebFace,
     pub tables: Arc<FaceTables>,
+}
+
+/// The faces that the text of a page needs and that are not loaded yet (`take_requests`), from its styles alone. A layout can ask for more: the
+/// text of a control and the number of a list item are not in the tree.
+pub fn text_requests(doc: &Document, styles: &Styles) -> Vec<u16> {
+    let tree = Tree::new(doc, styles);
+    // The letters that were asked for, for each chain: ASCII has a bit each.
+    let (mut ascii, mut others) = (HashMap::<u16, u128>::new(), HashSet::new());
+    let mut stack: Vec<NodeId> = tree.root().into_iter().collect();
+    while let Some(n) = stack.pop() {
+        match tree.kind(n) {
+            Kind::None => {}
+            Kind::Text => {
+                let NodeData::Text(span) = *doc.data(n) else { continue };
+                let text = doc.text(span);
+                if text.bytes().all(|b| b.is_ascii_whitespace()) {
+                    continue;
+                }
+                let Some(chain) = Face::of(tree.style(n)).chain() else { continue };
+                let seen = ascii.entry(chain).or_default();
+                for c in text.chars().map(|c| if c.is_ascii_whitespace() { ' ' } else { c }) {
+                    let new = if c.is_ascii() { std::mem::replace(seen, *seen | 1 << c as u32) & 1 << c as u32 == 0 } else { others.insert((chain, c)) };
+                    if new {
+                        with(|r| r.pick(chain, c));
+                    }
+                }
+            }
+            _ => {
+                let at = stack.len();
+                stack.extend(doc.flat_children(n));
+                stack[at..].reverse();
+            }
+        }
+    }
+    take_requests()
 }
 
 /// Are the installed fonts in use in this process?
