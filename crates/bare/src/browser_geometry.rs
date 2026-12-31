@@ -91,7 +91,7 @@ pub struct GeometryStats {
 #[derive(Default)]
 pub(crate) struct Geometry {
     lim: Cell<GeometryLimits>,
-    stats: Cell<GeometryStats>,
+    pub(crate) stats: Cell<GeometryStats>,
     /// The grid container whose used tracks the next layout keeps (`getComputedStyle`, `browser_used.rs`).
     pub(crate) probe: Cell<Option<NodeId>>,
     /// The next layout gives each inline box a fragment (`getClientRects` of an empty `span` and of a `br`, `browser_rects.rs`).
