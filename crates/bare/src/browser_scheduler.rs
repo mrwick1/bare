@@ -1959,7 +1959,7 @@ impl<E: Eng> Browser<E> {
         loop {
             let upto = target.unwrap_or_else(|| dom.now_ms());
             // A rendering step is due at the next frame of the grid after a change that observers could see.
-            if dom.frame_wanted() | dom.motion_wants_frame() {
+            if !dom.basics.hidden.get() && dom.frame_wanted() | dom.motion_wants_frame() {
                 dom.want_frame()?;
             }
             if dom.scroll_wants_task() {
