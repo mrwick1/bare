@@ -323,7 +323,7 @@ fn after(doc: &Document, mut n: NodeId) -> Option<NodeId> {
 /// Have two styles of two cascades the same values for all that a transition reads?
 fn unchanged(a: Of, b: Of) -> bool {
     let pictures = a.0.pictures().iter().chain(b.0.pictures().iter()).map(|p| p.0);
-    !Property::ALL[..Property::CORE].iter().copied().chain(pictures).any(|p| differs(p, a, b) == Some(true))
+    !Property::ALL[..Property::CORE].iter().copied().chain(pictures).any(|p| !as_before(b.0, a.0, p) && differs(p, a, b) == Some(true))
 }
 
 fn hidden(s: &ComputedStyle) -> bool {
