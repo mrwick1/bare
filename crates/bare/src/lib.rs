@@ -728,6 +728,8 @@ mod images_lazy_tests;
 #[cfg(test)]
 mod images_loading_tests;
 #[cfg(test)]
+mod images_together_tests;
+#[cfg(test)]
 mod images_lazy_look_tests;
 #[cfg(test)]
 mod images_srcset_tests;
