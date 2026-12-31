@@ -625,10 +625,11 @@ impl Session {
     /// that cut it. Waits up to the step time limit for the page to be ready (`settle`), and then says `not ready` if it was not. Refused when a secret shows on the page.
     pub fn screenshot(&mut self, path: PathBuf, r: Option<u32>, full: bool, red: &Redactor) -> Result<String, String> {
         let (red, limit) = (red.clone(), self.timeout);
-        let (mut late, logs) = self.host.run(move |p| settle(p, bare_net::vclock::instant() + limit))?;
+        let whole = full || r.is_some();
+        let (mut late, logs) = self.host.run(move |p| settle(p, bare_net::vclock::instant() + limit, !whole))?;
         self.hist.feed(logs, []);
         // A picture taller than the window shows lazy pictures that the window did not ask for.
-        if (full || r.is_some())
+        if whole
             && self.with_refs(move |p, refs| {
                 let y = p.page_height().1;
                 let (top, bottom) = match r.and_then(|r| refs.get(r, p.generation()).ok()).map(|h| p.visible_box(h)) {
@@ -639,7 +640,7 @@ impl Session {
                 p.load_lazy(top, bottom)
             })?
         {
-            let (again, logs) = self.host.run(move |p| settle(p, bare_net::vclock::instant() + limit))?;
+            let (again, logs) = self.host.run(move |p| settle(p, bare_net::vclock::instant() + limit, false))?;
             self.hist.feed(logs, []);
             late = again.or(late);
         }
@@ -945,7 +946,7 @@ impl Session {
     let mut late = None;
     if matches!(step.action, Action::Shot(_)) {
         // If the page thread is gone, the first try of the step says so.
-        if let Ok((note, logs)) = host.run(move |p| settle(p, deadline)) {
+        if let Ok((note, logs)) = host.run(move |p| settle(p, deadline, true)) {
             late = note;
             rep.logs.extend(logs.into_iter().map(|l| (step.line, l)));
         }
@@ -1418,6 +1419,7 @@ const COVER_WAIT: Duration = Duration::from_secs(1);
 const IDLE_GRACE: Duration = Duration::from_millis(150);
 
 /// How long a `shot` waits for a page whose scripts keep changing it (an entrance animation ends in this time; a counter never does).
+/// A shot of the window ends sooner when the changes do not show there.
 const MOVING_GRACE: Duration = Duration::from_secs(1);
 
 /// How long a navigation waits after `load` for the requests that the page started after it. A page that is idle sooner ends sooner.
@@ -1692,12 +1694,15 @@ fn ready(p: &mut Page, at_end: bool) -> Look {
 }
 
 /// Wait until the page is ready, by the rule of `ready`: the document is in, `load` ran, nothing waits and no picture loads, on two looks
-/// in a row. Stops at `end`. Gives a `not ready` note when it stopped before, and the logs of the page that the looks took.
-fn settle(p: &mut Page, end: Instant) -> (Option<String>, Vec<Log>) {
+/// in a row. Stops at `end`. Gives a `not ready` note when it stopped before, and the logs of the page that the looks took. `window`: the
+/// picture is of the window only, so what moves outside the window is not waited for.
+fn settle(p: &mut Page, end: Instant, window: bool) -> (Option<String>, Vec<Log>) {
     let (t0, mut calm, mut logs) = (Instant::now(), 0u8, Vec::new());
     // When a look first found the page quiet, when its document last changed after that, and the revisions of that change. A page whose
     // timers always run is ready `IDLE_GRACE` after the last change, and `MOVING_GRACE` after the first quiet look at the latest.
     let mut quiet_since: Option<(Instant, Instant, (u64, u64))> = None;
+    // `window`, once a quiet page changed: when its window was last painted, a hash of those pixels, and how often it was painted.
+    let mut seen_window: Option<(Instant, u64, u8)> = None;
     let note = loop {
         let at_end = bare_net::vclock::instant() >= end;
         let r = ready(p, at_end);
@@ -1721,11 +1726,20 @@ fn settle(p: &mut Page, end: Instant) -> (Option<String>, Vec<Log>) {
             if calm >= 2 || now >= *last + IDLE_GRACE || now >= *first + MOVING_GRACE {
                 break None;
             }
+            // Scripts change the page. The picture is ready when the window shows the same pixels `IDLE_GRACE` later. It is painted 3 times
+            // at most: a window that still moves then gets the whole `MOVING_GRACE`.
+            if window && *last > *first && seen_window.is_none_or(|(at, _, n)| n < 3 && now >= at + IDLE_GRACE) {
+                let hash = p.capture().pixels.iter().fold(0u64, |h, &px| (h ^ u64::from(px)).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29));
+                if seen_window.is_some_and(|(_, old, _)| old == hash) {
+                    break None;
+                }
+                seen_window = Some((now, hash, seen_window.map_or(1, |s| s.2 + 1)));
+            }
         } else if quiet && !r.ran && r.next.is_none() {
             // Empty and nothing can change it: no task, no request, no timer.
             break Some(format!("not ready: body empty after {ms} ms, 0 requests pending"));
         } else {
-            (calm, quiet_since) = (0, None);
+            (calm, quiet_since, seen_window) = (0, None, None);
             if at_end {
                 break Some(format!("not ready: {} after {ms} ms, {}", if r.text.is_empty() { "body empty" } else { "still loading" }, if r.waits.is_empty() { waits(&p.pending()) } else { r.waits }));
             }
