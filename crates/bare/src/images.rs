@@ -52,8 +52,9 @@ pub const BUDGET: usize = 64 << 20;
 const DECODING: usize = 64 << 20;
 /// Pictures that one page asks for. More are ignored.
 pub const MAX_PICTURES: usize = 512;
-/// Downloads at once for one page. The workers are shared with the scripts and the `fetch` calls of the page.
-const INFLIGHT: usize = 4;
+/// Downloads at once for one page. An HTTP/2 server sends them together. An HTTP/1.1 server gets fewer (`Client::low`). The workers are shared
+/// with the scripts and the `fetch` calls of the page, so it is well under `parallel::MAX_WORKERS`.
+const INFLIGHT: usize = 32;
 
 /// The shortest time between two looks at the lazy pictures of a page that a script changes: each look can cost a layout.
 const LAZY_LOOK: std::time::Duration = std::time::Duration::from_millis(250);
@@ -534,10 +535,11 @@ impl Page {
             // The pictures of the tree first, then the ones of the styles (`id` is 0 for the first kind).
             let Some((url, id, queued, blob)) = self.images.queue.pop_front().map(|(u, t, b)| (u, 0, t, b)).or_else(|| self.images.css_queue.pop_front().map(|(i, u, t, b)| (u, i, t, b))) else { break };
             let used = self.images.used.clone();
-            let client = match &mut self.source {
+            let mut client = match &mut self.source {
                 Source::Session(s) => s.resource_client(),
                 Source::Browser(_) => Client::new(),
             };
+            client.low = true;
             let (shown, now) = (url.clone(), std::time::Instant::now());
             let (doc, early) = (doc.clone(), self.windowed);
             let task = client.spawn_at(Some(queued), move |c| {
