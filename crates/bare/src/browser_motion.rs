@@ -35,7 +35,7 @@
 //! shows nothing and fires no event, and the page goes on.
 
 #[path = "browser_motion_draw.rs"]
-pub(crate) mod draw;
+mod draw;
 #[path = "browser_motion_list.rs"]
 mod list;
 #[path = "browser_motion_script.rs"]

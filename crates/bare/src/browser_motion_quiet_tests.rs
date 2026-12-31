@@ -1,10 +1,15 @@
 //! A change that no rule reads (a script that numbers the elements) does not make the animations look at the page (`motion_quiet`).
 
 use crate::browser::*;
-use crate::browser_motion::draw::tests_quiet::{HITS, OFF};
 use crate::eng_new::Peek;
 use crate::js_limits::{EvalLimits, HeapLimits};
 use bare_html::tree;
+
+thread_local! {
+    /// Turns `motion_quiet` off, and counts what it saves.
+    pub static OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub static HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
 
 const PAGE: &str = "<!doctype html><style>\
     @keyframes k{from{left:0px;opacity:.2}to{left:100px;opacity:1}}@keyframes s{to{width:90px}}\

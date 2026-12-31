@@ -25,15 +25,6 @@ use bare_html::dom::{DAMAGE_STYLE, NodeId};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-/// For the tests of `motion_quiet`: turn it off, and count what it saves.
-#[cfg(test)]
-pub(crate) mod tests_quiet {
-    thread_local! {
-        pub static OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-        pub static HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    }
-}
-
 /// The time between two looks.
 const FRAME_MS: f64 = 16.0;
 
@@ -341,10 +332,10 @@ impl<E: Eng> Dom<E> {
             && last.0 < key.0
             && self.computed.cache.borrow().as_ref().filter(|b| b.read.is_some()).zip(doc.damage(DAMAGE_STYLE)).is_some_and(|(b, marks)| b.rules.unread(&doc, marks));
         #[cfg(test)]
-        let quiet = quiet && !tests_quiet::OFF.get();
+        let quiet = quiet && !crate::browser_motion_quiet_tests::OFF.get();
         if quiet {
             #[cfg(test)]
-            tests_quiet::HITS.set(tests_quiet::HITS.get() + 1);
+            crate::browser_motion_quiet_tests::HITS.set(crate::browser_motion_quiet_tests::HITS.get() + 1);
             s.last_key = Some(key);
         }
         quiet
