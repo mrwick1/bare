@@ -82,6 +82,8 @@ mod keep_items_tests;
 #[cfg(test)]
 mod keep_static_tests;
 #[cfg(test)]
+mod keep_vertical_tests;
+#[cfg(test)]
 mod list_number_tests;
 mod memo;
 pub mod scroll;
@@ -184,6 +186,8 @@ pub struct Cx<'a> {
     /// The styles for vertical text, when the page has some, the flow that runs now, and the widths of the boxes of another flow (`flow.rs`).
     pub(crate) flows: Option<&'a flow::Flows<'a>>,
     pub(crate) flow: bare_css::flow::Flow,
+    /// How many boxes around this one have another flow than the box around them (`flow::within`).
+    pub(crate) turns: u32,
     pub(crate) across: Fast<f32>,
 }
 
@@ -239,7 +243,7 @@ pub fn layout_uncull(doc: &Document, styles: &Styles, viewport: (f32, f32), budg
 
 #[allow(clippy::too_many_arguments)]
 fn context<'a>(doc: &'a Document, styles: &'a Styles, out: Vec<fragment::Fragment>, lines: Lines, flows: Option<&'a flow::Flows<'a>>, budget: u64, probe: Option<NodeId>, uncull: bool, keep: Option<keep::Keep<'a>>) -> Cx<'a> {
-    Cx { lines, flows, flow: Default::default(), across: Fast::default(), tree: boxes::Tree::new(doc, styles), out, depth: 0, marker: None, number: 0, sizes: Fast::default(), measuring: 0, spare: Vec::new(), floats: Default::default(), bars: Fast::default(), again: 0, rel: Fast::default(), fixed: false, waiting: 0, unknown: Default::default(), work: 0, budget, scrolls: 0, items: 0, memo_from: if probe.is_some() { u64::MAX } else { memo::start().min(budget) }, open: 0, fx: Vec::new(), memo: Default::default(), probe, tracks: None, uncull, counting: false, keep, next: keep::Next::No, statics: 0, sets: 0, subs: Default::default() }
+    Cx { lines, flows, flow: Default::default(), turns: 0, across: Fast::default(), tree: boxes::Tree::new(doc, styles), out, depth: 0, marker: None, number: 0, sizes: Fast::default(), measuring: 0, spare: Vec::new(), floats: Default::default(), bars: Fast::default(), again: 0, rel: Fast::default(), fixed: false, waiting: 0, unknown: Default::default(), work: 0, budget, scrolls: 0, items: 0, memo_from: if probe.is_some() { u64::MAX } else { memo::start().min(budget) }, open: 0, fx: Vec::new(), memo: Default::default(), probe, tracks: None, uncull, counting: false, keep, next: keep::Next::No, statics: 0, sets: 0, subs: Default::default() }
 }
 
 fn layout_with<'a>(doc: &'a Document, styles: &'a Styles, viewport: (f32, f32), budget: u64, probe: Option<NodeId>, uncull: bool, mut keep: Option<keep::Keep<'a>>) -> Layout {

@@ -47,7 +47,7 @@ pub fn sizes(cx: &mut Cx, node: NodeId) -> (f32, f32) {
     if cx.depth >= MAX_DEPTH {
         return (0.0, 0.0);
     }
-    if cx.keep.is_some() && cx.flows.is_none() {
+    if cx.keep.is_some() && cx.turns == 0 {
         return cx.kept_sizes(node);
     }
     measure(cx, node)
