@@ -1275,11 +1275,14 @@ impl<E: Eng> Dom<E> {
         let vp = self.plat.s.borrow().viewport;
         let mut cache = self.computed.cache.borrow_mut();
         let Some(built) = cache.as_mut().filter(|b| b.vp == vp && self.computed.builds.get() == builds) else { return Ok(None) };
-        // The kept last cascade is this one, from before the changes: it does not match the document now. With no reads nobody asks for it.
+        // The kept last cascade is this one, from before the changes. With no reads yet the frame updates it in place, with no copy, and the first
+        // read starts from it.
+        let mut held = false;
         if !self.computed.reads.get() {
             for last in &mut built.last {
                 if last.as_ref().is_some_and(|l| Rc::ptr_eq(&l.2, styles)) {
                     *last = None;
+                    held = true;
                 }
             }
             if built.last[0].is_none() {
@@ -1287,7 +1290,7 @@ impl<E: Eng> Dom<E> {
             }
         }
         // The next read updates its own: this frame takes a copy.
-        let styles = Rc::make_mut(styles);
+        let st = Rc::make_mut(styles);
         let doc = self.doc.borrow();
         if doc.live_len() > self.computed.lim.get().max_nodes {
             return Err(self.lim("computed-nodes"));
@@ -1302,7 +1305,15 @@ impl<E: Eng> Dom<E> {
                 return Ok(None);
             }
         }
-        restyle_marks::<E>(it, &built.rules, &doc, styles, marks, old, new, None)
+        let changed = restyle_marks::<E>(it, &built.rules, &doc, st, marks, old, new, None)?;
+        if held && changed.is_some() && built.edits.is_empty() && built.trees.is_empty() && !built.refont {
+            let key = (doc.style_revision(), doc.text_revision(), doc.len(), doc.user().revision, None);
+            built.last[0] = Some((key, true, styles.clone()));
+            built.read = Some(new.clone());
+            drop(doc);
+            self.doc.borrow_mut().track_damage(DAMAGE_STYLE);
+        }
+        Ok(changed)
     }
 
     /// `snapshot` of an element with no style in the cascade of the reads (it is inside `display: none`): the cascade of the reads,
