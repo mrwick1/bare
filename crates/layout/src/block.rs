@@ -65,6 +65,10 @@ pub struct Strut {
 }
 
 impl Strut {
+    pub(crate) fn of(margin: f32) -> Strut {
+        Strut { positive: margin.max(0.0), negative: margin.min(0.0) }
+    }
+
     pub fn add(&mut self, margin: f32) {
         self.positive = self.positive.max(margin);
         self.negative = self.negative.min(margin);
@@ -1111,7 +1115,7 @@ pub(crate) fn children(cx: &mut Cx, node: NodeId, space: Space, top_open: bool, 
                     cleared(cx, b, space, forced, &mut kids, here, y, (dx, dy), part);
                     continue;
                 }
-                let done = if stable && cx.floats.is_empty() {
+                let done = if stable && forced.is_none() {
                     cx.stable_child(&mut cursor, b, space, forced, pos)
                 } else {
                     sized(cx, b, space, forced, None, pos)
@@ -1234,10 +1238,14 @@ fn avoid_floats(cx: &mut Cx, node: NodeId, space: Space, pos: Pos) -> (Option<(f
     let style = cx.tree.style(node);
     let mt = resolve(cx, style.get(Property::MarginTop), Some(space.width)).unwrap_or(0.0);
     let top = pos.y + pos.strut.with(Strut { positive: mt.max(0.0), negative: mt.min(0.0) }).sum();
+    if cx.floats.past(top) {
+        return (None, None);
+    }
     let (left, right) = clear_sides(style);
     let mut y = cx.floats.clear(left, right).map_or(top, |c| top.max(c));
     let mut forced = None;
-    if own_context(cx, node) {
+    // With no float at its top, the size of its content does not count.
+    if own_context(cx, node) && cx.floats.band(y, 0.0, pos.x, pos.x + space.width) != (pos.x, pos.x + space.width) {
         let (border, padding) = border_padding(cx, style, space.width);
         let bp = border.horizontal() + padding.horizontal();
         let (w, _, _) = widths(cx, node, style, space.width, bp);
