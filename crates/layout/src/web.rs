@@ -149,7 +149,7 @@ pub fn text_requests(doc: &Document, styles: &Styles) -> Vec<u16> {
                 for c in text.chars().map(|c| if c.is_ascii_whitespace() { ' ' } else { c }) {
                     let new = if c.is_ascii() { std::mem::replace(seen, *seen | 1 << c as u32) & 1 << c as u32 == 0 } else { others.insert((chain, c)) };
                     if new {
-                        with(|r| r.pick(chain, c));
+                        with(|r| r.ask(chain, c));
                     }
                 }
             }
@@ -715,6 +715,39 @@ impl Registry {
             }
         }
         (self.other(ch, c, false).map_or(Pick::Built, Pick::Web), asked)
+    }
+
+    /// Ask for the file of the face that draws a letter, if it is not loaded. It stops there: `pick` would load an installed font for the time until
+    /// the file is here.
+    fn ask(&self, chain: u16, c: char) {
+        let chains = self.chains.borrow();
+        let Some(ch) = chains.get(chain as usize) else { return };
+        let has = |n: u16| self.insts.borrow()[n as usize].tables.has(c);
+        for fam in &ch.fams {
+            match fam {
+                Fam::Installed { name, slot } => {
+                    if self.installed_for(name, slot, ch).is_some_and(has) {
+                        return;
+                    }
+                }
+                Fam::Rules { faces, slots } => {
+                    let set = self.set.borrow();
+                    let Some((k, wf)) = faces.iter().enumerate().find_map(|(k, &f)| set.face(f).filter(|w| covers(&w.face, c)).map(|w| (k, w))) else { continue };
+                    match &wf.state {
+                        State::Unloaded => {
+                            let mut w = self.wanted.borrow_mut();
+                            if !w.contains(&faces[k]) {
+                                w.push(faces[k]);
+                            }
+                            return;
+                        }
+                        State::Loading => return,
+                        State::Loaded(_) | State::Installed(..) if self.loaded_for(faces[k], &slots[k], ch).is_some_and(has) => return,
+                        _ => {}
+                    }
+                }
+            }
+        }
     }
 
     /// The instance of an installed font for a letter that no family of the list has.
