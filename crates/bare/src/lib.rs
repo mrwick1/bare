@@ -236,6 +236,8 @@ mod browser_first_letter_kept_tests;
 #[cfg(test)]
 mod browser_page_bar_tests;
 #[cfg(test)]
+mod browser_read_layout_again_tests;
+#[cfg(test)]
 mod browser_kept_read_tests;
 #[cfg(test)]
 mod browser_frame_damage_tests;
