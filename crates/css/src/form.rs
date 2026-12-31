@@ -268,9 +268,32 @@ fn owner(doc: &Document, el: NodeId) -> Option<NodeId> {
     None
 }
 
-/// The form of a `<button>` whose `type` changes: `:default` of its other buttons reads it.
-pub(crate) fn button_form(doc: &Document, el: NodeId, name: &str) -> Option<NodeId> {
-    if name == "type" && doc.is_html(el, "button") { owner(doc, el) } else { None }
+/// The top of the tree of `el`: the document, a shadow root, or the top of a part that is in no document.
+fn tree_top(doc: &Document, el: NodeId) -> NodeId {
+    std::iter::successors(Some(el), |&n| doc.parent(n)).last().unwrap_or(el)
+}
+
+/// The `select` of an `option` or `optgroup`: when one option changes, another one can be the one that the select shows.
+pub(crate) fn select_of(doc: &Document, el: NodeId) -> Option<NodeId> {
+    if !is_any(doc, el, &["option", "optgroup"]) {
+        return None;
+    }
+    std::iter::successors(doc.parent(el), |&n| doc.parent(n)).find(|&p| doc.is_html(p, "select"))
+}
+
+/// Is `el` a radio button?
+pub(crate) fn radio(doc: &Document, el: NodeId) -> bool {
+    doc.is_html(el, "input") && kind(doc, el) == "radio"
+}
+
+/// The controls whose `:default` or `:indeterminate` can change with the `type`, the `name` or the checkedness of `el`: the radio buttons of its form (or of
+/// its tree when it has none), and the buttons of the form when its `type` changed (`typed`). One walk of the form or of the tree.
+pub(crate) fn group(doc: &Document, el: NodeId, typed: bool) -> Vec<NodeId> {
+    // A script can put a form in a form, and `:default` of the outer one reads the buttons of the inner one.
+    let form = std::iter::successors(owner(doc, el), |&f| owner(doc, f)).last();
+    let top = form.unwrap_or_else(|| tree_top(doc, el));
+    let button = |n| typed && form.is_some() && submit_button(doc, n);
+    std::iter::successors(next(doc, top, top), |&n| next(doc, top, n)).filter(|&n| radio(doc, n) || button(n)).collect()
 }
 
 fn submit_button(doc: &Document, el: NodeId) -> bool {
@@ -329,11 +352,9 @@ fn indeterminate(doc: &Document, el: NodeId) -> bool {
                 return true;
             }
             // The group: the radios with this name that have the same form owner.
-            let (form, mut at) = (owner(doc, el), doc.root());
-            let top = form.unwrap_or(at);
-            if form.is_some() {
-                at = top;
-            }
+            let form = owner(doc, el);
+            let top = form.unwrap_or_else(|| tree_top(doc, el));
+            let mut at = top;
             while let Some(n) = next(doc, top, at) {
                 at = n;
                 if doc.is_html(n, "input")

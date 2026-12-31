@@ -22,6 +22,8 @@ mod restyle_part_tests;
 #[cfg(test)]
 mod restyle_state_tests;
 #[cfg(test)]
+mod restyle_form_tests;
+#[cfg(test)]
 mod style_pairs_tests;
 #[cfg(test)]
 mod at_rules_calc_tests;
