@@ -393,7 +393,7 @@ fn want(images: &mut Images, b: &crate::browser_any::AnyBrowser, doc: &Document,
 
 impl Page {
     /// How far the document is (`Browser::ready_level`); 0 while it loads. Pictures start at `interactive` and are looked for again at `load`.
-    fn images_level(&mut self) -> u8 {
+    pub(crate) fn images_level(&mut self) -> u8 {
         match &mut self.source {
             // A page that stopped (a fatal error of a script) keeps its tree: the pictures in it still load.
             Source::Session(s) if s.loading().is_none() => {

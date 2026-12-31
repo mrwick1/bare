@@ -147,13 +147,14 @@ pub fn text_requests(doc: &Document, styles: &Styles) -> Vec<u16> {
                 let Some(chain) = Face::of(tree.style(n)).chain() else { continue };
                 // All its letters count as asked for when no family of the list has a file to load.
                 let seen = ascii.entry(chain).or_insert_with(|| if with(|r| r.unloaded(chain)) == Some(true) { 0 } else { u128::MAX });
-                if *seen == u128::MAX {
+                if *seen == u128::MAX && text.is_ascii() {
                     continue;
                 }
                 for c in text.chars().map(|c| if c.is_ascii_whitespace() { ' ' } else { c }) {
                     let new = if c.is_ascii() { std::mem::replace(seen, *seen | 1 << c as u32) & 1 << c as u32 == 0 } else { others.insert((chain, c)) };
-                    if new {
-                        with(|r| r.ask(chain, c));
+                    if new && with(|r| r.ask(chain, c)) == Some(true) {
+                        // Most letters are in the face that was asked for now: they need no look.
+                        *seen |= with(|r| r.settled(chain)).unwrap_or(0);
                     }
                 }
             }
@@ -728,37 +729,49 @@ impl Registry {
         faces.flatten().any(|&f| set.face(f).is_some_and(|w| matches!(w.state, State::Unloaded)))
     }
 
-    /// Ask for the file of the face that draws a letter, if it is not loaded. It stops there: `pick` would load an installed font for the time until
-    /// the file is here.
-    fn ask(&self, chain: u16, c: char) {
+    /// Ask for the file of the face that draws a letter, if it is not loaded. Gives whether it is a new one.
+    fn ask(&self, chain: u16, c: char) -> bool {
+        let Some(f) = self.missing(chain, c) else { return false };
+        let mut w = self.wanted.borrow_mut();
+        let new = !w.contains(&f);
+        if new {
+            w.push(f);
+        }
+        new
+    }
+
+    /// The ASCII letters that need no other file than the ones that were asked for.
+    fn settled(&self, chain: u16) -> u128 {
+        let done = |b: &u8| self.missing(chain, *b as char).is_none_or(|f| self.wanted.borrow().contains(&f));
+        (0..128).filter(done).fold(0, |m, b| m | 1 << b)
+    }
+
+    /// The face that draws a letter, when its file is not loaded and not on its way. It stops there: `pick` would load an installed font for the
+    /// time until the file is here.
+    fn missing(&self, chain: u16, c: char) -> Option<u16> {
         let chains = self.chains.borrow();
-        let Some(ch) = chains.get(chain as usize) else { return };
+        let ch = chains.get(chain as usize)?;
         let has = |n: u16| self.insts.borrow()[n as usize].tables.has(c);
         for fam in &ch.fams {
             match fam {
                 Fam::Installed { name, slot } => {
                     if self.installed_for(name, slot, ch).is_some_and(has) {
-                        return;
+                        return None;
                     }
                 }
                 Fam::Rules { faces, slots } => {
                     let set = self.set.borrow();
                     let Some((k, wf)) = faces.iter().enumerate().find_map(|(k, &f)| set.face(f).filter(|w| covers(&w.face, c)).map(|w| (k, w))) else { continue };
                     match &wf.state {
-                        State::Unloaded => {
-                            let mut w = self.wanted.borrow_mut();
-                            if !w.contains(&faces[k]) {
-                                w.push(faces[k]);
-                            }
-                            return;
-                        }
-                        State::Loading => return,
-                        State::Loaded(_) | State::Installed(..) if self.loaded_for(faces[k], &slots[k], ch).is_some_and(has) => return,
+                        State::Unloaded => return Some(faces[k]),
+                        State::Loading => return None,
+                        State::Loaded(_) | State::Installed(..) if self.loaded_for(faces[k], &slots[k], ch).is_some_and(has) => return None,
                         _ => {}
                     }
                 }
             }
         }
+        None
     }
 
     /// The instance of an installed font for a letter that no family of the list has.

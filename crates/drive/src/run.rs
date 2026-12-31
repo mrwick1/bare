@@ -1731,6 +1731,9 @@ fn settle(p: &mut Page, end: Instant) -> (Option<String>, Vec<Log>) {
             }
         }
         if !r.ran {
+            if r.idle.is_err() {
+                p.look_ahead();
+            }
             p.nap(r.next, Duration::from_millis(5), Duration::from_millis(20));
         }
     };

@@ -1442,6 +1442,13 @@ impl<E: Eng> Browser<E> {
         Ok(styles)
     }
 
+    /// The cascade of a page that still loads and shows nothing. It starts no transition and no animation: the first frame does. That frame updates
+    /// this cascade for the changes after it.
+    pub fn styles_ahead(&mut self) -> R<E, std::rc::Rc<bare_css::cascade::Styles>> {
+        let dom = self.dom.clone();
+        self.it.host_scope_o(|it| dom.cascade_ahead(it))
+    }
+
     /// The window frame with `styles`, the cascade of the page now (`restyle`). Its layout keeps what the next `refresh` can use again.
     /// The new layout writes in the memory of `old`, the frame that this one replaces.
     pub fn render_with(&mut self, styles: std::rc::Rc<bare_css::cascade::Styles>, old: Option<Frame>) -> R<E, Frame> {

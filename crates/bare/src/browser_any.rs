@@ -210,6 +210,7 @@ fwd_try! {
     (&mut) fn refresh(f: &mut Frame) -> Option<Change>;
     (&mut) fn render_with(styles: Rc<Styles>, old: Option<Frame>) -> Frame;
     (&mut) fn restyle() -> Rc<Styles>;
+    (&mut) fn styles_ahead() -> Rc<Styles>;
     (&mut) fn set_viewport(width: f32, height: f32) -> usize;
     (&mut) fn click_notification(id: u64) -> Option<bool>;
     (&mut) fn click_notification_action(id: u64, action: &str) -> Option<bool>;
