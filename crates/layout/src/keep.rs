@@ -21,7 +21,8 @@
 //! A container can lay an item out two times (its natural height, then the stretched one). So a `Rec` that this layout wrote is not used in
 //! it (`Rec::epoch`): the old fragments are not the ones that it is about.
 
-use crate::block::{Done, Pos, Space};
+use crate::block::{Done, Pos, Space, Strut};
+use crate::boxes::Kind as Of;
 use crate::fragment::{Fragment, Kind, Rect};
 use crate::{Cx, Fast};
 use bare_html::dom::NodeId;
@@ -79,6 +80,7 @@ pub(crate) struct Entry {
     statics: u32,
     waiting: u32,
     fixed: bool,
+    floats: (u32, u32),
     clean: bool,
 }
 
@@ -332,7 +334,7 @@ impl Cx<'_> {
     /// `block::sized` for the child block `b` of a stable parent: its kept result when it can be used, else a new layout that is kept.
     #[inline(never)]
     pub(crate) fn stable_child(&mut self, cursor: &mut Option<Cursor>, b: NodeId, space: Space, forced: Option<(f32, f32, f32)>, pos: Pos) -> Done {
-        match self.reuse(cursor, b, space) {
+        match self.reuse(cursor, b, space, pos) {
             Ok(done) => done,
             Err(old) => {
                 self.next = old;
@@ -346,7 +348,7 @@ impl Cx<'_> {
 
     /// The child block `b` of a stable parent, before its layout: copy its kept result when it can be used, else give what
     /// `block::sized` needs to keep a new one.
-    pub(crate) fn reuse(&mut self, cursor: &mut Option<Cursor>, b: NodeId, space: Space) -> Result<Done, Next> {
+    fn reuse(&mut self, cursor: &mut Option<Cursor>, b: NodeId, space: Space, pos: Pos) -> Result<Done, Next> {
         let Some(c) = cursor.as_mut() else { return Err(Next::Fresh) };
         let Some((old, dirty)) = self.keep.as_ref().and_then(|k| k.old.as_ref()) else { return Err(Next::Fresh) };
         // Find the old fragment of `b` among the old children that are left.
@@ -364,8 +366,8 @@ impl Cx<'_> {
         let end = old[i as usize].end;
         c.at = end;
         let keep = self.keep.as_ref().expect("checked");
-        let usable = !dirty.get(b.index()).copied().unwrap_or(true) && self.floats.is_empty() && self.marker.is_none() && self.again == 0;
-        let Some(&r) = keep.rec(b).filter(|r| usable && r.epoch != keep.kept.epoch && r.width == space.width.to_bits() && (r.free || r.height == space.height.map(f32::to_bits)) && r.depth == self.depth as u32 && r.number == self.number) else {
+        let usable = !dirty.get(b.index()).copied().unwrap_or(true) && self.marker.is_none() && self.again == 0;
+        let Some(&r) = keep.rec(b).filter(|r| usable && r.epoch != keep.kept.epoch && r.width == space.width.to_bits() && (r.free || r.height == space.height.map(f32::to_bits)) && r.depth == self.depth as u32 && r.number == self.number && (self.floats.is_empty() || self.below_floats(b, pos, r, &old[i as usize..end as usize]))) else {
             // The fragments of an item that was put back are not the ones that the `Rec`s inside it are about.
             let put = keep.kept.item(b) == Item::Put;
             return Err(if put { Next::Fresh } else { Next::Old(i) });
@@ -390,6 +392,47 @@ impl Cx<'_> {
             self.put_back(from as usize);
         }
         Ok(Done { fragment: from as usize, ..r.done })
+    }
+
+    /// Is no float of the formatting context next to the kept block `b`, at `pos`? `all`: its fragments.
+    #[inline(never)]
+    fn below_floats(&self, b: NodeId, pos: Pos, r: &Rec, all: &[Fragment]) -> bool {
+        if crate::block::own_context(self, b) {
+            return true;
+        }
+        let margin = r.done.margin_top;
+        let top = pos.y + pos.strut.with(Strut::of(margin)).with(r.done.top).sum();
+        if self.floats.bottom().is_some_and(|b| b > top) {
+            return false;
+        }
+        // A negative margin can move a block inside it up, next to a float.
+        let base = all[0].end as usize - all.len();
+        let mut open: Vec<(usize, f32)> = Vec::new();
+        let mut i = 1;
+        while let Some(f) = all.get(i) {
+            while open.last().is_some_and(|o| o.0 <= i) {
+                open.pop();
+            }
+            let (end, y) = (f.end as usize - base, open.last().map_or(0.0, |o| o.1) + f.rect.y);
+            i += 1;
+            if f.kind != Kind::Box {
+                continue;
+            }
+            match self.tree.kind(f.node) {
+                Of::Inline => {}
+                // Its content has its own floats, and its line is not above the block.
+                Of::Atomic | Of::OutOfFlow => {
+                    i = end;
+                    continue;
+                }
+                _ if y < 0.0 => return false,
+                _ => {}
+            }
+            if end > i {
+                open.push((end, y));
+            }
+        }
+        true
     }
 
     /// Put back the offsets and scrollbars that the kept subtree at `from` wrote by node.
@@ -424,13 +467,14 @@ impl Cx<'_> {
             statics: self.statics,
             waiting: self.waiting,
             fixed: std::mem::take(&mut self.fixed),
-            clean: self.floats.is_empty() && self.marker.is_none() && self.again == 0,
+            floats: self.floats.mark(),
+            clean: self.marker.is_none() && self.again == 0,
         }
     }
 
     /// The end of the layout of a stable block: keep its result, or forget it when it read state that the `Rec` does not hold.
     pub(crate) fn keep_result(&mut self, node: NodeId, space: Space, e: Entry, done: &Done) {
-        let ok = e.clean && self.floats.is_empty() && self.marker.is_none() && self.waiting >= e.waiting;
+        let ok = e.clean && self.floats.mark() == e.floats && self.marker.is_none() && self.waiting >= e.waiting;
         let fixed = self.fixed;
         self.fixed |= e.fixed;
         let unknown = self.unknown.get().wrapping_sub(e.unknown);

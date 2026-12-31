@@ -52,11 +52,14 @@ pub struct Floats {
     bottom_right: Option<f32>,
     /// The same as `steps`, but for lines, once a float has a `shape-outside`.
     lines: Option<Box<Vec<Step>>>,
+    /// How many floats there are, and how many questions were about a place above the bottom of the lowest one (`mark`).
+    count: u32,
+    met: std::cell::Cell<u32>,
 }
 
 impl Default for Floats {
     fn default() -> Floats {
-        Floats { steps: Vec::new(), last_top: f32::NEG_INFINITY, bottom_left: None, bottom_right: None, lines: None }
+        Floats { steps: Vec::new(), last_top: f32::NEG_INFINITY, bottom_left: None, bottom_right: None, lines: None, count: 0, met: std::cell::Cell::new(0) }
     }
 }
 
@@ -105,6 +108,19 @@ impl Floats {
         self.steps.is_empty()
     }
 
+    /// Are all floats above `y`? Then a box from `y` down is laid out as with no float.
+    pub fn past(&self, y: f32) -> bool {
+        let past = self.bottom().is_none_or(|b| b <= y);
+        if !past {
+            self.met.set(self.met.get().wrapping_add(1));
+        }
+        past
+    }
+
+    /// The same mark before and after the layout of a block: it placed no float, and no float was next to it.
+    pub fn mark(&self) -> (u32, u32) {
+        (self.count, self.met.get())
+    }
 
     /// `band` for a line: it goes around the shapes of the floats, and not around their boxes.
     pub fn line_band(&self, y: f32, h: f32, left: f32, right: f32) -> (f32, f32) {
@@ -179,6 +195,7 @@ impl Floats {
                 }
             }
         }
+        self.count = self.count.wrapping_add(1);
         let side = if is_left { &mut self.bottom_left } else { &mut self.bottom_right };
         *side = Some(side.map_or(y + h, |b| b.max(y + h)));
         self.last_top = y;
