@@ -165,6 +165,7 @@ impl<E: Eng> Dom<E> {
             let s = &mut *self.motion.s.borrow_mut();
             let Some(l) = s.live.get_mut(&id).filter(|l| !l.cancelled) else { return Ok(()) };
             s.stale = true;
+            self.motion.moved.set(true);
             l.rate = if rate == 0.0 { 1.0 } else { rate };
             l.paused = (!hold.is_nan()).then_some(now);
             l.start = if hold.is_nan() { start } else { now - hold / l.rate } + l.delay_ms / l.rate;
@@ -205,6 +206,7 @@ impl<E: Eng> Dom<E> {
             let s = &mut *self.motion.s.borrow_mut();
             let Some(l) = s.live.get_mut(&id).filter(|l| !l.cancelled) else { return Ok(()) };
             s.stale = true;
+            self.motion.moved.set(true);
             let ended = l.done;
             let cut = l.active(now);
             let transition = if let Kind::Transition { name, .. } = &l.kind {

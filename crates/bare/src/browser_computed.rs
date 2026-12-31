@@ -204,7 +204,7 @@ pub(crate) struct Built {
     motion: Cell<Option<bool>>,
     /// `Some` when `last[0]` is the cascade of the reads: the document logs its changes for it (`DAMAGE_STYLE`), and the next read
     /// restyles only what they reach. The user state chains (`chains`) of that cascade.
-    read: Option<[Vec<NodeId>; 3]>,
+    pub(crate) read: Option<[Vec<NodeId>; 3]>,
     /// The style rules that use what the engine does not model (`content-visibility`, `display: contents`). `None`: such a value is
     /// where these rules cannot show it (a shadow tree sheet, a nested rule), so it may apply to any element. Read by `checkVisibility` only.
     pub(crate) odd: OnceCell<Option<Vec<crate::browser_element::OddRule>>>,
@@ -904,9 +904,7 @@ impl<E: Eng> Dom<E> {
     }
 
     fn cascade_with(&self, it: &mut E::Vm, want: Option<NodeId>, keep: bool) -> R<E, Rc<Styles>> {
-        if want.is_none() {
-            self.motion_before();
-        }
+        let quiet = want.is_none() && self.motion_before();
         let mut styles = self.cascade_inner(it, want, keep, None)?;
         // The rules read the sizes of the containers: lay out and style again until they stay. A window frame does it with its own layout.
         if want.is_none() && !keep && self.asks_containers() {
@@ -914,6 +912,12 @@ impl<E: Eng> Dom<E> {
                 let lay = self.layout_shared(it, &styles)?;
                 if !self.contain(&styles, &lay.layout) {
                     break;
+                }
+                if quiet {
+                    // The page changed after all: from the start, with its own values.
+                    self.motion.moved.set(true);
+                    drop(styles);
+                    return self.cascade_with(it, want, keep);
                 }
                 styles = self.cascade_inner(it, None, false, None)?;
             }
@@ -1173,6 +1177,9 @@ impl<E: Eng> Dom<E> {
         let marks = old.as_ref().filter(|_| read).and_then(|_| doc.take_damage(DAMAGE_STYLE));
         drop(doc);
         let doc = self.doc.borrow();
+        if slot == 0 && !self.motion.moved.get() && (built.refont || !built.edits.is_empty() || !built.trees.is_empty() || !marks.as_ref().is_some_and(|m| built.rules.unread(&doc, m))) {
+            self.motion.moved.set(true);
+        }
         if let (Some(old), Some(marks), Some((k, true, styles))) = (old, marks, built.last[0].as_mut()) {
             // A window frame can hold the same styles and update them for itself (`restyle_frame`). Then this read takes a copy: a copy of the
             // tables costs far less than a cascade of the page.
@@ -1314,6 +1321,7 @@ impl<E: Eng> Dom<E> {
             built.read = Some(new.clone());
             drop(doc);
             self.doc.borrow_mut().track_damage(DAMAGE_STYLE);
+            self.motion.moved.set(true);
         }
         Ok(changed)
     }

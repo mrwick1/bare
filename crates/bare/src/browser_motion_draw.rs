@@ -21,7 +21,7 @@ use bare_css::motion::INFINITE;
 use bare_css::parser::parse_declarations;
 use bare_css::transform::{Func, list_text};
 use bare_css::values::{Length, Property, Value as Cv};
-use bare_html::dom::NodeId;
+use bare_html::dom::{DAMAGE_STYLE, NodeId};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -300,20 +300,45 @@ impl<E: Eng> Dom<E> {
     }
 
     /// Before a cascade: a page that changed shows its own values (`motion_seen` looks at them), any other page the values of now.
-    pub(crate) fn motion_before(&self) {
+    /// `true` when it changed and no rule reads the change (`motion_quiet`).
+    pub(crate) fn motion_before(&self) -> bool {
+        let quiet = self.motion_quiet();
         let none = |s: &State| s.live.is_empty() && s.shown.is_empty();
         if none(&self.motion.s.borrow()) {
-            return;
+            return quiet;
         }
         if !self.motion_key_changed(self.motion_key()) {
-            self.motion_sample(false);
-            return;
+            let now = self.motion_time();
+            let old = quiet && self.motion.s.borrow().sampled != now;
+            self.motion_sample(old);
+            return quiet;
         }
         let shown = std::mem::take(&mut self.motion.s.borrow_mut().shown);
         let mut doc = self.doc.borrow_mut();
         for n in shown {
             doc.set_animated(n, None);
         }
+        false
+    }
+
+    /// The page changed since the last look, and no rule reads what changed (a script that numbers the elements): there is nothing to look at.
+    fn motion_quiet(&self) -> bool {
+        let key = self.motion_key();
+        let mut s = self.motion.s.borrow_mut();
+        let Some(last) = s.last_key.filter(|l| *l != key && (l.1, l.2, l.3, l.4) == (key.1, key.2, key.3, key.4)) else { return false };
+        let doc = self.doc.borrow();
+        let quiet = !self.motion.moved.get()
+            && !self.style.has_pending.get()
+            && last.0 < key.0
+            && self.computed.cache.borrow().as_ref().filter(|b| b.read.is_some()).zip(doc.damage(DAMAGE_STYLE)).is_some_and(|(b, marks)| b.rules.unread(&doc, marks));
+        #[cfg(test)]
+        let quiet = quiet && !crate::browser_motion_quiet_tests::OFF.get();
+        if quiet {
+            #[cfg(test)]
+            crate::browser_motion_quiet_tests::HITS.set(crate::browser_motion_quiet_tests::HITS.get() + 1);
+            s.last_key = Some(key);
+        }
+        quiet
     }
 
     /// Give the document what the transitions and the animations show now. `force`: also when the last time was just now.

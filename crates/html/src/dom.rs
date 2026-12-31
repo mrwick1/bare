@@ -1825,6 +1825,12 @@ impl Document {
         Some(marks)
     }
 
+    /// The changes that `take_damage` would give now. They stay in the log.
+    pub fn damage(&self, reader: usize) -> Option<&[Mark]> {
+        let d = self.watcher.as_ref()?.damage.as_ref()?;
+        Some(&d.marks[(d.at[reader]? - d.start) as usize..])
+    }
+
     /// A copy of the log (for a host test that looks at the page without taking the changes).
     pub fn peek_damage(&self) -> SavedDamage {
         SavedDamage(self.watcher.as_ref().and_then(|h| h.damage.clone()))

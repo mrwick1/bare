@@ -1,0 +1,98 @@
+//! A change that no rule reads (a script that numbers the elements) does not make the animations look at the page (`motion_quiet`).
+
+use crate::browser::*;
+use crate::eng_new::Peek;
+use crate::js_limits::{EvalLimits, HeapLimits};
+use bare_html::tree;
+
+thread_local! {
+    /// Turns `motion_quiet` off, and counts what it saves.
+    pub static OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub static HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+const PAGE: &str = "<!doctype html><style>\
+    @keyframes k{from{left:0px;opacity:.2}to{left:100px;opacity:1}}@keyframes s{to{width:90px}}\
+    i{display:block;position:relative;height:9px;width:20px}.k{animation:k 400ms linear infinite}.s{animation:s 300ms linear 2}\
+    .t{transition:all 200ms linear}.w{width:60px}.c{color:rgb(200,0,0)}.h{display:none}[data-on]{opacity:.5}[data-on] i{color:rgb(0,0,200)}\
+    .r:has([data-has]){width:70px}.q{container-type:inline-size}@container (min-width:50px){b{height:4px}}b{transition:height 100ms linear;display:block;height:1px}</style>\
+    <link id=l><style id=x>.c{height:12px}</style>\
+    <i id=e0 class=k></i><i id=e1 class=t><b id=e2></b></i><i id=e3 class='t r'><i id=e4 class=s></i></i><i id=e5 class=q><b id=e6></b></i><i id=e7></i>";
+
+fn js(b: &mut Browser, src: &str) -> String {
+    match b.run_script(src) {
+        Ok(v) => b.it.display(v),
+        Err(e) => panic!("{src}: {e:?}"),
+    }
+}
+
+fn at(virtual_clock: bool) -> Browser {
+    let mut b = Browser::new(tree::parse(PAGE), BrowserLimits::default(), EvalLimits { max_steps: 50_000_000, ..Default::default() }, HeapLimits::default()).expect("browser");
+    if virtual_clock {
+        b.use_virtual_clock_at(1000.0).unwrap();
+    }
+    js(&mut b, "var log=[],E=[0,1,2,3,4,5,6,7].map(i=>document.getElementById('e'+i));\
+        ['transitionrun','transitionend','transitioncancel','animationstart','animationiteration','animationend','animationcancel'].forEach(t=>document.addEventListener(t,e=>log.push(t+e.target.id+(e.propertyName||e.animationName)+Math.round(performance.now()))));\
+        var read=()=>E.map(e=>{const c=getComputedStyle(e);return[c.left,c.opacity,c.width,c.height,c.color]+''}).join(' ');read()");
+    b
+}
+
+#[test]
+fn a_page_with_the_shortcut_moves_as_one_without() {
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut rnd = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    const CLASSES: [&str; 12] = ["k", "s", "t", "t w", "t c", "h", "", "k t w", "r t", "q", "q w", "s t c"];
+    let before = HITS.get();
+    for round in 0..40 {
+        let steps: Vec<(String, f64)> = (0..40)
+            .map(|i| {
+                let e = rnd(8);
+                let change = match rnd(20) {
+                    0..=7 => format!("E[{e}].setAttribute('data-ref','{i}')"),
+                    8 => format!("E[{e}].toggleAttribute('data-on')"),
+                    9 => format!("E[{e}].toggleAttribute('data-has')"),
+                    10..=12 => format!("E[{e}].className='{}'", CLASSES[rnd(12)]),
+                    13 => format!("E[{e}].style.left='{}px'", rnd(4) * 10),
+                    14 => format!("E[{e}].setAttribute('title','{i}');E[{}].className='{}'", rnd(8), CLASSES[rnd(12)]),
+                    15 => format!("document.getElementById('x').media='{}'", ["print", "all"][rnd(2)]),
+                    16 => "document.getElementById('x').textContent+='.c{left:5px}'".to_string(),
+                    17 => format!("E[{e}].remove();E[7].before(E[{e}])"),
+                    18 => format!("document.fonts.size;E[{e}].id='e{e}';E[{e}].className+=' zz'"),
+                    _ => format!("E[{e}].getBoundingClientRect();E[{e}].setAttribute('aria-label','{i}')"),
+                };
+                let read = ["read()", "getComputedStyle(E[3]).width", "E[5].offsetWidth", "1", "document.fonts.size"][rnd(5)];
+                (format!("{change};{read}"), [0.0, 0.0, 20.0, 60.0, 250.0][rnd(5)])
+            })
+            .collect();
+        let (mut a, mut b) = (at(true), at(true));
+        for (i, (step, ms)) in steps.iter().enumerate() {
+            OFF.set(true);
+            let old = js(&mut a, step);
+            a.advance_time(*ms, 100_000).unwrap();
+            let old = (old, js(&mut a, "log+''"));
+            OFF.set(false);
+            let new = js(&mut b, step);
+            b.advance_time(*ms, 100_000).unwrap();
+            let new = (new, js(&mut b, "log+''"));
+            assert_eq!(new, old, "round {round} step {i}: {step}");
+        }
+        assert_eq!(js(&mut a, "read()"), js(&mut b, "read()"), "round {round}");
+    }
+    assert!(HITS.get() - before > 200, "{}", HITS.get() - before);
+}
+
+#[test]
+fn a_script_that_numbers_the_elements_of_an_animated_page_styles_nothing() {
+    for clock in [true, false] {
+        let mut b = at(clock);
+        let work = |b: &Browser| b.dom.computed.cache.borrow().as_ref().unwrap().rules.styled_elements();
+        let before = work(&b);
+        js(&mut b, "for(let i=0;i<50;i++)E.forEach((e,j)=>{e.setAttribute('data-ref',i*8+j);read()})");
+        assert_eq!(work(&b), before, "the animations looked at the page");
+    }
+}

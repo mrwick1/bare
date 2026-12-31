@@ -146,6 +146,8 @@ pub(crate) struct MotionState {
     s: RefCell<State>,
     /// This task or frame asked for the time already (`motion_time`).
     held: std::cell::Cell<bool>,
+    /// Since the last look (`last_key`) a cascade saw a change that can move a style, or an animation had an event or a call of a script.
+    pub(crate) moved: std::cell::Cell<bool>,
     /// The styles that `motion_tracks` works in, for the animations that one cascade starts.
     steps: RefCell<Option<Rc<Styles>>>,
 }
@@ -378,6 +380,7 @@ impl<E: Eng> Dom<E> {
         let key = self.motion_key();
         let mut s = self.motion.s.borrow_mut();
         s.last_key = Some(key);
+        self.motion.moved.set(false);
         s.armed = keyframes || any || !s.live.is_empty() || !s.animations.is_empty();
         if !s.armed {
             s.prev = None;
@@ -658,6 +661,7 @@ impl<E: Eng> Dom<E> {
     /// Run one step of the task of a transition or an animation.
     pub(crate) fn motion_task(&self, it: &mut E::Vm, id: u64, step: u8) -> R<E, ()> {
         let _caller = crate::force::tag("motion task");
+        self.motion.moved.set(true);
         if self.motion.s.borrow().live.get(&id).is_some_and(|l| matches!(l.kind, Kind::Script(_))) {
             return self.motion_script_end(it, id);
         }

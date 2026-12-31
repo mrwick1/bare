@@ -1168,6 +1168,22 @@ impl RuleSet {
         true
     }
 
+    /// Can none of the changes `marks` move a style of the page? Only for attributes (`data-id` when no rule reads it) and for what an animation
+    /// shows. `false` also when it is not known.
+    pub fn unread(&self, doc: &Document, marks: &[Mark]) -> bool {
+        let mut roots = Vec::new();
+        marks.iter().all(|&m| match m {
+            Mark::Animated { .. } | Mark::Pixels { .. } => true,
+            Mark::Attr { el, .. } => {
+                !matches!(*doc.data(el), NodeData::Element { name, .. } if matches!(doc.atom_str(name), "style" | "link" | "base"))
+                    && self.roots(doc, m, &mut roots)
+                    && roots.is_empty()
+                    && (self.scopes.has == Scope::None || !self.reach().has.read(doc, m))
+            }
+            _ => false,
+        })
+    }
+
     /// The roots for the other controls whose form state a change of `el` can move. `typed`: its `type` changed.
     fn form_roots(&self, doc: &Document, el: NodeId, typed: bool, out: &mut Vec<(NodeId, bool)>) {
         if let Some(select) = crate::form::select_of(doc, el) {
