@@ -21,17 +21,19 @@
 //! and the host read a face from a style, and most have no `Cx`. A page with no `@font-face` installs nothing, and `Face::of` pays no
 //! lookup for it. A style whose `font-family` is a keyword (`serif`, `monospace`, `sans-serif`) reads the registry only with installed fonts.
 
+use crate::boxes::{Kind, Tree};
 use crate::face_tables::{FaceTables, Fx};
 use crate::face_wide::is_wide;
 use crate::font::{self, Face, Units, FINE};
-use bare_css::cascade::ComputedStyle;
+use bare_css::cascade::{ComputedStyle, Styles};
 use bare_css::families;
 use bare_css::font_face::Style as Slope;
 use bare_css::font_set::{covers, FontSet, Request, State, WebFace};
 use bare_css::rare::font_list;
 use bare_css::values::{Keyword, Property, Value};
+use bare_html::dom::{Document, NodeData, NodeId};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasherDefault;
 use std::ops::Range;
 use std::rc::Rc;
@@ -124,6 +126,45 @@ pub fn take_requests() -> Vec<u16> {
 pub struct Installed {
     pub face: WebFace,
     pub tables: Arc<FaceTables>,
+}
+
+/// The faces that the text of a page needs and that are not loaded yet (`take_requests`), from its styles alone. A layout can ask for more: the
+/// text of a control and the number of a list item are not in the tree.
+pub fn text_requests(doc: &Document, styles: &Styles) -> Vec<u16> {
+    let tree = Tree::new(doc, styles);
+    // The letters that were asked for, for each chain: ASCII has a bit each.
+    let (mut ascii, mut others) = (HashMap::<u16, u128>::new(), HashSet::new());
+    let mut stack: Vec<NodeId> = tree.root().into_iter().collect();
+    while let Some(n) = stack.pop() {
+        match tree.kind(n) {
+            Kind::None => {}
+            Kind::Text => {
+                let NodeData::Text(span) = *doc.data(n) else { continue };
+                let text = doc.text(span);
+                if text.bytes().all(|b| b.is_ascii_whitespace()) {
+                    continue;
+                }
+                let Some(chain) = Face::of(tree.style(n)).chain() else { continue };
+                // All its letters count as asked for when no family of the list has a file to load.
+                let seen = ascii.entry(chain).or_insert_with(|| if with(|r| r.unloaded(chain)) == Some(true) { 0 } else { u128::MAX });
+                if *seen == u128::MAX {
+                    continue;
+                }
+                for c in text.chars().map(|c| if c.is_ascii_whitespace() { ' ' } else { c }) {
+                    let new = if c.is_ascii() { std::mem::replace(seen, *seen | 1 << c as u32) & 1 << c as u32 == 0 } else { others.insert((chain, c)) };
+                    if new {
+                        with(|r| r.ask(chain, c));
+                    }
+                }
+            }
+            _ => {
+                let at = stack.len();
+                stack.extend(doc.flat_children(n));
+                stack[at..].reverse();
+            }
+        }
+    }
+    take_requests()
 }
 
 /// Are the installed fonts in use in this process?
@@ -678,6 +719,46 @@ impl Registry {
             }
         }
         (self.other(ch, c, false).map_or(Pick::Built, Pick::Web), asked)
+    }
+
+    /// Does a family of the list have a face that is not loaded?
+    fn unloaded(&self, chain: u16) -> bool {
+        let (chains, set) = (self.chains.borrow(), self.set.borrow());
+        let faces = chains.get(chain as usize).into_iter().flat_map(|ch| &ch.fams).filter_map(|f| if let Fam::Rules { faces, .. } = f { Some(faces) } else { None });
+        faces.flatten().any(|&f| set.face(f).is_some_and(|w| matches!(w.state, State::Unloaded)))
+    }
+
+    /// Ask for the file of the face that draws a letter, if it is not loaded. It stops there: `pick` would load an installed font for the time until
+    /// the file is here.
+    fn ask(&self, chain: u16, c: char) {
+        let chains = self.chains.borrow();
+        let Some(ch) = chains.get(chain as usize) else { return };
+        let has = |n: u16| self.insts.borrow()[n as usize].tables.has(c);
+        for fam in &ch.fams {
+            match fam {
+                Fam::Installed { name, slot } => {
+                    if self.installed_for(name, slot, ch).is_some_and(has) {
+                        return;
+                    }
+                }
+                Fam::Rules { faces, slots } => {
+                    let set = self.set.borrow();
+                    let Some((k, wf)) = faces.iter().enumerate().find_map(|(k, &f)| set.face(f).filter(|w| covers(&w.face, c)).map(|w| (k, w))) else { continue };
+                    match &wf.state {
+                        State::Unloaded => {
+                            let mut w = self.wanted.borrow_mut();
+                            if !w.contains(&faces[k]) {
+                                w.push(faces[k]);
+                            }
+                            return;
+                        }
+                        State::Loading => return,
+                        State::Loaded(_) | State::Installed(..) if self.loaded_for(faces[k], &slots[k], ch).is_some_and(has) => return,
+                        _ => {}
+                    }
+                }
+            }
+        }
     }
 
     /// The instance of an installed font for a letter that no family of the list has.
