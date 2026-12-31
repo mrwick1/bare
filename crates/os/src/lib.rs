@@ -24,7 +24,7 @@ pub mod dl {
 pub mod dns;
 pub mod fonts;
 #[cfg(target_os = "macos")]
-mod framework;
+pub mod framework;
 pub mod fs;
 pub mod ipc;
 pub mod metrics;

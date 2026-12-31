@@ -650,6 +650,9 @@ mod fn_source_tests;
 #[path = "feedback_slots_tests.rs"]
 mod feedback_slots_tests;
 #[cfg(test)]
+#[path = "mega_read_tests.rs"]
+mod mega_read_tests;
+#[cfg(test)]
 #[path = "proto_ic_tests.rs"]
 mod proto_ic_tests;
 #[cfg(test)]

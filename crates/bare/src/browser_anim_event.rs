@@ -2,7 +2,7 @@
 //! pages. YouTube's app script reads `AnimationEvent`.
 //!
 //! The interfaces are lazy (`browser_lazy.rs`). `animationName` or `propertyName`, `elapsedTime` and `pseudoElement` are own read-only data
-//! properties of the event, not prototype accessors (deviation, as `ErrorEvent`).
+//! properties of the event, not prototype accessors (deviation, as `ErrorEvent`). `animation` is there only when the constructor gets one.
 
 use crate::eng::{Eng, Ops};
 use crate::browser::*;
@@ -88,5 +88,12 @@ fn ctor<'s, const I: usize, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>,
         return Err(s.type_error(&format!("The provided value is not of type '{}Init'.", NAMES[I])));
     }
     let ev = old::<E, _>(s, |it| build(d, it, I, &ty, flags, &name, elapsed, &pseudo))?;
-    Ok(d.obj_local(s, ev))
+    let ev = d.obj_local(s, ev);
+    if is_object::<E>(s, init) {
+        let v = s.get_str(init, "animation")?;
+        if is_object::<E>(s, v) {
+            s.set_str(ev, "animation", v)?;
+        }
+    }
+    Ok(ev)
 }

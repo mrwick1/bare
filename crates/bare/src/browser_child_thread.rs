@@ -1,9 +1,16 @@
-//! Dedicated workers with isolated heaps. Structured messages cross the thread boundary, and the worker uses the `indexedDB` stores
-//! of its page (`IdbShare`): each host op locks the store of the origin (`browser_idb.rs`).
+//! Dedicated workers with isolated heaps, each on its own thread (`Browser::threads_workers`). Structured messages cross the thread boundary,
+//! and the worker uses the `indexedDB` stores of its page (`IdbShare`): each host op locks the store of the origin (`browser_idb.rs`).
+//!
+//! The page cannot look into a page on another thread. So the worker tells it two things: what it does now (`Level`, for the settle rules of the
+//! page), and its console records, listener reports and diagnostics (`Note`), after each turn.
+//!
+//! Stop. `terminate()` and the end of the page set `control` and drop the `ThreadWorker`. The thread ends after the task that it runs, and
+//! `EvalLimits::max_steps` bounds an endless loop.
 use super::*;
 use bare_js_api::clone::AgentCluster;
 use bare_vex::shared_memory::Test262AgentControl;
-use std::sync::{Mutex, atomic::{AtomicU8, Ordering::{Acquire, Release}}};
+use std::collections::VecDeque;
+use std::sync::{Mutex, atomic::{AtomicU8, Ordering::{AcqRel, Acquire, Release}}};
 use std::thread::{self, Thread};
 use std::time::Duration;
 
@@ -48,7 +55,64 @@ impl Drop for Mailbox {
     }
 }
 
+/// What a worker thread does.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+#[repr(u8)]
+pub(super) enum Level {
+    Idle,
+    /// Only an event stream is open.
+    Streams,
+    /// It waits for the network.
+    Waits,
+    Runs,
+}
+
+/// Output of a worker for its page.
+pub(super) enum Note {
+    Console(ConsoleLevel, String),
+    Report(Report),
+    Line(String),
+}
+
+/// What the worker tells its page, apart from messages.
+struct Status {
+    level: AtomicU8,
+    notes: Mutex<VecDeque<Note>>,
+    max_notes: usize,
+}
+
+impl Status {
+    /// Set the level, and give whether it moved.
+    fn set(&self, to: Level) -> bool {
+        self.level.swap(to as u8, AcqRel) != to as u8
+    }
+
+    /// Keep a note. The oldest goes when the page takes none.
+    fn note(&self, note: Note) {
+        let mut notes = self.notes.lock().unwrap();
+        if notes.len() >= self.max_notes {
+            notes.pop_front();
+        }
+        notes.push_back(note);
+    }
+
+    /// Move the output of the last turn of `b` to the page.
+    fn take_from<E: Eng>(&self, b: &mut Browser<E>, lines: Vec<String>) {
+        let (records, reports) = (b.take_console_records(), b.take_reports());
+        if records.is_empty() && reports.is_empty() && lines.is_empty() {
+            return;
+        }
+        for r in records {
+            self.note(Note::Console(r.level, b.format_console_record(&r).unwrap_or_default()));
+        }
+        reports.into_iter().for_each(|r| self.note(Note::Report(r)));
+        lines.into_iter().for_each(|l| self.note(Note::Line(l)));
+        bare_net::parallel::wake();
+    }
+}
+
 pub(super) struct ThreadWorker {
+    status: Arc<Status>,
     control: Test262AgentControl,
     thread: Thread,
     inbox: Arc<Mailbox>,
@@ -57,9 +121,11 @@ pub(super) struct ThreadWorker {
 }
 
 impl ThreadWorker {
-    pub(super) fn start<E: Eng>(cfg: &Cfg, dom: &Dom<E>, url: &str, of: Of<E::Obj>, from: &str) -> Result<Self, String> {
+    /// Start the thread. Gives the document URL of the worker too.
+    pub(super) fn start<E: Eng>(cfg: &Cfg, dom: &Dom<E>, url: &str, of: Of<E::Obj>, from: &str) -> Result<(Self, String), String> {
         let Of::Worker(_, module) = of else { return Err("the child is not a worker".into()) };
-        let cluster = dom.agent_cluster.get().expect("isolated worker").clone();
+        let cluster = dom.agent_cluster.get().cloned();
+        let live = dom.fetch.live.get();
         let (url, html, inline) = worker_doc(url, module, from)?;
         let mut cfg = cfg.fork();
         if cfg.client.has_embedder_policy() && inline.is_none() {
@@ -73,6 +139,9 @@ impl ThreadWorker {
         let inbox = Arc::new(Mailbox::new(cfg.hub.clone(), max_messages, max_bytes));
         let outbox = Arc::new(Mailbox::new(cfg.hub.clone(), max_messages, max_bytes));
         let finished = Arc::new(AtomicU8::new(0));
+        let told = Arc::new(Status { level: AtomicU8::new(Level::Runs as u8), notes: Mutex::default(), max_notes: dom.max_messages() });
+        let tell = told.clone();
+        let doc_url = url.clone();
         let input = Arc::downgrade(&inbox);
         let output = outbox.clone();
         let status = finished.clone();
@@ -91,9 +160,9 @@ impl ThreadWorker {
                 }
             }
             let mut done = Done(status, false);
-            done.1 = run_worker::<E>(cfg, url, html, inline, cluster, engine, idb, emu, stop, input, output);
+            done.1 = run_worker::<E>(cfg, url, html, inline, cluster, live, engine, idb, emu, stop, input, output, &tell);
         }).map_err(|e| e.to_string())?;
-        Ok(Self { control, thread: worker.thread().clone(), inbox, outbox, finished })
+        Ok((Self { status: told, control, thread: worker.thread().clone(), inbox, outbox, finished }, doc_url))
     }
 
     pub(super) fn post(&self, message: Out) {
@@ -119,7 +188,23 @@ impl ThreadWorker {
     }
 
     pub(super) fn ready(&self) -> bool {
-        self.finished().is_some() || self.outbox.len() != 0
+        self.finished().is_some() || self.outbox.len() != 0 || !self.status.notes.lock().unwrap().is_empty()
+    }
+
+    pub(super) fn notes(&self) -> VecDeque<Note> {
+        std::mem::take(&mut *self.status.notes.lock().unwrap())
+    }
+
+    /// A message that the worker did not take yet is work for it. The inbox first: the worker sets its level before it takes one.
+    pub(super) fn level(&self) -> Level {
+        let posted = self.inbox.len() > 0;
+        match self.status.level.load(Acquire) {
+            0 | 1 if posted => Level::Runs,
+            0 => Level::Idle,
+            1 => Level::Streams,
+            2 => Level::Waits,
+            _ => Level::Runs,
+        }
     }
 }
 
@@ -135,13 +220,15 @@ fn run_worker<E: Eng>(
     url: String,
     html: String,
     inline: Option<String>,
-    cluster: AgentCluster,
+    cluster: Option<AgentCluster>,
+    live: bool,
     engine: wasmi::Engine,
     idb: crate::browser_navigation_storage::IdbShare,
     emu: Option<crate::emulation::Emulation>,
     control: Test262AgentControl,
     inbox: std::sync::Weak<Mailbox>,
     output: Arc<Mailbox>,
+    status: &Status,
 ) -> bool {
     let Ok(mut browser) = Browser::<E>::make(tree::parse(&html), cfg.browser, cfg.env.eval, cfg.env.heap) else { return false };
     browser.attach_storage(idb.storage());
@@ -149,17 +236,23 @@ fn run_worker<E: Eng>(
         return false;
     }
     if control.is_stopped() { return true; }
-    browser.it.start_shared_worker(control.clone());
+    if cluster.is_some() {
+        browser.it.start_shared_worker(control.clone());
+    }
     let dom = browser.dom.clone();
     crate::browser_wasm::adopt_engine(&dom, engine);
-    if dom.agent_cluster.set(cluster).is_err() || dom.kids.worker_parent.set(output).is_err() {
+    if cluster.is_some_and(|c| dom.agent_cluster.set(c).is_err()) || dom.kids.worker_parent.set(output).is_err() {
         return false;
     }
     if browser.it.host_scope_o(|it| crate::browser_worker::install_scope(&dom, it)).is_err() {
         return false;
     }
+    // In a live page a turn waits for no download, so messages and `terminate()` get through (as in `child_browser`).
+    dom.fetch.live.set(live);
+    dom.scripts.split.set(live);
     cfg.depth += 1;
     dom.kids.page.set(cfg.hub.new_page());
+    cfg.hub.on_thread(dom.kids.page.get());
     *dom.kids.cfg.borrow_mut() = Some(Rc::new(cfg.fork()));
     dom.kids.poll.set(true);
     let current = thread::current();
@@ -168,27 +261,51 @@ fn run_worker<E: Eng>(
     if let Some(text) = inline {
         if browser.configure_fetch(crate::browser_fetch::FetchConfig {
             client: cfg.client.fork(), base_url: Some(url.clone()), limits: cfg.fetch,
-        }).is_err() || browser.run_script(&text).is_err() {
+        }).is_err() {
             return false;
         }
+        if let Err(e) = browser.run_script(&text) {
+            status.note(Note::Line(format!("the script threw: {e:?}")));
+        }
     }
+    let site = crate::browser_doc_url::doc_url(&url).ok().map(|u| bare_net::cookie::site_of(&u));
     let mut result = browser.run_page(PageConfig {
         url, client: cfg.client.fork(), limits: cfg.page.clone(), fetch: Some((cfg.client.fork(), cfg.fetch)),
     });
     let mut script_ran = was_inline || result.scripts_run > 0;
     loop {
+        status.take_from(&mut browser, std::mem::take(&mut result.diagnostics));
         if control.is_stopped() || dom.kids.closed.get() { return true; }
-        if !matches!(result.stop, Stop::Settled) { return false; }
+        if !matches!(result.stop, Stop::Settled) {
+            status.note(Note::Line(format!("stopped: {:?}", result.stop)));
+            return false;
+        }
         let Some(input) = inbox.upgrade() else { return true };
-        let messages = input.take();
+        // A live worker that waits for its script has no listener yet: its messages stay in the inbox.
+        let has_messages = (script_ran || !live) && input.len() > 0;
+        let messages = if has_messages {
+            status.set(Level::Runs);
+            input.take()
+        } else {
+            Vec::new()
+        };
         drop(input);
-        let has_messages = !messages.is_empty();
         for m in messages {
             let _ = browser.it.host_scope_o(|it| dom.deliver(it, m, None));
         }
         let due = browser.next_scheduled_due();
-        if !has_messages && !dom.kids.hub_busy() && browser.live_work_of(true) != Some(true) {
+        let work = browser.live_work_of(true);
+        if !has_messages && !dom.kids.hub_busy() && work != Some(true) && due.is_none_or(|t| t > browser.now()) {
             if !script_ran && browser.loaded() { return false; }
+            let level = match work {
+                None => Level::Idle,
+                Some(_) if browser.live_work_of(false).is_none() => Level::Streams,
+                Some(_) => Level::Waits,
+            };
+            // The page can be settled now: it looks again.
+            if status.set(level) {
+                bare_net::parallel::wake();
+            }
             // The idle collection of the worker (`Browser::idle_due`) wakes it too.
             let idle = browser.idle_due().map(|d| d.saturating_duration_since(std::time::Instant::now()));
             match due.map(|t| Duration::from_secs_f64(((t - browser.now()) / 1000.0).clamp(0.0, 60.0))) {
@@ -200,8 +317,16 @@ fn run_worker<E: Eng>(
             }
             if control.is_stopped() { return true; }
             let _ = browser.idle_collect();
+            // Any end of a download wakes each worker: look first, and run a turn only for work of this one.
+            if live {
+                continue;
+            }
+        } else {
+            status.set(Level::Runs);
         }
-        result = browser.resume_page(cfg.client.fork(), cfg.page.clone(), &[]);
+        let mut client = cfg.client.fork();
+        client.set_site(site.clone());
+        result = browser.resume_page(client, cfg.page.clone(), &[]);
         script_ran |= result.scripts_run > 0;
     }
 }

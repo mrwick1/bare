@@ -4,8 +4,9 @@
 #   tools/ship.sh             # merge origin/main, check, push, open the PR if there is none, merge it
 #   tools/ship.sh --release   # the same, then tag the next version (tools/release.sh)
 #
-# Checks: `cargo check --all-targets` of the changed crates and `t` (the tests of the changed files). The release script
-# builds Linux and Windows again before it publishes.
+# Checks: `cargo check --all-targets` of the changed crates and `t` (the tests of the changed files). On archMachine, `cargo` is
+# a queue that runs them on the Mac. A change to a crate with OS or CPU code is checked here, because the Mac does not compile the Linux
+# and x86-64 parts. The release script builds Linux and Windows again before it publishes.
 set -euo pipefail
 
 release=false
@@ -25,11 +26,16 @@ git merge -q --no-edit origin/main
 changed=$(git diff --name-only origin/main...HEAD)
 [[ -n $changed ]] || { echo 'ship: no change against origin/main' >&2; exit 1; }
 
-packages=()
+packages=() dirs=()
 for dir in $(grep -o '^crates/[^/]*' <<<"$changed" | sort -u); do
-    [[ -f $dir/Cargo.toml ]] && packages+=(-p "$(sed -n 's/^name = "\(.*\)"/\1/p' "$dir/Cargo.toml" | head -1)")
+    [[ -f $dir/Cargo.toml ]] && dirs+=("$dir") && packages+=(-p "$(sed -n 's/^name = "\(.*\)"/\1/p' "$dir/Cargo.toml" | head -1)")
 done
+# Read by the queue: `off` runs cargo here, `retry` runs it here again after a failure on the Mac.
+export BUILD_MAC=retry
 if ((${#packages[@]})); then
+    if grep -rqE 'target_(os|arch|env|feature)|std::os::linux' --include='*.rs' --include=Cargo.toml "${dirs[@]}"; then
+        BUILD_MAC=off
+    fi
     cargo check -q --locked --all-targets "${packages[@]}"
 fi
 t

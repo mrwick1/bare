@@ -196,7 +196,7 @@ pub(crate) struct Built {
     /// document, and `want`. The flag tells that it keeps what `restyle_frame` needs (`RuleSet::compute_kept`).
     /// Two places: `[0]` for no `want`, `[1]` for a `want`. A read of a hidden element asks for both (`snapshot`), and one
     /// place made each such read throw away the other cascade: a poll of a hidden element did two full cascades for each read.
-    last: [Option<(LastKey, bool, Rc<Styles>)>; 2],
+    pub(crate) last: [Option<(LastKey, bool, Rc<Styles>)>; 2],
     /// The styles of the elements that `getComputedStyle` asked about, and of their ancestors, at the revision of the key (`snapshot`). They are made
     /// only while no cascade of the whole document is kept in `last[0]`, and they are not read again by anything else.
     chain: Option<(LastKey, StyleChain)>,
@@ -922,6 +922,11 @@ impl<E: Eng> Dom<E> {
                 // With what the animations show now.
                 return self.cascade_inner(it, None, keep, None);
             }
+            if self.motion_script_new(it, &styles)? {
+                drop(styles);
+                self.motion_sample(true);
+                return self.cascade_inner(it, None, keep, None);
+            }
         }
         Ok(styles)
     }
@@ -1108,6 +1113,7 @@ impl<E: Eng> Dom<E> {
         // A cascade that is kept is updated for the changes (below), which costs what they reach, so it stays the way for a page that has one.
         if let Some(el) = lazy
             && built.last[0].is_none()
+            && !self.motion_lives()
             && !built.motion.get().unwrap_or_else(|| {
                 let m = built.rules.has_motion();
                 built.motion.set(Some(m));

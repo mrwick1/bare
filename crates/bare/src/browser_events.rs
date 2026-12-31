@@ -240,7 +240,8 @@ impl<E: Eng> Dom<E> {
                     break;
                 }
                 // A property handler is called with its value at its turn (a replacement is seen, a removal skips it).
-                let cb = match st.listeners.get(&t).and_then(|v| v.iter().find(|x| x.id == l.id)) {
+                // The list is in the order of the ids: a new listener gets the next id and goes to the end.
+                let cb = match st.listeners.get(&t).and_then(|v| v.binary_search_by_key(&l.id, |x| x.id).ok().map(|i| &v[i])) {
                     Some(x) => it.traced_value(&x.cb),
                     None => continue,
                 };
