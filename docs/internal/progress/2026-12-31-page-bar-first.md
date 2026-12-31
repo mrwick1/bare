@@ -27,7 +27,7 @@ Machine: archMachine (Ryzen 9 5900HX), shared with other builds. 3 runs of each,
 
 The pictures are the same, pixel for pixel. Peak memory does not move.
 
-COSTROWS
+59 cost rows (`browser_load`, `animate_load`, `style_load`, `observer_load`, `scroll_load`, `geometry_load`, `cssom_load`, `range_load`, `sticky_load`, `shadow_load`): none is over the rule, the mean is 0.36% lower.
 
 ## Checks
 
