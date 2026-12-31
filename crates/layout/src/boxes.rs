@@ -625,7 +625,7 @@ pub fn marker_image<'a>(tree: &Tree<'a>, style: &ComputedStyle) -> Option<(Marke
     let Value::Grid(g) = style.pictures().find(Property::ListStyleImage)? else { return None };
     match tree.styles.grid(g) {
         bare_css::grid::Grid::Rare(r) => match r.0[..] {
-            [bare_css::rare::Atom::Url(id)] => tree.doc.css_image(id).map(|b| (MarkerImage::Bitmap(b), (b.0, b.1))),
+            [bare_css::rare::Atom::Url(id)] => tree.doc.marker_image(id).map(|b| (MarkerImage::Bitmap(b), (b.0, b.1))),
             // A picture with no size of its own is a square of half the ascent, as in Chrome.
             [bare_css::rare::Atom::Image(ref g)] => {
                 let side = (crate::font::Metrics::of(style).ascent / 2.0).round().max(1.0) as u32;
