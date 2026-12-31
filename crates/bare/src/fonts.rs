@@ -74,6 +74,8 @@ pub(crate) struct Fonts {
     /// The next first frame may wait for the faces of its text (`Page::fonts_first`), and the document was asked about them.
     pub(crate) hold: bool,
     first: bool,
+    /// The page that `Page::look_ahead` looked at last, and whether it is done with this document.
+    ahead: (Option<[u64; 8]>, bool),
 }
 
 /// What a finished job gives: the decoded file and the tables for its default instance. The tables are made on the worker, so the page
@@ -393,7 +395,12 @@ impl Page {
         if std::mem::replace(&mut self.fonts.first, true) || self.fonts.set().is_empty() || !self.frame_path().is_empty() {
             return false;
         }
-        let Some(doc) = self.source.browser().map(|b| b.document()) else { return false };
+        self.fonts_of(styles);
+        self.fonts.pending()
+    }
+
+    fn fonts_of(&mut self, styles: &bare_css::cascade::Styles) {
+        let Some(doc) = self.source.browser().map(|b| b.document()) else { return };
         // The text of `::before` and `::after` (often an icon font) is in the tree after this, as before a layout.
         bare_css::generated::sync(&mut doc.borrow_mut(), styles);
         let asked = bare_layout::web::text_requests(&doc.borrow(), styles);
@@ -401,7 +408,29 @@ impl Page {
             self.font_request(face);
         }
         self.css_scan(styles);
-        self.fonts.pending()
+    }
+
+    /// The page waits for its network and has no frame: ask now for the faces and the CSS pictures that its first frame needs, and not after `load`.
+    /// It looks one time at each document, when the styles are here.
+    pub fn look_ahead(&mut self) {
+        if self.frame.is_some() || self.images_level() == 0 || !self.frame_path().is_empty() {
+            return;
+        }
+        self.fonts_ready();
+        let Some(b) = self.source.browser() else { return };
+        let key = Some(b.render_key());
+        if self.fonts.ahead.1 || self.fonts.ahead.0 == key {
+            return;
+        }
+        self.fonts.ahead.0 = key;
+        let Ok(mut styles) = b.styles_ahead() else { return };
+        if self.fonts_ready_after() {
+            let Some(Ok(new)) = self.source.browser().map(|b| b.styles_ahead()) else { return };
+            styles = new;
+        }
+        self.fonts.ahead.1 = true;
+        self.fonts_of(&styles);
+        self.images_step();
     }
 
     /// Does the first frame of the page wait for its faces (`fonts_first`)?

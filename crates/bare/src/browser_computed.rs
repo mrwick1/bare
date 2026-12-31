@@ -863,6 +863,11 @@ impl<E: Eng> Dom<E> {
         self.cascade_with(it, None, true)
     }
 
+    /// `cascade_frame` without the animations (`Browser::styles_ahead`).
+    pub(crate) fn cascade_ahead(&self, it: &mut E::Vm) -> R<E, Rc<Styles>> {
+        self.cascade_inner(it, None, true, None)
+    }
+
     /// The work bound of a page that the cheap bound (nodes x (rules + 1)) refuses. Only an element is styled, so the text and the
     /// comments do not count. An element meets the rules of the document and the rules of its own shadow tree, not those of the other trees. A
     /// host and its light children meet the rules of the shadow tree too (`:host`, `::slotted()`). It walks the tree like the cascade does
