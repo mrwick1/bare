@@ -806,7 +806,7 @@ fn styles_are_reused_until_the_document_changes() {
     assert_eq!(n(&mut b, "i.focus(); getComputedStyle(i).color"), ("rgb(255, 0, 0)".into(), 1, 4));
     // A custom element that is defined matches `:defined`, and no tree counter moves.
     assert_eq!(n(&mut b, "getComputedStyle(x).color"), ("rgb(0, 0, 0)".into(), 1, 4));
-    assert_eq!(n(&mut b, "customElements.define('x-a', class extends HTMLElement {}); getComputedStyle(x).color"), ("rgb(0, 128, 0)".into(), 2, 4));
+    assert_eq!(n(&mut b, "customElements.define('x-a', class extends HTMLElement {}); getComputedStyle(x).color"), ("rgb(0, 128, 0)".into(), 1, 5));
 }
 
 #[test]
@@ -820,8 +820,8 @@ fn styles_are_reused_and_restyled_on_a_page_with_custom_elements() {
     assert_eq!(n(&mut b, "getComputedStyle(x).color + a.offsetWidth"), ("rgb(0, 128, 0)1264".into(), 1, 0));
     assert_eq!(n(&mut b, "a.className = 'w'; a.offsetWidth"), ("50".into(), 1, 1));
     // A custom state and a new custom element give right values.
-    assert_eq!(n(&mut b, "int.states.add('on'); getComputedStyle(x).color"), ("rgb(0, 0, 255)".into(), 2, 1));
-    assert_eq!(n(&mut b, "var y = document.createElement('x-a'); document.body.appendChild(y); getComputedStyle(y).color"), ("rgb(0, 128, 0)".into(), 3, 1));
+    assert_eq!(n(&mut b, "int.states.add('on'); getComputedStyle(x).color"), ("rgb(0, 0, 255)".into(), 1, 2));
+    assert_eq!(n(&mut b, "var y = document.createElement('x-a'); document.body.appendChild(y); getComputedStyle(y).color"), ("rgb(0, 128, 0)".into(), 1, 3));
 }
 
 #[test]
