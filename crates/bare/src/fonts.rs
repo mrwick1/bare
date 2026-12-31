@@ -45,8 +45,8 @@ pub const MAX_FILE: usize = 16 << 20;
 pub const MAX_FETCHED: usize = 64;
 /// Decoded bytes of all faces of one document.
 pub const BUDGET: usize = 64 << 20;
-/// Downloads at once for one document. The workers are shared with the scripts and the pictures of the page.
-const INFLIGHT: usize = 4;
+/// Downloads at once for one document. The first picture of the page waits for its faces, and an HTTP/2 server sends them together.
+const INFLIGHT: usize = 16;
 /// A driver that takes a capture waits this long, after the first request, for the faces that are still on their way.
 pub const WAIT: Duration = Duration::from_secs(3);
 /// The first layout of a page waits this long for the faces of its text. A lazy picture is asked for after that layout, so the wait is short.
