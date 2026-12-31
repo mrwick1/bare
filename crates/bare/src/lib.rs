@@ -605,6 +605,8 @@ mod browser_routes_tests;
 #[cfg(test)]
 mod browser_stream_tests;
 #[cfg(test)]
+mod browser_loader_feed_wait_tests;
+#[cfg(test)]
 mod browser_loader_feed_tests;
 #[cfg(test)]
 mod browser_loader_feed_source_tests;
