@@ -126,6 +126,7 @@ const RECURRING_MIN_MS: u32 = 16;
 const QUIET_CHANGES: u64 = 8;
 
 /// What a run of a timer or a frame can leave behind: counters read before and after it.
+#[derive(Clone, Copy)]
 struct Mark {
     changes: u64,
     queued: usize,
@@ -317,6 +318,9 @@ pub(crate) struct Sched<E: Eng> {
     in_frame: bool,
     /// The last rendering step was quiet and no outside call asked for a frame since.
     frame_idle: bool,
+    /// Rendering steps that ran, and the DOM changes of the last one: `None` if it queued work, or an outside call asked for a frame since.
+    frames: u64,
+    frame_level: Option<u64>,
     /// The last idle period was quiet and no outside request since (`browser_idle.rs`).
     idle_quiet: bool,
     /// An idle callback runs now (a request inside it is the chain asking again).
@@ -551,6 +555,7 @@ impl<E: Eng> Dom<E> {
     pub(crate) fn forget_quiet(&self) {
         let mut s = self.sched.borrow_mut();
         s.frame_idle = false;
+        s.frame_level = None;
         s.idle_quiet = false;
         s.timers.values_mut().for_each(|t| t.idle = false);
     }
@@ -572,6 +577,7 @@ impl<E: Eng> Dom<E> {
             let mut s = self.sched.borrow_mut();
             if !s.in_frame {
                 s.frame_idle = false;
+                s.frame_level = None;
             }
         }
         if !self.frame.queued.get() {
@@ -856,7 +862,11 @@ impl<E: Eng> Dom<E> {
                 r?;
                 // The step queues the next one itself while callbacks wait. That is not counted as work (see `Sched::work`).
                 let quiet = self.follow_up(mark);
-                self.sched.borrow_mut().frame_idle = quiet;
+                let n = self.settle_mark();
+                let mut s = self.sched.borrow_mut();
+                s.frame_idle = quiet;
+                s.frames += 1;
+                s.frame_level = (n.queued <= mark.queued && n.seq == mark.seq).then(|| n.changes - mark.changes);
                 Ok(())
             }
             Run::Motion(id, step) => {
@@ -1856,11 +1866,24 @@ impl<E: Eng> Browser<E> {
 
     /// Does a queued task due at `limit` ms or before keep the page from being settled? See "Settled" in the header.
     pub fn blocks_settle(&self, limit: f64) -> bool {
+        self.blocks_settle_known(limit, None)
+    }
+
+    /// The rendering steps that ran, and the DOM changes of the last one if it is known and queued no work.
+    pub fn frame_level(&self) -> (u64, Option<u64>) {
+        let s = self.dom.sched.borrow();
+        (s.frames, s.frame_level)
+    }
+
+    /// `blocks_settle`, for a caller that waited for the frame loop before: a loop that changes no more than `known` in a frame (and
+    /// the changes that a quiet one may make) does not block.
+    pub fn blocks_settle_known(&self, limit: f64, known: Option<u64>) -> bool {
         if self.shared_wait_due().is_some_and(|due| due <= limit) {
             return true;
         }
         let s = self.dom.sched.borrow();
-        s.tasks.iter().take_while(|(k, _)| f64::from_bits(k.0) <= limit).any(|(_, t)| !s.skips(t)) || self.dom.kids.blocks(&self.dom, limit)
+        let known_loop = known.is_some_and(|k| s.frame_level.is_some_and(|l| l <= k + QUIET_CHANGES));
+        s.tasks.iter().take_while(|(k, _)| f64::from_bits(k.0) <= limit).any(|(_, t)| !s.skips(t) && !(known_loop && matches!(t, Task::Render))) || self.dom.kids.blocks(&self.dom, limit)
     }
 
     /// For `BARE_NET_TRACE`: the first queued task due at `limit` ms or before that blocks the settle, and its due time.
