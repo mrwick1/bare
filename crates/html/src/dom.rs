@@ -49,6 +49,8 @@ mod pseudo;
 #[cfg(test)]
 mod pseudo_tests;
 #[cfg(test)]
+mod nearest_tests;
+#[cfg(test)]
 mod pixels_file_tests;
 #[cfg(test)]
 mod pixels_mark_tests;
@@ -440,6 +442,8 @@ pub struct Document {
     class_scans: Cell<u32>,
     // The size of the class table when the lists in `class_cache` were made, or 0 when none was.
     places: [OnceCell<Vec<(u32, u32)>>; 2],
+    /// What `nearest_with` found for the last two names.
+    nearest: RefCell<[Nearest; 2]>,
     // The place of each element among its sibling elements, from the start and from the end. Made the
     // first time that `sibling_place` asks, and dropped when the tree changes. `[0]` counts all
     // elements, `[1]` counts the elements with the same name. See `sibling_place`.
@@ -1180,6 +1184,14 @@ thread_local! {
     }))));
 }
 
+/// What `Document::nearest_with` found for one name in one state of the tree, by the index of the node.
+#[derive(Default)]
+struct Nearest {
+    name: Option<Atom>,
+    revision: u64,
+    of: Vec<u32>,
+}
+
 /// A fast hash for short names (FNV-1a). The standard one (SipHash) is slower, and it protects against
 /// a server that picks keys to make the table slow. Here the "server" is the page, and it can only
 /// slow down its own tab.
@@ -1317,6 +1329,7 @@ impl Document {
             attrs: Vec::new(),
             text: String::new(),
             places: Default::default(),
+            nearest: Default::default(),
             class_sets: Default::default(),
             class_cache: Default::default(),
             class_epoch: Cell::new(0),
@@ -2284,6 +2297,40 @@ impl Document {
             let t = t.borrow();
             value.split_ascii_whitespace().any(|c| t.is(class.0 as usize, c.as_bytes()))
         })
+    }
+
+    /// The nearest node with the attribute `name`, on `el` or above it. A shadow root goes on to its host.
+    /// Each node on the way keeps the answer until the tree changes, so the next question about one of them is a look-up.
+    pub fn nearest_with(&self, el: NodeId, name: Atom) -> Option<NodeId> {
+        let memos = &mut *self.nearest.borrow_mut();
+        if memos[0].name != Some(name) {
+            memos.swap(0, 1);
+        }
+        let m = &mut memos[0];
+        if m.name != Some(name) || m.revision != self.revision || m.of.len() < self.nodes.len() {
+            m.of.clear();
+            m.of.resize(self.nodes.len(), 0);
+            (m.name, m.revision) = (Some(name), self.revision);
+        }
+        // 0: not asked. 1: none. Else the index and 2.
+        let up = |n: NodeId| self.parent(n).or_else(|| self.shadow_host(n));
+        let (mut at, mut found) = (Some(el), 1);
+        while let Some(n) = at {
+            found = m.of[n.index()];
+            if found == 0 && self.attr(n, name).is_some() {
+                found = n.index() as u32 + 2;
+            }
+            if found != 0 {
+                break;
+            }
+            (at, found) = (up(n), 1);
+        }
+        let mut path = Some(el);
+        while let Some(n) = path.filter(|n| m.of[n.index()] == 0) {
+            m.of[n.index()] = found;
+            path = if Some(n) == at { None } else { up(n) };
+        }
+        (found > 1).then(|| NodeId::from_index(found as usize - 2))
     }
 
     /// The place of the element `el` among its sibling elements: 1 for the first. It counts from the end with
