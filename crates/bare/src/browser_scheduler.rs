@@ -123,8 +123,10 @@ impl Default for SchedLimits {
 /// A timer is recurring only if its delay is at least one frame. A faster one is a work loop, not a clock or a poll.
 const RECURRING_MIN_MS: u32 = 16;
 /// A faster `setInterval` is a poll after all when its runs changed nothing for this long (the sum of the delays, one run after the other).
-/// One change of the DOM starts the count again: a text that is typed in letter by letter is work.
 const FAST_QUIET_MS: u32 = 300;
+/// A run that changed something takes this much of it back: the answer of a poll to a scroll is waited for, and a text that is typed in
+/// letter by letter is work until it ends.
+const FAST_CHANGE_MS: u32 = 50;
 /// An interval below this, the smallest delay of a nested timer, always is a work loop.
 const FAST_MIN_MS: u32 = 4;
 /// A run is quiet if it changes at most this many nodes, attributes or texts of the DOM.
@@ -219,7 +221,7 @@ struct Timer<E: Eng> {
     period: u32,
     /// A recurring timer whose last run was quiet. The settle rule skips it.
     idle: bool,
-    /// The sum of the delays of the runs since the last one that changed something, for an interval under `RECURRING_MIN_MS`.
+    /// How long an interval under `RECURRING_MIN_MS` changed nothing (`FAST_QUIET_MS`).
     quiet_ms: u32,
 }
 
@@ -833,7 +835,7 @@ impl<E: Eng> Dom<E> {
                     if let Some(t) = s.timers.get_mut(&i) {
                         t.idle = match t.interval {
                             Some(ms) if ms < RECURRING_MIN_MS => {
-                                t.quiet_ms = if still { t.quiet_ms.saturating_add(ms) } else { 0 };
+                                t.quiet_ms = if still { (t.quiet_ms + ms).min(FAST_QUIET_MS) } else { t.quiet_ms.saturating_sub(FAST_CHANGE_MS) };
                                 t.quiet_ms >= FAST_QUIET_MS && ms >= FAST_MIN_MS
                             }
                             _ => t.period > 0 && quiet,
