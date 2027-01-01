@@ -29,6 +29,7 @@ fn a_picture_of_the_whole_page_waits_for_what_moves_below_the_window() {
     let opt = Options { size: (300, 120), timeout: Duration::from_secs(5), out: None, window: false, progress: false };
     let mut s = Session::new(&opt);
     let steps = bare_drive::steps::parse(&format!("open {}/far\n", common::serve_route(route)), &Default::default()).unwrap();
+    let start = Instant::now();
     assert!(s.step(&steps[0], &opt, &mut Redactor::default()));
     let path = std::env::temp_dir().join(format!("bare-shot-window-{}.png", std::process::id()));
     let mut time = |full| {
@@ -36,7 +37,10 @@ fn a_picture_of_the_whole_page_waits_for_what_moves_below_the_window() {
         s.screenshot(path.clone(), None, full, &Redactor::default()).unwrap();
         t.elapsed()
     };
-    let (window, whole) = (time(false), time(true));
+    let window = time(false);
+    time(true);
+    // The wait counts from the time when the box began to move.
+    let whole = start.elapsed();
     std::fs::remove_file(&path).unwrap();
     assert!(window < Duration::from_millis(800) && whole >= Duration::from_secs(1), "{window:?} {whole:?}");
 }

@@ -26,7 +26,7 @@
 //! A screenshot or a snapshot waits for the faces on their way, for at most `WAIT` after the first request (`Page::fonts_pending`).
 
 use crate::page::{Page, Source};
-use bare_css::font_face::Source as Src;
+use bare_css::font_face::{FontFace, Source as Src};
 use bare_css::font_set::{FontSet, State};
 use crate::fonts_link::Link;
 use bare_layout::face_tables::FaceTables;
@@ -52,6 +52,15 @@ pub const WAIT: Duration = Duration::from_secs(3);
 /// The first layout of a page waits this long for the faces of its text. A lazy picture is asked for after that layout, so the wait is short.
 const FIRST_WAIT: Duration = Duration::from_millis(500);
 
+/// A file on its way.
+struct Job {
+    /// The rule that it was started for, and the faces of the set that have this rule now. New rules can move the numbers.
+    face: FontFace,
+    slots: Vec<u16>,
+    task: Task<Option<Loaded>>,
+    at: Instant,
+}
+
 #[derive(Default)]
 pub(crate) struct Fonts {
     /// The document that the loader is for (`Page::doc_id` + 1; 0 is none yet).
@@ -61,9 +70,9 @@ pub(crate) struct Fonts {
     /// The epoch of the link that the queue was made for, and the version of the set that the last frame was made for.
     epoch: u32,
     seen: u32,
-    /// The faces that wait for a worker, and the ones on their way (with their first source, for `Page::pending`).
+    /// The faces that wait for a worker, and the files on their way.
     queue: VecDeque<(u16, Instant)>,
-    jobs: Vec<(u16, Task<Option<Loaded>>, Instant)>,
+    jobs: Vec<Job>,
     used: Arc<AtomicUsize>,
     /// Faces that were asked for (they count against `MAX_FETCHED`), loaded, and failed.
     fetched: usize,
@@ -99,10 +108,9 @@ impl Fonts {
 
     /// Add the faces on their way to `out` (`Page::pending`). A face never holds the page (`Page::idle`).
     pub(crate) fn waiting(&self, out: &mut Vec<crate::page::Waiting>) {
-        let set = self.set();
-        for (&face, t) in self.jobs.iter().map(|j| (&j.0, j.2)) {
-            let url = set.face(face).and_then(|w| w.face.sources.iter().find_map(|s| if let Src::Url { url, .. } = s { Some(url.to_string()) } else { None })).unwrap_or_default();
-            out.push(crate::page::Waiting { kind: "font", method: "GET", url, age: t.elapsed(), holds: false, state: "" });
+        for j in &self.jobs {
+            let url = j.face.sources.iter().find_map(|s| if let Src::Url { url, .. } = s { Some(url.to_string()) } else { None }).unwrap_or_default();
+            out.push(crate::page::Waiting { kind: "font", method: "GET", url, age: j.at.elapsed(), holds: false, state: "" });
         }
     }
 
@@ -279,20 +287,24 @@ impl Page {
         }
     }
 
-    /// The numbers of the rule faces moved (new rules, from the loader or from a script that read `document.fonts`): what was on its way starts
-    /// again, and the text is laid out with the new set.
+    /// The numbers of the rule faces moved (new rules, from the loader or from a script that read `document.fonts`): a file on its way
+    /// goes on for the faces that have its rule now, and the text is laid out with the new set.
     fn fonts_epoch(&mut self) {
         let e = self.fonts.link.epoch.get();
         if self.fonts.epoch != e {
             self.fonts.epoch = e;
             self.fonts.queue.clear();
-            self.fonts.jobs.clear();
+            self.fonts.jobs.iter_mut().for_each(|j| j.slots.clear());
             let now = bare_net::vclock::instant();
             let set = self.fonts.set();
             for i in (0..set.len() as u16).filter(|&i| matches!(set.face(i).map(|w| &w.state), Some(State::Loading))) {
                 self.fonts.since.get_or_insert(now);
-                self.fonts.queue.push_back((i, now));
+                match self.fonts.jobs.iter_mut().find(|j| set.face(i).is_some_and(|w| w.face == j.face)) {
+                    Some(j) => j.slots.push(i),
+                    None => self.fonts.queue.push_back((i, now)),
+                }
             }
+            self.fonts.jobs.retain(|j| !j.slots.is_empty());
             // A document with faces needs a layout that sees them.
             self.stale |= !set.is_empty();
         }
@@ -461,8 +473,13 @@ impl Page {
         while self.fonts.jobs.len() < INFLIGHT {
             let Some((face, queued)) = self.fonts.queue.pop_front() else { break };
             let Some(b) = self.source.browser() else { break };
+            let Some(rule) = self.fonts.set().face(face).map(|w| w.face.clone()) else { continue };
+            if let Some(j) = self.fonts.jobs.iter_mut().find(|j| j.face == rule) {
+                j.slots.push(face);
+                continue;
+            }
             let mut cands = Vec::new();
-            for s in self.fonts.set().face(face).map(|w| &w.face.sources[..]).unwrap_or_default() {
+            for s in &rule.sources {
                 let (url, format, tech) = match s {
                     Src::Url { url, format, tech } => (url, format, tech),
                     Src::Local(name) => {
@@ -498,26 +515,29 @@ impl Page {
                 bare_net::trace::wanted(queued);
                 load(c, &cands, doc.as_deref().and_then(|d| crate::browser_doc_url::doc_url(d).ok()).as_ref(), &origin, &used)
             });
-            self.fonts.jobs.push((face, task, bare_net::vclock::instant()));
+            self.fonts.jobs.push(Job { face: rule, slots: vec![face], task, at: bare_net::vclock::instant() });
         }
         let mut k = 0;
         while k < self.fonts.jobs.len() {
-            if !self.fonts.jobs[k].1.done() {
+            if !self.fonts.jobs[k].task.done() {
                 k += 1;
                 continue;
             }
-            let (face, task, _) = self.fonts.jobs.swap_remove(k);
+            let Job { slots, task, .. } = self.fonts.jobs.swap_remove(k);
             (moved, finished) = (true, true);
-            match task.wait().flatten() {
-                Some((state, tables)) => {
-                    self.fonts.state(face, state);
-                    self.fonts.link.tables.borrow_mut().insert(face, tables.clone());
-                    self.fonts.link.registry.set_base(face, tables);
-                    self.fonts.done += 1;
-                }
-                None => {
-                    self.fonts.state(face, State::Failed);
-                    self.fonts.failed += 1;
+            let loaded = task.wait().flatten();
+            for face in slots {
+                match &loaded {
+                    Some((state, tables)) => {
+                        self.fonts.state(face, state.clone());
+                        self.fonts.link.tables.borrow_mut().insert(face, tables.clone());
+                        self.fonts.link.registry.set_base(face, tables.clone());
+                        self.fonts.done += 1;
+                    }
+                    None => {
+                        self.fonts.state(face, State::Failed);
+                        self.fonts.failed += 1;
+                    }
                 }
             }
         }
