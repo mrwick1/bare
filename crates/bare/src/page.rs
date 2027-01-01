@@ -1092,7 +1092,7 @@ impl Page {
 
     /// Nobody waits for the page (`on`), or somebody does again (`Browser::rest_frames`). A page that loads does not rest.
     pub fn rest(&mut self, on: bool) {
-        let Some(b) = self.browser().filter(|b| b.loaded()) else { return };
+        let Some(b) = self.browser().filter(|b| !on || b.loaded()) else { return };
         b.rest_frames(on);
         if self.rest && !on && self.moving_since().is_some() {
             // It moves: its next frame comes now.
