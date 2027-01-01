@@ -388,13 +388,9 @@ impl<E: Eng> Dom<E> {
             }
             last = Some(parent);
         }
-        // An element that comes back can have the style that it had before, so it is not in `changed`.
-        let mut came: Vec<NodeId> = marks.iter().filter_map(|m| if let Mark::Link { node, .. } = *m { Some(node) } else { None }).collect();
-        while let Some(n) = came.pop() {
-            if styles.style(n).is_some_and(has_motion) {
-                return false;
-            }
-            came.extend(doc.children(n));
+        // An element that left the page takes its animations with it. It is not styled again: nothing above tells.
+        if marks.iter().any(|m| matches!(m, Mark::Unlink { .. })) && !moving.iter().all(|&n| std::iter::successors(Some(n), |&p| doc.parent(p)).last() == Some(doc.root())) {
+            return false;
         }
         prev.take(styles, changed.iter().map(|c| c.0).chain(w.gone));
         true

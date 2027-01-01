@@ -152,8 +152,10 @@ fn same(html: &str, steps: &[&str]) -> u32 {
     let run = |off: bool| {
         OFF.set(off);
         let mut b = at(true);
-        js(&mut b, &format!("document.body.insertAdjacentHTML('beforeend',`{html}`);read()"));
+        js(&mut b, &format!("document.body.insertAdjacentHTML('beforeend',`{html}`);E[0].className=E[4].className='';read()"));
         b.advance_time(100.0, 100_000).unwrap();
+        // The events of a start ask for a look at the next change: take it now.
+        js(&mut b, "document.title='x';document.body.append('x');read()");
         let out: Vec<String> = steps.iter().map(|s| {
             let now = js(&mut b, &format!("{s};read()"));
             b.advance_time(50.0, 100_000).unwrap();
@@ -170,7 +172,7 @@ fn same(html: &str, steps: &[&str]) -> u32 {
 
 /// In each of these an element gets a transition after a change that made no look, or that had to make one. What starts tells which style the
 /// engine took for the old one.
-const MORE: &str = "<style>.z{top:1px}.y{width:70px}[data-w] u{width:70px}.v{width:var(--v)}.n{width:inherit}.p0{width:30px}.p1{width:50px}@keyframes j{from,to{color:rgb(7,7,7)}}.j{animation:j 9s infinite}.m{color:rgb(7,7,7)}.o{transition:color 200ms linear}</style>";
+const MORE: &str = "<style>.z{top:1px}.y{width:70px}[data-w] u{width:70px}.v{width:var(--v)}.n{width:inherit}.p0{width:30px}.p1{width:50px}@keyframes j{from,to{color:rgb(7,7,7)}}.j{animation:j 9s infinite}.m{color:rgb(7,7,7)}.o{transition:color 200ms linear}[data-t] u{transition:top 200ms linear;top:9px}u.f:focus{top:2px}</style>";
 
 #[test]
 fn a_hidden_element_has_no_old_style() {
@@ -191,6 +193,12 @@ fn the_color_of_an_animation_is_not_the_color_of_the_page() {
     // The color of the page is now the one that the animation shows.
     let html = format!("{MORE}<p id=p class=j><u id=u>x</u></p>");
     same(&html, &["read();u.className='m'", "read();u.className='m o'", "1"]);
+}
+
+#[test]
+fn a_transition_that_a_change_elsewhere_gives_starts() {
+    let html = format!("{MORE}<p id=p><u id=u tabindex=0 class=f>x</u></p>");
+    same(&html, &["p.toggleAttribute('data-t')", "1", "u.focus()", "1", "1", "1", "1", "u.blur()", "1"]);
 }
 
 #[test]
