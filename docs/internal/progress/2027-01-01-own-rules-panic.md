@@ -6,4 +6,6 @@ Now the document first compares the inputs. Equal inputs change nothing. Other i
 
 The test `a_second_retained_style_after_a_frame_keeps_the_page` failed with the same panic before the fix.
 
-Cost rows: see the pull request.
+Cost rows (`cssom_load`, `style_load`, `refresh_load`, `sheets_load`): 22 rows, mean +0.001% under glibc, none over the rule.
+
+Machine: archMachine (Ryzen 9 5900HX), shared with other builds. Both sides were built on the same machine.
