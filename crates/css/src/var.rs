@@ -244,6 +244,9 @@ pub struct Sets {
     not_inherited: Vec<u32>,
     /// The same, by name number: O(1) to ask.
     no_inherit: Vec<bool>,
+    /// By name number: a name that an element below the root element sets, or that a custom property of one reads, and each `@property`. A change of
+    /// another name on the root element is the same change in every set (`moved`).
+    below: Vec<bool>,
     /// For each set after the first: does it hold a value of a name in `not_inherited`? An element whose parent set has one cannot share it.
     flagged: Vec<bool>,
 }
@@ -251,7 +254,7 @@ pub struct Sets {
 impl Sets {
     /// What stays in place while the real sets are moved out for a while (`mem::replace`): it makes no allocation, and nothing may use it.
     pub fn moved_out() -> Sets {
-        Sets { names: Vec::new(), name_at: HashMap::default(), texts: Vec::new(), text_at: HashMap::default(), sets: Vec::new(), set_at: HashMap::default(), sorted: Default::default(), initial: Vec::new(), not_inherited: Vec::new(), flagged: Vec::new(), no_inherit: Vec::new() }
+        Sets { names: Vec::new(), name_at: HashMap::default(), texts: Vec::new(), text_at: HashMap::default(), sets: Vec::new(), set_at: HashMap::default(), sorted: Default::default(), initial: Vec::new(), not_inherited: Vec::new(), flagged: Vec::new(), no_inherit: Vec::new(), below: Vec::new() }
     }
 }
 
@@ -259,7 +262,7 @@ impl Default for Sets {
     fn default() -> Sets {
         let mut set_at = HashMap::default();
         set_at.insert(hash(&[]), vec![0]);
-        Sets { names: Vec::new(), name_at: HashMap::default(), texts: vec!["".into()], text_at: HashMap::default(), sets: vec![Box::default()], set_at, sorted: Default::default(), initial: Vec::new(), not_inherited: Vec::new(), flagged: vec![false], no_inherit: Vec::new() }
+        Sets { names: Vec::new(), name_at: HashMap::default(), texts: vec!["".into()], text_at: HashMap::default(), sets: vec![Box::default()], set_at, sorted: Default::default(), initial: Vec::new(), not_inherited: Vec::new(), flagged: vec![false], no_inherit: Vec::new(), below: Vec::new() }
     }
 }
 
@@ -286,10 +289,70 @@ impl Sets {
         n
     }
 
-    /// The text of the custom property `name` in the set `set`. `None` when it is not set.
-    pub fn get(&self, set: u32, name: &str) -> Option<&str> {
-        let &n = self.name_at.get(name)?;
-        self.text(&self.sets[set as usize], n)
+    fn mark_below(&mut self, name: u32) {
+        let n = name as usize;
+        if self.below.len() <= n {
+            self.below.resize(n + 1, false);
+        }
+        self.below[n] = true;
+    }
+
+    /// The names whose text is not the same in the sets `old` and `new` of the root element, with their text in `new` (0 for none). `None` when
+    /// a set below the root element can answer such a change in its own way: then each element needs a new style.
+    pub fn moved(&self, old: u32, new: u32) -> Option<Vec<(u32, u32)>> {
+        if old == 0 || new == 0 {
+            return None;
+        }
+        let (a, b) = (&self.sets[old as usize], &self.sets[new as usize]);
+        let text = |s: &[u32], n: usize| s.get(n).copied().unwrap_or(0);
+        let out: Vec<(u32, u32)> = (0..a.len().max(b.len())).filter(|&n| text(a, n) != text(b, n)).map(|n| (n as u32, text(b, n))).collect();
+        out.iter().all(|o| self.below.get(o.0 as usize) != Some(&true)).then_some(out)
+    }
+
+    /// Give the names of `moved` their new text in every set but the empty one. The sets keep their numbers. `first` is the number that a merge
+    /// gives when two sets are equal now. Only the first `len` sets stay.
+    pub fn put(&mut self, moved: &[(u32, u32)], first: u32, len: usize) {
+        self.sets.truncate(len);
+        self.flagged.truncate(len);
+        let names = moved.iter().filter(|m| m.1 != 0).map(|m| m.0 as usize + 1).max().unwrap_or(0);
+        for set in &mut self.sets[1..] {
+            let mut new = std::mem::take(set).into_vec();
+            if new.len() < names {
+                new.resize(names, 0);
+            }
+            for &(n, t) in moved {
+                if let Some(x) = new.get_mut(n as usize) {
+                    *x = t;
+                }
+            }
+            while new.last() == Some(&0) {
+                new.pop();
+            }
+            *set = new.into_boxed_slice();
+        }
+        self.set_at.clear();
+        for i in std::iter::once(first).chain((0..self.sets.len() as u32).filter(|&i| i != first)) {
+            self.set_at.entry(hash(&self.sets[i as usize])).or_default().push(i);
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.sets.len()
+    }
+
+    /// How many texts it knows. A text stays: a page that makes new ones all the time starts again from time to time.
+    pub fn texts(&self) -> usize {
+        self.texts.len()
+    }
+
+    /// The number of `name`, when it has one.
+    pub fn number(&self, name: &str) -> Option<u32> {
+        self.name_at.get(name).copied()
+    }
+
+    /// The text of the custom property with the number `name` in the set `set`. `None` when it is not set.
+    pub fn get(&self, set: u32, name: u32) -> Option<&str> {
+        self.text(&self.sets[set as usize], name)
     }
 
     /// The text of a name in a set: the set's own, else the `initial-value` of its `@property`.
@@ -309,6 +372,7 @@ impl Sets {
     /// Register `@property name`: `initial` is its `initial-value`. Done once for a new `Sets`, before any element. Types are not checked.
     pub fn register(&mut self, name: &str, initial: Option<&str>, inherits: bool) {
         let n = self.name(name) as usize;
+        self.mark_below(n as u32);
         if let Some(text) = initial {
             let t = self.text_number(text.to_string());
             if self.initial.len() <= n {
@@ -344,7 +408,8 @@ impl Sets {
     /// The set of an element: the set `parent`, with the custom properties that the element sets (`own`, the winners of the cascade:
     /// the number of a name, from `name`, and its text). Each one that has `var()` is replaced with the others of the new set. One that
     /// cannot be (a circle, a name with no value) is not in the set, and the one of the parent goes too. Gives the number of the set.
-    pub fn merge(&mut self, parent: u32, own: &[(u32, &str)]) -> u32 {
+    /// `top`: the element is the root element (`below`).
+    pub fn merge(&mut self, parent: u32, own: &[(u32, &str)], top: bool) -> u32 {
         #[derive(Clone)]
         enum Slot<'a> {
             Raw(&'a str),
@@ -359,7 +424,9 @@ impl Sets {
             at.entry(*n).or_insert(i);
         }
 
-        fn get(n: u32, slots: &mut Vec<(u32, Slot)>, at: &At, parent: &[u32], sets: &Sets, depth: usize) -> Option<String> {
+        // The names that the texts read: the ones with a number, and the others.
+        type Reads = (Vec<u32>, Vec<String>);
+        fn get(n: u32, slots: &mut Vec<(u32, Slot)>, at: &At, parent: &[u32], sets: &Sets, depth: usize, reads: &mut Reads) -> Option<String> {
             let Some(&i) = at.get(&n) else {
                 return sets.inherited(parent, n).map(str::to_string);
             };
@@ -380,17 +447,35 @@ impl Sets {
                     }
                     slots[i].1 = Slot::Visiting;
                     // A name that has no number is in no set.
-                    let value = if has_var(text) { substitute(text, &mut |name| get(*sets.name_at.get(name)?, slots, at, parent, sets, depth + 1)) } else { Some(text.to_string()) };
+                    let value = if has_var(text) { substitute(text, &mut |name| match sets.number(name) {
+                        Some(n) => {
+                            reads.0.push(n);
+                            get(n, slots, at, parent, sets, depth + 1, reads)
+                        }
+                        None => {
+                            reads.1.push(name.to_string());
+                            None
+                        }
+                    }) } else { Some(text.to_string()) };
                     slots[i].1 = Slot::Done(value.clone());
                     value
                 }
             }
         }
 
-        let parent_set = &self.sets[parent as usize];
+        let mut reads = Reads::default();
         for i in 0..slots.len() {
-            get(slots[i].0, &mut slots, &at, parent_set, self, 0);
+            get(slots[i].0, &mut slots, &at, &self.sets[parent as usize], self, 0, &mut reads);
         }
+        if !top {
+            for name in reads.1 {
+                reads.0.push(self.name(&name));
+            }
+            for n in own.iter().map(|o| o.0).chain(reads.0) {
+                self.mark_below(n);
+            }
+        }
+        let parent_set = &self.sets[parent as usize];
         // Copy the numbers of the parent, then write the ones of the element.
         let len = own.iter().map(|&(n, _)| n as usize + 1).max().unwrap_or(0).max(parent_set.len());
         let mut set = parent_set.to_vec();
@@ -498,9 +583,9 @@ mod tests {
     fn merge(parent: &[(String, String)], own: &[(&str, &str)]) -> Vec<(String, String)> {
         let mut sets = Sets::default();
         let parent: Vec<(u32, &str)> = parent.iter().map(|(n, t)| (sets.name(n), t.as_str())).collect();
-        let parent = sets.merge(0, &parent);
+        let parent = sets.merge(0, &parent, false);
         let own: Vec<(u32, &str)> = own.iter().map(|&(n, t)| (sets.name(n), t)).collect();
-        let out = sets.merge(parent, &own);
+        let out = sets.merge(parent, &own, false);
         sets.pairs(out).into_iter().map(|(n, t)| (n.into(), t.into())).collect()
     }
 
@@ -509,22 +594,22 @@ mod tests {
         let mut sets = Sets::default();
         let (a, b) = (sets.name("--a"), sets.name("--b"));
         assert_eq!(sets.name("--a"), a);
-        let one = sets.merge(0, &[(a, "1px")]);
+        let one = sets.merge(0, &[(a, "1px")], false);
         // The same set, made from another parent or after a new name came, gets the same number.
-        let two = sets.merge(0, &[(a, "1px"), (b, "2px")]);
+        let two = sets.merge(0, &[(a, "1px"), (b, "2px")], false);
         let c = sets.name("--c");
-        assert_eq!(sets.merge(two, &[(b, "initial"), (c, "initial")]), one);
+        assert_eq!(sets.merge(two, &[(b, "initial"), (c, "initial")], false), one);
         // An element that sets what the parent has keeps the set of the parent.
-        assert_eq!(sets.merge(one, &[(a, "1px")]), one);
-        assert_eq!(sets.merge(one, &[]), one);
+        assert_eq!(sets.merge(one, &[(a, "1px")], false), one);
+        assert_eq!(sets.merge(one, &[], false), one);
         // Only removes give the empty set.
-        assert_eq!(sets.merge(one, &[(a, "initial")]), 0);
-        assert_eq!(sets.get(two, "--b"), Some("2px"));
-        assert_eq!(sets.get(two, "--c"), None);
-        assert_eq!(sets.get(two, "--zz"), None);
+        assert_eq!(sets.merge(one, &[(a, "initial")], false), 0);
+        assert_eq!(sets.number("--b").and_then(|n| sets.get(two, n)), Some("2px"));
+        assert_eq!(sets.number("--c").and_then(|n| sets.get(two, n)), None);
+        assert_eq!(sets.number("--zz").and_then(|n| sets.get(two, n)), None);
         // The names come out sorted, not in the order of their numbers.
         let z = sets.name("--0");
-        let three = sets.merge(two, &[(z, "x")]);
+        let three = sets.merge(two, &[(z, "x")], false);
         assert_eq!(sets.pairs(three), [("--0", "x"), ("--a", "1px"), ("--b", "2px")]);
         assert_eq!(sets.pairs(0), []);
     }
