@@ -11,8 +11,8 @@ fn route(_: &str, target: &str, _: &str, _: Option<&str>) -> (u16, &'static str,
         "/kid" => "<!DOCTYPE html><p>kid</p><script src=/a.js></script><script src=/b.js></script>".to_string(),
         "/a.js" => return (200, "text/javascript", b"window.a = 1".to_vec()),
         "/b.js" => return (200, "text/javascript", b"setTimeout(function () { parent.postMessage('kid ' + a, '*') }, 10)".to_vec()),
-        _ => "<!DOCTYPE html><title>t</title><p id=o>wait</p><p id=l>no</p><script>function f(){var t=performance.now();while(performance.now()-t<40);\
-              requestAnimationFrame(f)}f();onmessage=function(e){document.getElementById('o').textContent=e.data};\
+        _ => "<!DOCTYPE html><title>t</title><p id=o>wait</p><p id=l>no</p><script>function f(){requestAnimationFrame(f);\
+              var t=performance.now();while(performance.now()-t<40);}f();onmessage=function(e){document.getElementById('o').textContent=e.data};\
               onload=function(){document.getElementById('l').textContent='loaded'}</script><iframe src=/kid></iframe>".to_string(),
     };
     (200, "text/html", body.into_bytes())
