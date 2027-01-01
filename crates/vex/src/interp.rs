@@ -1271,6 +1271,17 @@ impl Vm {
                 let this = if derived { undef } else { tri!(realm.new_this($nt)) };
                 enter!(callee, $ni, $cctx, this, $nt, ($dst as i32) | CONSTRUCT | $flag, pc, $next, $ab, $argc);
                 if !derived && let Some((fi, fctx, ff)) = realm.fields_of(callee) {
+                    if code.is_stub() {
+                        std::hint::cold_path();
+                        // A field can make an object of this class. That would compile the constructor, and the frame here, made for the
+                        // stub, would have another size than its code says. So the constructor is compiled first.
+                        pc = 0;
+                        let kept = decode(words, 0).is_ok_and(|(i, _)| i.a == 0);
+                        if let Err(m) = realm.compile_stub(prog, stack, fbs, ci, fp, kept, code.nparams as usize) {
+                            err!(ErrKind::Plain, "{m}")
+                        }
+                        reload!();
+                    }
                     enter!(ff, fi, fctx, this, undef, code.nregs as i32, NOPC as usize, 0usize, 0usize, 0usize);
                 }
                 pc = 0;
@@ -3017,3 +3028,7 @@ mod program_boundary_tests;
 #[cfg(test)]
 #[path = "interp_feedback_idle_tests.rs"]
 mod feedback_idle_tests;
+
+#[cfg(test)]
+#[path = "interp_fields_stub_tests.rs"]
+mod fields_stub_tests;
