@@ -128,6 +128,8 @@ macro_rules! fwd_try {
 
 fwd! {
     (&) fn blocks_settle(limit: f64) -> bool;
+    (&) fn blocks_settle_known(limit: f64, known: Option<u64>) -> bool;
+    (&) fn frame_level() -> (u64, Option<u64>);
     (&) fn settle_blocker(limit: f64) -> Option<(String, f64)>;
     (&) fn has_touch() -> bool;
     (&) fn document() -> Rc<RefCell<Document>>;
