@@ -1892,6 +1892,8 @@ table!(defs = [
     asr(&[Element], "id", nd::id, nd::set_id),
     asr(&[Element], "className", nd::class_name, nd::set_class_name),
     asr(&[Element], "lang", nd::lang, nd::set_lang),
+    asr(&[Element], "title", nd::title, nd::set_title),
+    asr(&[Element], "dir", nd::dir, nd::set_dir),
     ms(&[Element], "getAttribute", 1, nd::get_attribute_s),
     ms(&[Element], "setAttribute", 2, nd::set_attribute),
     ms(&[Element], "removeAttribute", 1, nd::remove_attribute_s),
