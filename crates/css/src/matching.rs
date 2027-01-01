@@ -402,7 +402,13 @@ fn complex_matches(doc: &Document, el: NodeId, c: &Complex) -> bool {
 /// `:lang()` and `:dir()`: the nearest `lang`, on `el` or above it, is one of the languages. `list` is `[lang]` and a `[lang|=en i]` for each one.
 #[cold]
 fn nearest_matches(doc: &Document, el: NodeId, list: &[Simple]) -> bool {
-    std::iter::successors(Some(el), |&n| doc.parent(n).or_else(|| doc.shadow_host(n))).find(|&n| compound_match(doc, n, &list[..1])).is_some_and(|n| list[1..].chunks(1).any(|s| compound_match(doc, n, s)))
+    let [Simple::Attr { name, .. }, tests @ ..] = list else { return false };
+    let Some(value) = doc.nearest_with(el, *name).and_then(|n| doc.attr(n, *name)) else { return false };
+    tests.iter().any(|t| match t {
+        // The selector value is lowercase already. No lowercase copy of the attribute: a page can ask for 50 languages for each element.
+        Simple::Attr { test: AttrTest::Dash(v, _), .. } => value.as_bytes().split_at_checked(v.len()).is_some_and(|(a, rest)| a.eq_ignore_ascii_case(v.as_bytes()) && matches!(rest.first(), None | Some(b'-'))),
+        _ => false,
+    })
 }
 
 #[cold]
