@@ -687,6 +687,8 @@ impl Session {
         let limit = self.timeout;
         self.with_refs(move |p, _| {
             let _ = p.wait_load_call(Duration::from_secs(10));
+            // What the script starts to move has a wait of its own, as after an action.
+            p.patience.moving = None;
             let before = p.url();
             let b = p.browser().ok_or("no document")?;
             // The forms to try in order. A form that does not parse runs nothing, so the next form runs the code once.
@@ -1719,7 +1721,8 @@ fn settle(p: &mut Page, end: Instant, window: bool) -> (Option<String>, Vec<Log>
         if quiet && !r.text.is_empty() {
             calm = if r.ran { 0 } else { calm + 1 };
             let (now, seen) = (bare_net::vclock::instant(), (p.revision(), p.text_revision()));
-            let (first, last, rev) = quiet_since.get_or_insert((now, now, seen));
+            // A page that moved for the whole `MOVING_GRACE` before this call had its wait.
+            let (first, last, rev) = quiet_since.get_or_insert((p.moving_since().unwrap_or(now), now, seen));
             if *rev != seen {
                 (*last, *rev) = (now, seen);
             }
