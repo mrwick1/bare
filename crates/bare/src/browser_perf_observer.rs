@@ -33,7 +33,7 @@ use bare_html::dom::{NodeData, NodeId};
 use bare_js_api::{Args, HostFn, Local, Persistent};
 use bare_layout::fragment::{Kind, Rect};
 use std::cell::{OnceCell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 /// The globals that the source defines, in this order.
 const NAMES: [&str; 5] = ["PerformanceObserver", "PerformanceObserverEntryList", "LayoutShift", "LayoutShiftAttribution", "LargestContentfulPaint"];
@@ -54,12 +54,13 @@ struct State {
     on: bool,
     pending: bool,
     last_key: Option<Key>,
-    /// The page rectangles of the last step.
-    prev: HashMap<NodeId, Rect>,
+    /// The page rectangles of the last step, and the memory of the one before.
+    prev: Rects,
+    spare: Rects,
     last_input: Option<f64>,
     lcp_done: bool,
     lcp_size: f32,
-    lcp_seen: HashSet<NodeId>,
+    lcp_seen: HashSet<NodeId, std::hash::BuildHasherDefault<IdHash>>,
 }
 
 pub(crate) struct Vitals<E: Eng> {
@@ -216,18 +217,58 @@ struct Found {
     lcp: Vec<(f32, NodeId)>,
 }
 
-fn add(map: &mut HashMap<NodeId, Rect>, order: &mut Vec<NodeId>, n: NodeId, r: Rect) {
-    match map.get_mut(&n) {
-        Some(u) => {
+/// A rectangle for each node, in the order of the first `add`.
+#[derive(Default)]
+struct Rects {
+    list: Vec<(NodeId, Rect)>,
+    /// The place in `list`, by the index of the node. A place of an older step stays: it counts only when `list` has the node there.
+    at: Vec<u32>,
+}
+
+impl Rects {
+    fn place(&self, n: NodeId) -> Option<usize> {
+        let i = *self.at.get(n.index())? as usize;
+        self.list.get(i).is_some_and(|e| e.0 == n).then_some(i)
+    }
+
+    fn get(&self, n: NodeId) -> Option<Rect> {
+        self.place(n).map(|i| self.list[i].1)
+    }
+
+    /// The rectangle of `n` grows to hold `r` too.
+    fn add(&mut self, n: NodeId, r: Rect) {
+        if let Some(i) = self.place(n) {
+            let u = &mut self.list[i].1;
             let (x1, y1) = ((u.x + u.w).max(r.x + r.w), (u.y + u.h).max(r.y + r.h));
             (u.x, u.y) = (u.x.min(r.x), u.y.min(r.y));
             (u.w, u.h) = (x1 - u.x, y1 - u.y);
+            return;
         }
-        None => {
-            map.insert(n, r);
-            order.push(n);
+        if self.at.len() <= n.index() {
+            self.at.resize(n.index() + 1, 0);
+        }
+        self.at[n.index()] = self.list.len() as u32;
+        self.list.push((n, r));
+    }
+}
+
+/// The nodes that paint: a box with a background, a border or a picture, a replaced element, and the block of a text run (Chrome gives the
+/// shift of text to the box of its block). A box also counts when something inside it paints (Chrome tracks a box whose visual overflow is
+/// not empty).
+fn painting(g: &crate::browser_scroll::Geo) -> Vec<bool> {
+    let mut out = vec![false; g.doc.len()];
+    for f in &g.layout.fragments {
+        let mut up = match f.kind {
+            Kind::Box if !out[f.node.index()] && paints(g, f.node) => Some(f.node),
+            Kind::Text { .. } => block_of(g, f.node),
+            _ => None,
+        };
+        while let Some(a) = up.filter(|a| !out[a.index()] && matches!(g.doc.data(*a), NodeData::Element { .. })) {
+            out[a.index()] = true;
+            up = g.doc.parent(a);
         }
     }
+    out
 }
 
 // ---------------------------------------------------------------------------------------------- frames
@@ -274,45 +315,17 @@ impl<E: Eng> Dom<E> {
         }
         let _caller = crate::force::tag("PerformanceObserver");
         let st = state(self);
-        let (prev, lcp_done) = {
+        let (prev, mut rects, lcp_done) = {
             let mut s = st.borrow_mut();
             s.pending = false;
-            (std::mem::take(&mut s.prev), s.lcp_done)
+            (std::mem::take(&mut s.prev), std::mem::take(&mut s.spare), s.lcp_done)
         };
-        let (found, now_rects, work) = self.with_geo(it, |g, sc| -> R<E, (Found, HashMap<NodeId, Rect>, u64)> {
+        let (found, work) = self.with_geo(it, |g, sc| {
             let v = g.view();
             let win = (0.0, 0.0, v.0, v.1);
-            // Every box and text node, then the nodes that paint: a box with a background, a border or a picture, a replaced element,
-            // and the block of a text run (Chrome gives the shift of text to the box of its block).
-            let mut rects = HashMap::with_capacity(prev.len());
-            let mut order = Vec::new();
-            let mut painting = HashSet::new();
-            for f in &g.layout.fragments {
-                match f.kind {
-                    Kind::Box => {
-                        add(&mut rects, &mut order, f.node, f.rect);
-                        if paints(g, f.node) {
-                            painting.insert(f.node);
-                        }
-                    }
-                    Kind::Text { .. } => {
-                        add(&mut rects, &mut order, f.node, f.rect);
-                        if let Some(b) = block_of(g, f.node) {
-                            painting.insert(b);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            // A box also counts when something inside it paints (Chrome tracks a box whose visual overflow is not empty).
-            for n in painting.clone() {
-                let mut up = g.doc.parent(n);
-                while let Some(a) = up.filter(|a| matches!(g.doc.data(*a), NodeData::Element { .. })) {
-                    if !painting.insert(a) {
-                        break;
-                    }
-                    up = g.doc.parent(a);
-                }
+            rects.list.clear();
+            for f in g.layout.fragments.iter().filter(|f| matches!(f.kind, Kind::Box | Kind::Text { .. })) {
+                rects.add(f.node, f.rect);
             }
             let client = |n: NodeId, r: Rect| {
                 let (dx, dy) = g.shift(sc, n);
@@ -321,13 +334,15 @@ impl<E: Eng> Dom<E> {
             let mut found = Found::default();
             // Layout shift.
             let (mut region, mut moved, mut far) = (Vec::new(), Vec::new(), 0.0f32);
-            for &n in order.iter().filter(|n| painting.contains(n)) {
-                let (Some(old), new) = (prev.get(&n), rects[&n]) else { continue };
+            // Most steps move nothing, so what paints is looked for at the first move.
+            let mut shown = None;
+            for &(n, new) in &rects.list {
+                let Some(old) = prev.get(n) else { continue };
                 let (dx, dy) = ((new.x - old.x).abs(), (new.y - old.y).abs());
-                if dx < MOVE && dy < MOVE {
+                if dx < MOVE && dy < MOVE || !shown.get_or_insert_with(|| painting(g))[n.index()] {
                     continue;
                 }
-                let (a, b) = (meet(client(n, *old), win), meet(client(n, new), win));
+                let (a, b) = (meet(client(n, old), win), meet(client(n, new), win));
                 if a.is_none() && b.is_none() {
                     continue;
                 }
@@ -357,18 +372,25 @@ impl<E: Eng> Dom<E> {
             }
             // Largest contentful paint.
             if !lcp_done {
-                let mut text: HashMap<NodeId, Rect> = HashMap::new();
-                let mut torder = Vec::new();
-                for &n in &order {
-                    let r = rects[&n];
+                // An element is a candidate once, so one that showed before needs no rectangle.
+                let seen = &st.borrow().lcp_seen;
+                let mut text = Rects::default();
+                // A text moves like the next one of the same parent.
+                let mut moves: Option<(Option<NodeId>, (f32, f32))> = None;
+                for &(n, r) in &rects.list {
                     match g.doc.data(n) {
                         NodeData::Text(_) => {
-                            if let Some(b) = block_of(g, n) {
-                                let c = client(n, r);
-                                add(&mut text, &mut torder, b, Rect { x: c.0, y: c.1, w: c.2 - c.0, h: c.3 - c.1 });
+                            if let Some(b) = block_of(g, n).filter(|b| !seen.contains(b)) {
+                                let p = g.doc.parent(n);
+                                let (dx, dy) = match moves {
+                                    Some((q, d)) if q == p => d,
+                                    _ => g.shift(sc, n),
+                                };
+                                moves = Some((p, (dx, dy)));
+                                text.add(b, Rect { x: r.x + dx, y: r.y + dy, ..r });
                             }
                         }
-                        NodeData::Element { .. } if g.doc.element_name(n) == "img" => {
+                        NodeData::Element { .. } if g.doc.element_name(n) == "img" && !seen.contains(&n) => {
                             if let Some(i) = g.doc.image(n)
                                 && let Some(m) = meet(client(n, r), win)
                             {
@@ -381,20 +403,21 @@ impl<E: Eng> Dom<E> {
                         _ => {}
                     }
                 }
-                for b in torder {
-                    if let Some(m) = meet(of_rect(text[&b]), win) {
+                for (b, r) in text.list {
+                    if let Some(m) = meet(of_rect(r), win) {
                         found.lcp.push((snapped(m), b));
                     }
                 }
             }
-            Ok((found, rects, work))
-        })??;
-        it.charge_o(now_rects.len() as u64 / 16 + work)?;
+            (found, work)
+        })?;
+        it.charge_o(rects.list.len() as u64 / 16 + work)?;
         let now = self.now_ms();
         let mut push = Vec::new();
         {
             let mut s = st.borrow_mut();
-            s.prev = now_rects;
+            s.prev = rects;
+            s.spare = prev;
             s.last_key = Some(self.vitals_key());
             if let Some((score, sources)) = found.shift {
                 let recent = s.last_input.is_some_and(|t| now - t < RECENT_MS);

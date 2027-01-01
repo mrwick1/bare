@@ -114,11 +114,14 @@ impl Area {
     }
 }
 
+/// The place in a list, by the index of the node. The page cannot choose these numbers, so a fast hash does.
+pub(crate) type Places = HashMap<u32, u32, std::hash::BuildHasherDefault<bare_html::dom::Fnv>>;
+
 /// All the scroll containers of a layout, and the size of the page content.
 #[derive(Debug)]
 pub struct Areas {
     pub list: Vec<Area>,
-    index: HashMap<u32, u32>,
+    index: Places,
     /// The scrollable overflow of the page: the width of the layout and the bottom of the content, or more if something reaches further.
     /// It can be less than the window.
     pub page: (f32, f32),
@@ -131,7 +134,7 @@ pub struct Areas {
     /// The fragments of the `position: fixed` boxes that no other fixed box holds, in order. A hit test uses them to know that a clipped
     /// box still has something that no clip cuts.
     pub fixed: Vec<u32>,
-    pub(crate) sticky_index: HashMap<u32, u32>,
+    pub(crate) sticky_index: Places,
 }
 
 impl Areas {
@@ -253,7 +256,7 @@ pub fn reach(doc: &Document, styles: &Styles, layout: &Layout, at: usize) -> (f3
 pub fn areas(doc: &Document, styles: &Styles, layout: &Layout) -> Areas {
     let tree = Tree::new(doc, styles);
     let frags = &layout.fragments;
-    let mut out = Areas { list: Vec::new(), index: HashMap::new(), page: (layout.width, layout.height), page_overflow: page_overflow(doc, styles), page_bar: Bar::page(doc, styles), sticky: Vec::new(), fixed: Vec::new(), sticky_index: HashMap::new() };
+    let mut out = Areas { list: Vec::new(), index: Places::default(), page: (layout.width, layout.height), page_overflow: page_overflow(doc, styles), page_bar: Bar::page(doc, styles), sticky: Vec::new(), fixed: Vec::new(), sticky_index: Places::default() };
     // The sticky boxes that are open: (their end, their place in `out.sticky`).
     let mut sticks: Vec<(u32, u32)> = Vec::new();
     let mut open: Vec<Open> = Vec::new();
