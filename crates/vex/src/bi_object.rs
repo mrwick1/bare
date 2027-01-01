@@ -14,7 +14,7 @@
 use crate::lazy::{Ent, m, script};
 use crate::builtins::arg;
 use crate::cell::Layout;
-use crate::interp_rt::{ErrKind, Key, R, Realm, Slot};
+use crate::interp_rt::{ErrKind, Key, ProtoHit, R, Realm, Slot};
 use crate::object::K_PROXY;
 use crate::object::{F_ARGS, F_CALLABLE, F_ELEMS_FIXED, F_ELEMS_RO, F_HOST, F_KIND, F_LAZYM, F_LAZYTAB, F_LEN_RO, F_SLOWIDX, Obj};
 use crate::shapes::{A_ACC, A_C, A_E, A_W, ShapeId};
@@ -1408,12 +1408,92 @@ fn lookup_setter(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
     lookup_accessor(rt, this, args, true)
 }
 
+/// An answer of `Object.prototype.toString` ([`Realm::tags`]): for a receiver with the shape id (or `K_STR`, `K_NUM`, `K_BOOL`) `key` and the
+/// flag bits `bits`. `hit` is where the chain has `@@toStringTag`, and `tag` its value at that time. It is valid while the epoch is the
+/// current one (`ProtoHit`) and the slot has the same value. A collection bumps the epoch, so no entry needs a mark.
+pub(crate) struct TagHit {
+    key: u32,
+    bits: u32,
+    hit: ProtoHit,
+    tag: Value,
+    out: Value,
+}
+
+/// Entries of [`Realm::tags`], a power of two.
+const TAGS: usize = 256;
+
+/// The header bits that, with the shape, choose the built-in tag and how the chain is read.
+const TAG_BITS: u32 = F_KIND | F_CALLABLE | F_ARGS | F_HOST | F_LAZYM;
+
 pub(crate) fn object_to_string(rt: &mut Realm, this: Value, _args: &[Value]) -> R<Value> {
-    let tag = if this.is_undefined() {
-        "Undefined"
-    } else if this.is_null() {
-        "Null"
-    } else if Realm::str_of(this).is_some() {
+    if this.is_undefined() || this.is_null() {
+        return Ok(tag_text(rt, if this.is_null() { "Null" } else { "Undefined" }));
+    }
+    // The key of the answer, and the object where the chain starts. None: the answer depends on more than the shape and the flags.
+    let place = match Realm::obj(this) {
+        Some(o) => {
+            let id = o.shape(&rt.shapes);
+            let odd = o.is_kind(crate::object::K_WRAP) || o.is_kind(K_PROXY) || o.has_flag(F_HOST) && rt.hs_first(o) || !rt.shapes.cacheable(id);
+            (!odd).then(|| (id.raw(), o.flags() & TAG_BITS))
+        }
+        None => rt.prim_key(this).map(|(key, _)| (key, 0)),
+    };
+    if let Some((key, bits)) = place
+        && let Some(Some(h)) = rt.tags.get(key as usize % TAGS)
+        && (h.key, h.bits) == (key, bits)
+        && rt.proto_now(&h.hit) == Some(h.tag)
+    {
+        return Ok(h.out);
+    }
+    let builtin = builtin_tag(rt, this)?;
+    let name = rt.wk[crate::bi_symbol::TO_STRING_TAG];
+    if let Some((key, bits)) = place
+        && let Some((hit, tag)) = chain_tag(rt, this, name)
+    {
+        let out = tag_of(rt, tag, builtin);
+        if rt.tags.is_empty() {
+            rt.tags.resize_with(TAGS, || None);
+        }
+        // The text was made after `hit`: a collection in between makes the entry stale.
+        rt.tags[key as usize % TAGS] = Some(TagHit { key, bits, hit, tag, out });
+        return Ok(out);
+    }
+    let tag = rt.get_prop(this, Key::Name(name))?;
+    Ok(tag_of(rt, tag, builtin))
+}
+
+/// Where the chain of `this` has `@@toStringTag` and the value there. None: the value itself has it, it is a getter, or the host may answer.
+fn chain_tag(rt: &mut Realm, this: Value, name: Str) -> Option<(ProtoHit, Value)> {
+    let start = match Realm::obj(this) {
+        Some(o) => {
+            // Two objects of one shape can differ here: the prototype objects of the errors are no errors.
+            if rt.shapes.find(o.shape(&rt.shapes), name).is_some() || rt.has_error_proto(o) {
+                return None;
+            }
+            rt.proto_of(o)
+        }
+        None => rt.prim_key(this).map(|k| k.1),
+    };
+    let hit = rt.proto_target(start, name, false)?;
+    if Realm::obj(this).is_some_and(|o| o.has_flag(F_HOST | F_LAZYM)) && rt.is_nothing(hit.holder) {
+        return None;
+    }
+    rt.proto_now(&hit).map(|v| (hit, v))
+}
+
+/// The result for the value `tag` of `@@toStringTag`: a string replaces the built-in tag.
+fn tag_of(rt: &mut Realm, tag: Value, builtin: &str) -> Value {
+    let own = Realm::str_of(tag).map(|s| rt.text(s));
+    tag_text(rt, own.as_deref().unwrap_or(builtin))
+}
+
+/// An atom, so that a script compares it with a literal by address.
+fn tag_text(rt: &mut Realm, tag: &str) -> Value {
+    rt.intern(&format!("[object {tag}]")).value()
+}
+
+fn builtin_tag(rt: &mut Realm, this: Value) -> R<&'static str> {
+    Ok(if Realm::str_of(this).is_some() {
         "String"
     } else if this.is_number() {
         "Number"
@@ -1447,13 +1527,7 @@ pub(crate) fn object_to_string(rt: &mut Realm, this: Value, _args: &[Value]) -> 
         }
     } else {
         "Object"
-    };
-    // `Symbol.toStringTag` of the value (a string) replaces the built-in tag. `undefined` and `null` have none.
-    let tag = match if this.is_undefined() || this.is_null() { Value::UNDEFINED } else { rt.get_prop(this, Key::Name(rt.wk[crate::bi_symbol::TO_STRING_TAG]))? } {
-        t if Realm::str_of(t).is_some() => rt.text(Realm::str_of(t).expect("a string")),
-        _ => tag.to_string(),
-    };
-    Ok(rt.string(&format!("[object {tag}]")))
+    })
 }
 
 fn object_value_of(rt: &mut Realm, this: Value, _args: &[Value]) -> R<Value> {
@@ -1507,3 +1581,7 @@ pub(crate) fn set_strict(rt: &mut Realm, _this: Value, args: &[Value]) -> R<Valu
     rt.set_checked(arg(args, 0), key, arg(args, 2), true)?;
     Ok(Value::UNDEFINED)
 }
+
+#[cfg(test)]
+#[path = "bi_object_tag_tests.rs"]
+mod tag_tests;
