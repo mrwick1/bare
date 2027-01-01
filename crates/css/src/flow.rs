@@ -116,11 +116,16 @@ impl Flow {
         SIDES.iter().flatten().chain(AXES.iter().flatten()).copied().chain(CORNERS.iter().map(|c| c.0)).find(|&q| self.page(q) == p).unwrap_or(p)
     }
 
-    /// The style as the layout of this flow reads it.
-    pub(crate) fn logical(self, style: &ComputedStyle) -> ComputedStyle {
+    /// What `logical` copies: each property of a side or an axis, and the property of the page that it reads.
+    pub(crate) fn moves(self) -> Vec<(Property, Property)> {
+        SIDES.iter().flatten().chain(AXES.iter().flatten()).copied().chain(CORNERS.iter().map(|c| c.0)).filter(|p| !p.is_picture()).map(|p| (p, self.page(p))).collect()
+    }
+
+    /// The style as the layout of this flow reads it. `moves`: the `moves` of this flow.
+    pub(crate) fn logical(self, style: &ComputedStyle, moves: &[(Property, Property)]) -> ComputedStyle {
         let mut out = style.clone();
-        for p in SIDES.iter().flatten().chain(AXES.iter().flatten()).copied().chain(CORNERS.iter().map(|c| c.0)).filter(|p| !p.is_picture()) {
-            out.0[p as usize] = style.0[self.page(p) as usize];
+        for &(p, q) in moves {
+            out.0[p as usize] = style.0[q as usize];
         }
         if let Value::Number(r) = style.get(AspectRatio) {
             out.0[AspectRatio as usize] = Value::Number(1.0 / r);
