@@ -31,7 +31,7 @@
 //!
 //! Recurring timers and the settle rule (rule: header of `browser_session.rs`). A `Timer` has `period` (the delay of an interval, or of a
 //!   timeout that was set while its own callback ran; 0 if it is a one-shot or the delay is under 16 ms) and `idle` (its last run was
-//!   quiet). `run_task` reads `settle_mark` before a timer or a rendering step and `quiet_since` after it: DOM changes (the
+//!   quiet; a faster interval needs 300 ms of runs with no change at all: `FAST_QUIET_MS`). `run_task` reads `settle_mark` before a timer or a rendering step and `quiet_since` after it: DOM changes (the
 //!   `revision` and `text_revision` of the document, at most 8), queued fetches, scripts and traversals (no more than before),
 //!   and the count of queued tasks (no new task but the re-arm; the rendering step and a message do not count, they are judged on their
 //!   own and a noisy one makes the timers be judged again). Cost: three counter reads and three borrows for each timer, frame or message. `blocks_settle(limit)` walks the queue in due order up to `limit` and answers at the first task that `Sched::skips` is false for.
@@ -122,6 +122,13 @@ impl Default for SchedLimits {
 
 /// A timer is recurring only if its delay is at least one frame. A faster one is a work loop, not a clock or a poll.
 const RECURRING_MIN_MS: u32 = 16;
+/// A faster `setInterval` is a poll after all when its runs changed nothing for this long (the sum of the delays, one run after the other).
+const FAST_QUIET_MS: u32 = 300;
+/// A run that changed something takes this much of it back: the answer of a poll to a scroll is waited for, and a text that is typed in
+/// letter by letter is work until it ends.
+const FAST_CHANGE_MS: u32 = 50;
+/// An interval below this, the smallest delay of a nested timer, always is a work loop.
+const FAST_MIN_MS: u32 = 4;
 /// A run is quiet if it changes at most this many nodes, attributes or texts of the DOM.
 const QUIET_CHANGES: u64 = 8;
 
@@ -214,6 +221,8 @@ struct Timer<E: Eng> {
     period: u32,
     /// A recurring timer whose last run was quiet. The settle rule skips it.
     idle: bool,
+    /// How long an interval under `RECURRING_MIN_MS` changed nothing (`FAST_QUIET_MS`).
+    quiet_ms: u32,
 }
 
 struct Port<E: Eng> {
@@ -818,11 +827,19 @@ impl<E: Eng> Dom<E> {
                     s.rearmed.take()
                 };
                 r?;
+                let changes = mark.changes;
                 let quiet = self.quiet_since(mark, rearmed.is_some() as u64);
+                let still = quiet && self.settle_mark().changes == changes;
                 let mut s = self.sched.borrow_mut();
                 for i in [repeat.then_some(id), rearmed].into_iter().flatten() {
                     if let Some(t) = s.timers.get_mut(&i) {
-                        t.idle = t.period > 0 && quiet;
+                        t.idle = match t.interval {
+                            Some(ms) if ms < RECURRING_MIN_MS => {
+                                t.quiet_ms = if still { (t.quiet_ms + ms).min(FAST_QUIET_MS) } else { t.quiet_ms.saturating_sub(FAST_CHANGE_MS) };
+                                t.quiet_ms >= FAST_QUIET_MS && ms >= FAST_MIN_MS
+                            }
+                            _ => t.period > 0 && quiet,
+                        };
                     }
                 }
                 drop(s);
@@ -1297,7 +1314,7 @@ fn set_timer<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args
     if rearm && period > 0 {
         sc.rearmed = Some(id);
     }
-    sc.timers.insert(id, Timer { call, interval: repeat.then_some(delay), nesting: level, key: Some(key), period, idle: false });
+    sc.timers.insert(id, Timer { call, interval: repeat.then_some(delay), nesting: level, key: Some(key), period, idle: false, quiet_ms: 0 });
     Ok(s.number(id as f64))
 }
 
@@ -1319,7 +1336,7 @@ pub(crate) fn queue_call<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, cb: Local<'s
     let key = lift::<E, _>(s, d.schedule(d.now_ms(), Task::Timer(id)))?;
     let mut sc = d.sched.borrow_mut();
     sc.next_timer = id;
-    sc.timers.insert(id, Timer { call, interval: None, nesting: 1, key: Some(key), period: 0, idle: false });
+    sc.timers.insert(id, Timer { call, interval: None, nesting: 1, key: Some(key), period: 0, idle: false, quiet_ms: 0 });
     Ok(())
 }
 
@@ -1875,6 +1892,11 @@ impl<E: Eng> Browser<E> {
         (s.frames, s.frame_level)
     }
 
+    /// The driver acts on the page: an interval faster than a frame may answer it, so its next run is waited for.
+    pub fn judge_fast(&self) {
+        self.dom.sched.borrow_mut().timers.values_mut().filter(|t| t.quiet_ms > 0).for_each(|t| t.idle = false);
+    }
+
     /// `blocks_settle`, for a caller that waited for the frame loop before: a loop that changes no more than `known` in a frame (and
     /// the changes that a quiet one may make) does not block.
     pub fn blocks_settle_known(&self, limit: f64, known: Option<u64>) -> bool {
@@ -1908,7 +1930,7 @@ impl<E: Eng> Browser<E> {
             #[cfg(test)]
             IDLE_VISITS.with(|n| n.set(n.get() + 1));
             match t {
-                Task::Timer(id) if s.skips(t) => timers.extend(s.timers.get(id).map(|t| t.period)),
+                Task::Timer(id) if s.skips(t) => timers.extend(s.timers.get(id).map(|t| t.interval.unwrap_or(t.period))),
                 Task::Render => frames = s.frame_idle,
                 Task::Idle if s.skips(t) => idle = self.dom.idle_count(),
                 _ => {}
