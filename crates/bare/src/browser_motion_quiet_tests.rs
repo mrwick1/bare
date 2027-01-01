@@ -1,4 +1,4 @@
-//! A change that no rule reads (a script that numbers the elements) does not make the animations look at the page (`motion_quiet`).
+//! A change that leaves the transitions and the animations as they are does not make them look at the page (`motion_quiet`).
 
 use crate::browser::*;
 use crate::eng_new::Peek;
@@ -6,7 +6,7 @@ use crate::js_limits::{EvalLimits, HeapLimits};
 use bare_html::tree;
 
 thread_local! {
-    /// Turns `motion_quiet` off, and counts what it saves.
+    /// Turns `motion_quiet` off, and counts the looks that it saves.
     pub static OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub static HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
@@ -15,7 +15,7 @@ const PAGE: &str = "<!doctype html><style>\
     @keyframes k{from{left:0px;opacity:.2}to{left:100px;opacity:1}}@keyframes s{to{width:90px}}\
     i{display:block;position:relative;height:9px;width:20px}.k{animation:k 400ms linear infinite}.s{animation:s 300ms linear 2}\
     .t{transition:all 200ms linear}.w{width:60px}.c{color:rgb(200,0,0)}.h{display:none}[data-on]{opacity:.5}[data-on] i{color:rgb(0,0,200)}\
-    .r:has([data-has]){width:70px}.q{container-type:inline-size}@container (min-width:50px){b{height:4px}}b{transition:height 100ms linear;display:block;height:1px}</style>\
+    .r:has([data-has]){width:70px}.q{container-type:inline-size}@container (min-width:50px){b{height:4px}}u{display:block;width:var(--v)}.t u{color:rgb(9,9,9)}u:nth-child(2n){opacity:.4}b{transition:height 100ms linear;display:block;height:1px}</style>\
     <link id=l><style id=x>.c{height:12px}</style>\
     <i id=e0 class=k></i><i id=e1 class=t><b id=e2></b></i><i id=e3 class='t r'><i id=e4 class=s></i></i><i id=e5 class=q><b id=e6></b></i><i id=e7></i>";
 
@@ -33,7 +33,7 @@ fn at(virtual_clock: bool) -> Browser {
     }
     js(&mut b, "var log=[],E=[0,1,2,3,4,5,6,7].map(i=>document.getElementById('e'+i));\
         ['transitionrun','transitionend','transitioncancel','animationstart','animationiteration','animationend','animationcancel'].forEach(t=>document.addEventListener(t,e=>log.push(t+e.target.id+(e.propertyName||e.animationName)+Math.round(performance.now()))));\
-        var read=()=>E.map(e=>{const c=getComputedStyle(e);return[c.left,c.opacity,c.width,c.height,c.color]+''}).join(' ');read()");
+        var read=()=>[...E,...document.querySelectorAll('u')].map(e=>{const c=getComputedStyle(e);return[c.left,c.opacity,c.width,c.height,c.color]+''}).join(' ');read()");
     b
 }
 
@@ -48,11 +48,11 @@ fn a_page_with_the_shortcut_moves_as_one_without() {
     };
     const CLASSES: [&str; 12] = ["k", "s", "t", "t w", "t c", "h", "", "k t w", "r t", "q", "q w", "s t c"];
     let before = HITS.get();
-    for round in 0..40 {
+    for round in 0..std::env::var("ROUNDS").map_or(40, |r| r.parse().unwrap()) {
         let steps: Vec<(String, f64)> = (0..40)
             .map(|i| {
                 let e = rnd(8);
-                let change = match rnd(20) {
+                let change = match rnd(29) {
                     0..=7 => format!("E[{e}].setAttribute('data-ref','{i}')"),
                     8 => format!("E[{e}].toggleAttribute('data-on')"),
                     9 => format!("E[{e}].toggleAttribute('data-has')"),
@@ -63,6 +63,15 @@ fn a_page_with_the_shortcut_moves_as_one_without() {
                     16 => "document.getElementById('x').textContent+='.c{left:5px}'".to_string(),
                     17 => format!("E[{e}].remove();E[7].before(E[{e}])"),
                     18 => format!("document.fonts.size;E[{e}].id='e{e}';E[{e}].className+=' zz'"),
+                    19 => format!("document.title+='{i}'"),
+                    20 => format!("E[{e}].append(document.createComment('x'))"),
+                    21 => format!("E[{e}].append('t{i}')"),
+                    22 => format!("var d=document.createElement('u');d.className='{}';d.textContent='{i}';d.style.color='rgb(1,2,{i})';E[{e}].append(d)", ["", "c", "t", "s"][rnd(4)]),
+                    23 => format!("document.documentElement.style.setProperty('--v','{}px')", rnd(5)),
+                    24 => format!("var u=document.querySelectorAll('u');if(u.length)u[{e}%u.length].className='{}'", ["", "c", "t", "h", "s", "c t"][rnd(6)]),
+                    25 => format!("var u=document.querySelectorAll('u');if(u.length)u[{e}%u.length].remove()"),
+                    26 => format!("var u=document.querySelectorAll('u');if(u.length)E[{e}].prepend(u[{e}%u.length])"),
+                    27 => format!("E[{e}].remove()"),
                     _ => format!("E[{e}].getBoundingClientRect();E[{e}].setAttribute('aria-label','{i}')"),
                 };
                 let read = ["read()", "getComputedStyle(E[3]).width", "E[5].offsetWidth", "1", "document.fonts.size"][rnd(5)];
@@ -93,6 +102,22 @@ fn a_script_that_numbers_the_elements_of_an_animated_page_styles_nothing() {
         let work = |b: &Browser| b.dom.computed.cache.borrow().as_ref().unwrap().rules.styled_elements();
         let before = work(&b);
         js(&mut b, "for(let i=0;i<50;i++)E.forEach((e,j)=>{e.setAttribute('data-ref',i*8+j);read()})");
-        assert_eq!(work(&b), before, "the animations looked at the page");
+        // The real clock can move the two animations a few times meanwhile.
+        assert!(work(&b) - before <= if clock { 0 } else { 40 }, "the animations looked at the page");
+    }
+}
+
+#[test]
+fn a_change_beside_the_animations_styles_what_it_reaches() {
+    for clock in [true, false] {
+        let mut b = at(clock);
+        js(&mut b, "document.body.insertAdjacentHTML('beforeend','<i class=k><i></i></i>'.repeat(100)+'<p id=p>x</p>');read();var p=document.getElementById('p')");
+        for change in ["p.className='c'+i", "p.append('x')", "document.title+='x'", "document.body.append(document.createComment('x'))", "p.append(document.createElement('u'))", "p.style.color='rgb(1,2,'+i+')'", "document.documentElement.style.setProperty('--zz',i)"] {
+            let work = |b: &Browser| b.dom.computed.cache.borrow().as_ref().unwrap().rules.styled_elements();
+            js(&mut b, &format!("var i=99;{change};read()"));
+            let before = work(&b);
+            js(&mut b, &format!("for(let i=0;i<10;i++){{{change};read()}}"));
+            assert!(work(&b) - before < 200, "{change}: {}", work(&b) - before);
+        }
     }
 }
