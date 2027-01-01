@@ -101,6 +101,8 @@ pub mod web;
 #[cfg(test)]
 mod web_tests;
 #[cfg(test)]
+mod web_wait_tests;
+#[cfg(test)]
 mod word_width_tests;
 #[cfg(test)]
 mod keep_fonts_tests;
