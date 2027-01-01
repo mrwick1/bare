@@ -356,11 +356,11 @@ impl<E: Eng> Dom<E> {
         !self.style.has_pending.get() && marks.iter().all(|m| !matches!(*m, Mark::Attr { el, .. } if prev.style(el).is_some_and(has_motion) && !rules.unread(doc, std::slice::from_ref(m))))
     }
 
-    /// Before a restyle of `styles` that `motion_stays` looks at. `shown`: the elements that got another style because an animation moved.
-    pub(crate) fn motion_watch(&self, styles: &mut Styles, shown: &[(NodeId, u32)]) {
+    /// Before a restyle of `styles` that `motion_stays` looks at.
+    pub(crate) fn motion_watch(&self, styles: &mut Styles) {
         let s = self.motion.s.borrow();
         let Some(prev) = &s.prev else { return };
-        styles.watch(prev, s.live.values().map(|l| l.node).chain(s.animations.keys().map(|k| k.0)).chain(shown.iter().map(|c| c.0)));
+        styles.watch(prev, s.live.values().map(|l| l.node).chain(s.animations.keys().map(|k| k.0)));
     }
 
     /// Did the restyle of `styles` for `marks` leave all that moves as it is? `changed`: the elements with another style. No element of an
@@ -375,9 +375,10 @@ impl<E: Eng> Dom<E> {
         let Some(prev) = &mut s.prev else { return false };
         let moving: HashSet<NodeId> = s.live.values().map(|l| l.node).chain(s.animations.keys().map(|k| k.0)).collect();
         let under = |n: NodeId| std::iter::successors(doc.style_parent(n), |&p| doc.style_parent(p)).any(|p| moving.contains(&p));
-        // The children of one element come one after the other.
+        // An element that is styled again under one that moves takes the value of the animation: also when that is what it had, as its own value
+        // can be another one now. The children of one element come one after the other.
         let mut last = None;
-        for n in changed.iter().map(|c| c.0) {
+        for n in changed.iter().map(|c| c.0).chain(w.same) {
             if styles.style(n).is_some_and(has_motion) {
                 return false;
             }
@@ -394,10 +395,6 @@ impl<E: Eng> Dom<E> {
                 return false;
             }
             came.extend(doc.children(n));
-        }
-        // An element that left the page takes its animations with it.
-        if marks.iter().any(|m| matches!(m, Mark::Unlink { .. })) && !moving.iter().all(|&n| std::iter::successors(Some(n), |&p| doc.parent(p)).last() == Some(doc.root())) {
-            return false;
         }
         prev.take(styles, changed.iter().map(|c| c.0).chain(w.gone));
         true

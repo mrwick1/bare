@@ -170,13 +170,15 @@ fn same(html: &str, steps: &[&str]) -> u32 {
 
 /// In each of these an element gets a transition after a change that made no look, or that had to make one. What starts tells which style the
 /// engine took for the old one.
-const MORE: &str = "<style>.z{top:1px}.y{width:70px}[data-w] u{width:70px}.v{width:var(--v)}.n{width:inherit}.p0{width:30px}.p1{width:50px}</style>";
+const MORE: &str = "<style>.z{top:1px}.y{width:70px}[data-w] u{width:70px}.v{width:var(--v)}.n{width:inherit}.p0{width:30px}.p1{width:50px}@keyframes j{from,to{color:rgb(7,7,7)}}.j{animation:j 9s infinite}.m{color:rgb(7,7,7)}.o{transition:color 200ms linear}</style>";
 
 #[test]
 fn a_hidden_element_has_no_old_style() {
     // `u` has another color when it comes back with a transition: it was not shown, so nothing starts.
     let html = format!("{MORE}<p id=p><u id=u>x</u></p>");
     assert!(same(&html, &["p.toggleAttribute('hidden')", "u.className='c t'", "p.toggleAttribute('hidden')", "u.className='t'"]) > 0);
+    // The same for one that leaves the page.
+    assert!(same(&html, &["w=u;read();w.remove()", "read();w.className='z t'", "p.append(w)", "w.className='t'"]) > 0);
 }
 
 #[test]
@@ -184,6 +186,11 @@ fn the_color_of_an_animation_is_not_the_color_of_the_page() {
     // `u` inherits the color that the animation shows. The transition that it gets later starts from the color of the page.
     let html = format!("{MORE}<p id=p class=g><u id=u>x</u></p>");
     same(&html, &["u.className='z'", "u.className='t'", "p.className=''", "u.className='t c'"]);
+    // In the frame of the change the animation does not move.
+    same(&html, &["read();u.className='z'", "read();u.className='o'", "u.className='t'"]);
+    // The color of the page is now the one that the animation shows.
+    let html = format!("{MORE}<p id=p class=j><u id=u>x</u></p>");
+    same(&html, &["read();u.className='m'", "read();u.className='m o'", "1"]);
 }
 
 #[test]

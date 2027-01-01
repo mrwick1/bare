@@ -2352,6 +2352,9 @@ impl RuleSet {
                 let old = std::mem::replace(&mut styles.of_node[node.index()], id);
                 if let Some(w) = &mut k.watch {
                     w.hit |= w.nodes.contains_key(&node);
+                    if old == id {
+                        w.same.push(node);
+                    }
                 }
                 let hidden = styles.styles[id as usize].get(Property::Display) == Value::Keyword(Keyword::None);
                 let boxes = if !self.generated.is_empty() && !hidden { self.style_generated::<PENDING>(doc, node, id, styles, &mut k.memo, &cx, &filter) } else { styles.take_generated(node) };
@@ -4123,6 +4126,8 @@ pub struct Watch {
     pub hit: bool,
     /// All the elements that have no style now and had one.
     pub gone: Vec<NodeId>,
+    /// The elements that were styled again and got the same style.
+    pub same: Vec<NodeId>,
 }
 
 /// Each element of a shadow tree with a `part`, and the `::part()` rules that its style has.

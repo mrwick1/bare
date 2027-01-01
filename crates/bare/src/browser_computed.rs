@@ -1208,8 +1208,8 @@ impl<E: Eng> Dom<E> {
             // What the animations show moved too: style that first, so that `motion_stays` sees only what the page changed.
             let (shown, own): (Vec<Mark>, Vec<Mark>) = marks.iter().filter(|_| watch).partition(|m| matches!(m, Mark::Animated { .. }));
             let first = if shown.is_empty() { Some(Vec::new()) } else { restyle_marks(it, &built.rules, &doc, st, &shown, &old, &old, edits)? };
-            if watch && let Some(first) = &first {
-                self.motion_watch(st, first);
+            if watch {
+                self.motion_watch(st);
             }
             let rest = if watch { &own } else { &marks };
             // The plan above read the sheets of the document as they are now, and it gave the same rules.
