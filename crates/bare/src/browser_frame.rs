@@ -22,6 +22,9 @@
 //! The settle rule treats a rendering step as quiet when its callbacks and observers changed the DOM at most 8 times and queued nothing
 //! but the next step (`Sched::frame_idle`, `browser_scheduler.rs`). A loop of such steps does not keep a session from settling.
 //!
+//! A page that rests (`Browser::rest_frames`: loaded, and no call of its agent for a while) runs its animation loop at 4 frames per second. Only
+//! the frame that a frame without other work asked for is late. Any other request (an observer, a script outside the loop) gets the next frame.
+//!
 //! Handles are numbers from 1, never reused. Gates: none. Bound: `animation-frame-callbacks` (live callbacks).
 //! The two globals are plain data properties of `window`. `requestIdleCallback` is in `browser_idle.rs`. Not here: `document.timeline`, `Animation`.
 
@@ -36,6 +39,8 @@ use std::collections::BTreeMap;
 
 /// One frame is 1000/60 ms.
 pub(crate) const FRAME_MS: f64 = 1000.0 / 60.0;
+/// Nobody looks at the page (`Browser::rest_frames`): an animation loop runs one frame in this time, not each `FRAME_MS`.
+pub(crate) const REST_MS: f64 = 15.0 * FRAME_MS;
 const MAX_CALLBACKS: usize = 1 << 16;
 
 #[derive(Default)]
@@ -47,6 +52,8 @@ pub(crate) struct Frame<E: Eng> {
     pub(crate) queued: Cell<bool>,
     /// Due time of the queued `Task::Render`.
     pub(crate) due: Cell<f64>,
+    /// Nobody looks at the page now (`Browser::rest_frames`).
+    pub(crate) rest: Cell<bool>,
 }
 
 pub(crate) fn window_this<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>) -> Res<'s, ()> {
@@ -143,3 +150,17 @@ impl<E: Eng> Dom<E> {
         Ok(())
     }
 }
+
+impl<E: Eng> Browser<E> {
+    /// Nobody waits for the page (`on`), or somebody does again: then the frame that is late comes at the next frame of the grid.
+    pub fn rest_frames(&self, on: bool) {
+        if self.dom.frame.rest.replace(on) && !on {
+            self.dom.frame_soon();
+        }
+        self.dom.kids.each_page(|b| b.rest_frames(on));
+    }
+}
+
+#[cfg(test)]
+#[path = "browser_frame_rest_tests.rs"]
+mod rest_tests;

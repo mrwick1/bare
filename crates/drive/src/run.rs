@@ -466,6 +466,8 @@ pub struct Session {
     /// A failed step saves a picture of the page in `Options::out` (`Report::failure`). Off for a caller that never shows it: the paint
     /// and the PNG take seconds on a busy machine.
     pub fail_shot: bool,
+    /// The last call of the caller (`Session::wake`).
+    awake: Instant,
     pub rep: Report,
 }
 
@@ -494,7 +496,7 @@ impl Session {
         net.use_log(Default::default());
         bare_net::trace::enable();
         let rep = Report { ok: true, steps: Vec::new(), failure: None, logs: Vec::new(), net: Vec::new(), ms: 0.0, window: opt.window, ticks: Ticks::default(), cookies: Vec::new() };
-        Session { events: None, bundle: None, observe_id: bare_observe::process::next_id(), observe_step: 0, host: Host::None, net, memo: Memo::default(), timeout: opt.timeout, window_cpu: 0, nav_first: 0, start: Instant::now(), preload: None, popup_opener: None, emulation: None, profile: None, hist: Default::default(), downloads: None, wake: None, ready_wait: false, fail_shot: true, rep }
+        Session { events: None, bundle: None, observe_id: bare_observe::process::next_id(), observe_step: 0, host: Host::None, net, memo: Memo::default(), timeout: opt.timeout, window_cpu: 0, nav_first: 0, start: Instant::now(), preload: None, popup_opener: None, emulation: None, profile: None, hist: Default::default(), downloads: None, wake: None, ready_wait: false, fail_shot: true, awake: Instant::now(), rep }
     }
 
     /// The rules that mock requests of this session (`route`).
@@ -1233,9 +1235,25 @@ impl Session {
     /// due. A page in a window runs on its own thread, so this does nothing for it.
     pub fn tick(&mut self) -> Option<Instant> {
         let _context = bare_observe::process::enter(bare_observe::Ids { session: self.observe_id, ..Default::default() });
+        let rest = self.awake.elapsed() >= REST_AFTER;
         match &mut self.host {
-            Host::Local(p) => p.tick().1,
+            Host::Local(p) => {
+                if let Some(b) = p.browser().filter(|b| b.loaded()) {
+                    b.rest_frames(rest);
+                }
+                p.tick().1
+            }
             _ => None,
+        }
+    }
+
+    /// A call of the caller starts or ends: the page runs at full speed from now until `REST_AFTER` later (`Browser::rest_frames`).
+    pub fn wake(&mut self) {
+        self.awake = Instant::now();
+        if let Host::Local(p) = &mut self.host
+            && let Some(b) = p.browser()
+        {
+            b.rest_frames(false);
         }
     }
 
@@ -1429,6 +1447,9 @@ const LOAD_GRACE: Duration = Duration::from_millis(50);
 
 /// How long the end of a journey waits for the last document to reach `load` (`Session::finish`). Page time: on the benchmark clock it is virtual.
 const END_LOAD_WAIT: Duration = Duration::from_secs(5);
+
+/// How long after the last call of the caller the animation loops of a page still run at full speed (`Session::tick`).
+const REST_AFTER: Duration = Duration::from_secs(2);
 
 /// The most pixels tall that a screenshot is.
 const SHOT_MAX: u32 = 8000;
