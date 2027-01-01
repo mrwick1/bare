@@ -14,7 +14,7 @@
 //! - A custom property (`--x`) is one declaration owned by its exact name. A declaration that the engine does not
 //!   understand (an unknown property, or a value it refuses) is `Opaque`: invisible to the CSSOM reads, never changed,
 //!   and written back as it was. Nothing in the attribute is dropped except text that is not a declaration (`oops;`).
-//! - Pending shorthands retain their source and surviving mask. Their longhands expose empty values until computation.
+//! - Pending shorthands (`var()`, and a value with no text for each longhand) retain their source and surviving mask. Their longhands expose empty values until computation.
 //!   Partial pending blocks need persistent state in the caller because their serialization is lossy.
 //! - Serialization (CSSOM "serialize a CSS declaration block"): an unchanged shorthand declaration is written as it was
 //!   authored. Longhands that together make `margin`, `padding`, `inset`, `border-width|style|color`, `border-top|...`,
@@ -428,10 +428,7 @@ fn long_text<'a, E: Eng>(d: &'a Decl, p: Property, charge: Charge<E>) -> F<Optio
     if d.kind == Kind::Long {
         return Ok(Some(Cow::Borrowed(d.value.as_str())));
     }
-    match texts(d, charge)?.into_iter().find(|(q, _)| *q == p) {
-        Some((_, Some(t))) => Ok(Some(t)),
-        _ => Err(Fail::Unsupported("a style longhand with no faithful text (CSSStyleDeclaration)")),
-    }
+    Ok(texts(d, charge)?.into_iter().find(|(q, _)| *q == p).and_then(|(_, t)| t))
 }
 
 /// The shorthands that can be written from their longhands, with the way to join the texts.
@@ -566,10 +563,6 @@ pub(crate) fn set<E: Eng>(list: &mut Vec<Decl>, name: &str, value: &str, importa
     let new = classify(name, one.value, important);
     if new.kind == Kind::Opaque {
         return Ok(false);
-    }
-    // The new declaration must be writable as longhands, or the block would hold something that cannot be read back.
-    if new.kind == Kind::Short && texts(&new, charge)?.iter().any(|(_, t)| t.is_none()) {
-        return Err(Fail::Unsupported("a style shorthand value with no faithful longhand text"));
     }
     let gone = list.iter().filter(|e| vanishes(e, &new)).count();
     if list.len() + 1 - gone > lim.decls {
@@ -725,6 +718,10 @@ mod vars;
 #[cfg(test)]
 #[path = "browser_style_pending_tests.rs"]
 mod pending_reduction;
+
+#[cfg(test)]
+#[path = "browser_style_kept_shorthand_tests.rs"]
+mod kept_shorthand;
 
 #[cfg(test)]
 #[path = "browser_style_light_dark_tests.rs"]
