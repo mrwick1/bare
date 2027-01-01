@@ -250,6 +250,9 @@ pub(crate) struct Out {
     pub via: Option<FrameId>,
 }
 
+/// A page that always has a task of its own gives its children a turn this often.
+const KIDS_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// The children of one page: the slots (what a script sees), the states (what the driver runs), and the windows.
 #[derive(Default)]
 pub(crate) struct Kids<E: Eng> {
@@ -273,6 +276,8 @@ pub(crate) struct Kids<E: Eng> {
     pub(crate) poll: Cell<bool>,
     /// A child page, virtual clock: the page time that the next idle round moves the clock to.
     pub(crate) poll_to: Cell<Option<f64>>,
+    /// When the last turn of the children ended, or when this page first had a task of its own instead.
+    pub(crate) turned: Cell<Option<std::time::Instant>>,
     /// A child page: the pass of its last turn did something (a frame of it loaded, say), so another turn can do more.
     pub(crate) did: Cell<bool>,
     /// A worker page called `close()`: the driver ends it after this turn.
@@ -763,6 +768,13 @@ impl<E: Eng> Kids<E> {
             Some(Slot { of: Of::Frame(n), .. }) if connected(&doc, *n) => kids.get(i).and_then(|k| k.as_ref()).is_some_and(|k| k.notified),
             _ => true,
         })
+    }
+
+    /// Did the children have no turn for `KIDS_EVERY`, while this page ran its own tasks?
+    pub(crate) fn turn_due(&self) -> bool {
+        let last = self.turned.get().unwrap_or_else(bare_net::vclock::instant);
+        self.turned.set(Some(last));
+        bare_net::vclock::since(last) >= KIDS_EVERY
     }
 
     /// Does a child keep the page from settling (a queued task of it, due by `limit` on the page clock, that blocks; or a load)?

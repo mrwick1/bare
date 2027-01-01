@@ -115,7 +115,21 @@ pub struct Patience {
     /// The DOM changes that a frame of the page's animation loop makes, from a settle that waited out its limit for the loop, and the
     /// `acts` of the last settle that the loop did not hold.
     pub frames: Option<(u64, u64)>,
+    pub moving: Option<Moving>,
 }
+
+/// A document that loads nothing and that its scripts keep changing: since when with no action and no still time of `STILL`.
+#[derive(Clone, Copy, Debug)]
+pub struct Moving {
+    /// The document and the `acts` that it is for, and the revisions of the last change.
+    of: (usize, u64),
+    rev: (u64, u64),
+    since: Instant,
+    last: Instant,
+}
+
+/// A document with no change for this long does not move.
+const STILL: Duration = Duration::from_millis(150);
 
 pub struct Page {
     pub(crate) source: Source,
@@ -1046,7 +1060,26 @@ impl Page {
             next
         };
         let next = if playing { Some(next.map_or(Instant::now() + VIDEO_TICK, |n| n.min(Instant::now() + VIDEO_TICK))) } else { next };
+        self.patience.moving = self.movement();
         (ran || finished || frame, next)
+    }
+
+    /// The movement of the page after this tick (`Patience::moving`). `None`: the page loads something.
+    fn movement(&mut self) -> Option<Moving> {
+        if self.idle().is_err() || self.images.pending() || self.fonts.pending() {
+            return None;
+        }
+        let (now, of, rev) = (bare_net::vclock::instant(), (self.generation(), self.patience.acts), (self.revision(), self.text_revision()));
+        Some(match self.patience.moving.filter(|m| m.of == of) {
+            Some(m) if m.rev == rev => m,
+            Some(m) if now.duration_since(m.last) < STILL => Moving { rev, last: now, ..m },
+            _ => Moving { of, rev, since: now, last: now },
+        })
+    }
+
+    /// Since when the scripts of the page change it, with no action, no load and no still time. `None`: the document is still, or it loads.
+    pub fn moving_since(&self) -> Option<Instant> {
+        self.patience.moving.filter(|m| bare_net::vclock::since(m.last) < STILL).map(|m| m.since)
     }
 
     /// Write the changes of the profile now (`open_in_with`).
