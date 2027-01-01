@@ -90,7 +90,7 @@ impl Link {
     }
 
     /// Make the set match `rules`. A script face keeps its file and its place among the members. Gives true when the numbers of the faces
-    /// moved (the loader starts again what was on its way, and the text is laid out again). Rules with the same faces change nothing.
+    /// moved (the loader finds what was on its way again, and the text is laid out again). Rules with the same faces change nothing.
     pub(crate) fn sync_rules(&self, rules: &Rc<RuleSet>) -> bool {
         let at = Rc::downgrade(rules);
         if self.rules.borrow().ptr_eq(&at) {
@@ -106,7 +106,7 @@ impl Link {
         }
         let old_tables = std::mem::take(&mut *self.tables.borrow_mut());
         let mut tables = HashMap::new();
-        // A face that is the same keeps its file, and one that was on its way goes on (the loader starts it again).
+        // A face that is the same keeps its file, and one that was on its way goes on (`Page::fonts_epoch`).
         for i in 0..set.rules() as u16 {
             let new = &set.face(i).expect("in range").face;
             if let Some((j, o)) = old.faces()[..old.rules()].iter().enumerate().find(|(_, o)| o.face == *new && matches!(o.state, State::Loaded(_) | State::Loading)) {

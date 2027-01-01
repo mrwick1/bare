@@ -688,7 +688,7 @@ impl Registry {
 
     /// The face for a letter, and if it asked for the file of another face.
     fn find_pick(&self, ch: &Chain, c: char) -> (Pick, bool) {
-        let mut asked = false;
+        let (mut asked, mut waits) = (false, false);
         let has = |n: u16| self.insts.borrow()[n as usize].tables.has(c);
         for fam in &ch.fams {
             match fam {
@@ -705,16 +705,19 @@ impl Registry {
                         State::Unloaded => {
                             asked = true;
                             let mut w = self.wanted.borrow_mut();
-                            if !w.contains(&faces[k]) {
+                            // While the file of a family before it is on its way, this one is not needed yet (as in Chrome).
+                            if !waits && !w.contains(&faces[k]) {
                                 w.push(faces[k]);
                             }
+                            waits = true;
                         }
                         State::Loaded(_) | State::Installed(..) => {
                             if let Some(n) = self.loaded_for(faces[k], &slots[k], ch).filter(|&n| has(n)) {
                                 return (Pick::Web(n), asked);
                             }
                         }
-                        State::Loading | State::Failed => {}
+                        State::Loading => waits = true,
+                        State::Failed => {}
                     }
                 }
             }
