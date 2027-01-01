@@ -85,6 +85,8 @@ struct Unit {
     /// None denotes the static prelude source.
     source: Option<crate::source_map::Src>,
     facts: Facts,
+    /// What the code cache needs to keep the codes of the text for the next page ([`Lazy::keep`]). `None`: eval code, a short text, the prelude.
+    keep: Option<Keep>,
     /// The text is event handler code (`ScriptMode::scoped`): its functions get `Input::scoped`.
     scoped: bool,
     /// The text is the prelude: its functions get `Input::pre`.
@@ -94,6 +96,14 @@ struct Unit {
     /// The URL of this load of the text, for stack frames. The cached codes of a text are shared, so the name is on the unit, not in the
     /// cache. `None`: `<anonymous>` (eval code, `new Function`, a text that the host did not name).
     name: Option<Rc<str>>,
+}
+
+/// The data of [`Lazy::keep`] for one text.
+struct Keep {
+    key: code_cache::Key,
+    /// The code index of its top level.
+    top: u32,
+    info: Option<Rc<ModInfo>>,
 }
 
 /// The functions that wait for their first call: their stubs in `codes`, and what compiles them. The loader makes a stub for a function
@@ -167,7 +177,7 @@ impl Lazy {
         let u = self.units.len();
         // The text of a new program: its codes start at 0.
         self.spans.push((0, u));
-        self.units.push(Unit { source: Some(source), facts, scoped: false, pre: false, lines: Default::default(), name: None });
+        self.units.push(Unit { source: Some(source), facts, keep: None, scoped: false, pre: false, lines: Default::default(), name: None });
         self.wait(u, pending);
     }
 
@@ -296,7 +306,7 @@ impl LazyCompile for Lazy {
                     freeze(&mut f);
                     f
                 });
-                self.units.push(Unit { source: None, facts: facts.clone(), scoped: false, pre: true, lines: Default::default(), name: None });
+                self.units.push(Unit { source: None, facts: facts.clone(), keep: None, scoped: false, pre: true, lines: Default::default(), name: None });
                 self.pre = Some(self.units.len() - 1);
                 self.units.len() - 1
             }
@@ -332,24 +342,62 @@ impl LazyCompile for Lazy {
         Loader { source: src, facts: &mut facts, atoms: &self.atoms, limits: self.limits, base: 0, codes: &mut new, lazy: Some(&mut pending), scoped: mode.scoped, pre: false }.add(top)?;
         freeze(&mut facts);
         let unit = UnitCode { codes: new, facts, pending, info: None };
-        bind_unit(self, codes, crate::source_map::Src::new(src), unit, mode.scoped).map(|(at, _)| at)
+        bind_unit(self, codes, crate::source_map::Src::new(src), unit, None, mode.scoped).map(|(at, _)| at)
     }
 
-    fn module(&mut self, codes: &Codes, src: &str) -> Result<(usize, ModInfo), String> {
+    fn module(&mut self, codes: &Codes, src: &str) -> Result<(usize, Rc<ModInfo>), String> {
         let (at, info) = load_unit(self, codes, src, Mode::Module)?;
         Ok((at, info.expect("module metadata")))
+    }
+
+    fn keep(&self, codes: &Codes) {
+        code_cache::keep(self.units.iter().filter_map(|u| {
+            let k = u.keep.as_ref()?;
+            Some((k.key, self.kept_unit(codes, u, k)?))
+        }));
+    }
+}
+
+impl Lazy {
+    /// The codes of a text as they are now: a function that ran has its code, and another one its stub. The next realm that binds them
+    /// parses and compiles only what this realm did not call. `None`: a compile of the text failed.
+    fn kept_unit(&self, codes: &Codes, u: &Unit, k: &Keep) -> Option<code_cache::PortableUnit> {
+        // The codes of the text: its top level and the children below it. In the order of the program, so the stubs stay in code order.
+        let mut all = vec![k.top];
+        let mut i = 0;
+        while let Some(&ci) = all.get(i) {
+            all.extend(&codes[ci as usize].funcs);
+            i += 1;
+        }
+        all.sort_unstable();
+        all.dedup();
+        debug_assert_eq!(all[0], k.top, "the top level is the first");
+        let mut pending = Vec::new();
+        for (at, &ci) in all.iter().enumerate().filter(|&(_, &ci)| codes[ci as usize].is_stub()) {
+            let (chunk, i) = self.wait_index(ci as usize)?;
+            let c = &self.pending[chunk];
+            let bit = 1u64 << (i % 64);
+            if c.done[i / 64] & bit != 0 {
+                return None;
+            }
+            let name = codes.name_len(ci as usize).0.map(atom_text);
+            pending.push((at, Child { id: c.id[i], chain: c.chain[i].clone(), self_name: c.self_name[i / 64] & bit != 0, name, ready: None, text: None }));
+        }
+        let place = |f: u32| all.binary_search(&f).expect("a child of the text") as u32;
+        let source = u.source.clone().expect("a text of the page");
+        Some(code_cache::PortableUnit::capture(source, all.iter().map(|&ci| codes.whole(ci as usize)), place, u.facts.clone(), pending, k.info.clone()))
     }
 }
 
 /// Bind a unit before changing the program. A failure adds nothing.
-fn load_unit(lazy: &mut Lazy, codes: &Codes, src: &str, mode: Mode) -> Result<(usize, Option<ModInfo>), String> {
+fn load_unit(lazy: &mut Lazy, codes: &Codes, src: &str, mode: Mode) -> Result<(usize, Option<Rc<ModInfo>>), String> {
     let scoped = matches!(mode, Mode::Script(s) if s.scoped);
-    let (source, unit) =
+    let (source, unit, key) =
         code_cache::get_or_compile(src, mode, lazy.limits, &lazy.atoms, || compile_unit(src, mode, lazy.limits, &lazy.atoms))?;
-    bind_unit(lazy, codes, source, unit, scoped)
+    bind_unit(lazy, codes, source, unit, key, scoped)
 }
 
-fn bind_unit(lazy: &mut Lazy, codes: &Codes, source: crate::source_map::Src, unit: UnitCode, scoped: bool) -> Result<(usize, Option<ModInfo>), String> {
+fn bind_unit(lazy: &mut Lazy, codes: &Codes, source: crate::source_map::Src, unit: UnitCode, key: Option<code_cache::Key>, scoped: bool) -> Result<(usize, Option<Rc<ModInfo>>), String> {
     let UnitCode { codes: mut new, facts, pending, info } = unit;
     let base = codes.len();
     if VERIFY_COMPILED {
@@ -366,7 +414,8 @@ fn bind_unit(lazy: &mut Lazy, codes: &Codes, source: crate::source_map::Src, uni
     codes.push_all(new);
     let u = lazy.units.len();
     lazy.spans.push((base, u));
-    lazy.units.push(Unit { source: Some(source), facts, scoped, pre: false, lines: Default::default(), name: None });
+    let keep = key.map(|key| Keep { key, top: row(base), info: info.clone() });
+    lazy.units.push(Unit { source: Some(source), facts, keep, scoped, pre: false, lines: Default::default(), name: None });
     lazy.wait(u, pending.into_iter().map(|(i, ch)| (base + i, ch)));
     Ok((base, info))
 }
@@ -393,7 +442,7 @@ pub(crate) fn compile_unit(src: &str, mode: Mode, limits: Limits, atoms: &Shared
         Mode::Module => {
             let prog = parse_module_lazy(src, limits, &mut facts).map_err(syntax)?;
             let (top, info) = compile_module(&prog, &facts, atoms).map_err(compile_error)?;
-            (top, Some(info))
+            (top, Some(Rc::new(info)))
         }
     };
     let (mut codes, mut pending) = (Vec::new(), Vec::new());
@@ -525,7 +574,7 @@ pub fn load_with(host: &str, source: &str) -> Result<Vm, String> {
     let shared = Arc::new(SharedAtoms::default());
     let mut lazy = Lazy::new(shared.clone(), Limits::default());
     let (mode, limits) = (Mode::Script(ScriptMode::default()), Limits::default());
-    let (source, UnitCode { codes, facts, pending, .. }) =
+    let (source, UnitCode { codes, facts, pending, .. }, _) =
         code_cache::get_or_compile(source, mode, limits, &shared, || compile_unit(source, mode, limits, &shared))?;
     lazy.add(source, facts, pending);
     let at = codes.len();
@@ -633,6 +682,10 @@ impl Vm {
         format!("{{{}}}", parts.join(","))
     }
 }
+
+#[cfg(test)]
+#[path = "script_keep_tests.rs"]
+mod keep_tests;
 
 #[cfg(test)]
 #[path = "script_tests.rs"]

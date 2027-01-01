@@ -150,6 +150,7 @@ impl Host {
             }
             _ => {
                 // The old page ends first, so the two pages do not share the peak of memory. A failed open leaves no page.
+                self.keep_codes(url);
                 *self = Host::None;
                 let mut p = Page::open_in_with(url, size, net, state.as_ref(), downloads, profile, emulation)?;
                 p.quiet = true;
@@ -159,6 +160,13 @@ impl Host {
                 *self = Host::Local(Box::new(p));
                 Ok(())
             }
+        }
+    }
+
+    /// `Page::keep_codes`. Not for a window: its page ends on another thread.
+    fn keep_codes(&self, url: &str) {
+        if let Host::Local(p) = self {
+            p.keep_codes(url);
         }
     }
 
@@ -586,6 +594,11 @@ impl Session {
     /// Set the time limit of the next steps; a `timeout` step changes it again.
     pub fn set_timeout(&mut self, t: Duration) {
         self.timeout = t;
+    }
+
+    /// This session ends and another one opens `url` on this thread: keep the compiled scripts when it is a page of the same site.
+    pub fn keep_codes(&self, url: &str) {
+        self.host.keep_codes(url);
     }
 
     /// Save the downloads of the pages that later `open` steps make in `d`.

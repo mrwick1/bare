@@ -54,6 +54,13 @@ impl Realm {
         self.script_code_in(src, mode, None, false, false)
     }
 
+    /// Keep the compiled codes of this page for the next page on this thread ([`LazyCompile::keep`]).
+    pub fn raw_keep_codes(&self) {
+        if let Some(l) = &self.lazy {
+            l.keep(&self.prog);
+        }
+    }
+
     fn script_code_in(
         &mut self, src: &str, mode: ScriptMode,
         chain: Option<std::rc::Rc<crate::compile::Level>>, strict: bool, new_target: bool,

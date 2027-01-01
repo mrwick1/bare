@@ -459,6 +459,9 @@ impl Ops<New> for Realm {
     fn evac_window(&mut self) -> Option<std::time::Instant> {
         self.raw_evac_window()
     }
+    fn keep_codes(&self) {
+        self.raw_keep_codes();
+    }
     fn heap_frag(&self) -> Option<(usize, usize)> {
         self.raw_heap_frag()
     }

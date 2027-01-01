@@ -579,6 +579,13 @@ impl Page {
         Ok((cfg, saver))
     }
 
+    /// The page ends and this thread opens `url`: keep the compiled scripts when it is a page of the same site.
+    pub fn keep_codes(&self, url: &str) {
+        if let Source::Session(s) = &self.source {
+            s.keep_codes(url);
+        }
+    }
+
     /// `open_in` in this window, as the `open` of a driver: the old document ends first, and the call returns at once. The window (or the
     /// canvas of a headless page) keeps the pixels of the old page until the first frame of the new one. If the new session
     /// cannot start, no document is left.
@@ -591,6 +598,7 @@ impl Page {
     pub fn reopen_in_with(&mut self, url: &str, net: &bare_net::http::Client, state: Option<&StorageState>, downloads: Option<crate::Downloads>, profile: Option<crate::profile::Profile>, emulation: Option<crate::emulation::Emulation>) -> Result<(), String> {
         let (cfg, saver) = Page::config_in(url, net, state, downloads, profile, emulation)?;
         self.release_frame();
+        self.keep_codes(url);
         if let Source::Session(s) = &mut self.source {
             s.end_document();
         }
