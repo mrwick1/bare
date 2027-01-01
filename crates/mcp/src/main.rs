@@ -705,7 +705,9 @@ impl Server {
         } else {
             job.started = true;
             set_cancel(Some(job.cancel.clone()));
+            self.live.values_mut().for_each(|l| l.session.wake());
             let r = guarded(|| self.call(&job.params));
+            self.live.values_mut().for_each(|l| l.session.wake());
             set_cancel(None);
             r
         };

@@ -812,6 +812,15 @@ impl<E: Eng> Kids<E> {
         })
     }
 
+    /// Call `f` with each child page of this thread that runs.
+    pub(crate) fn each_page(&self, mut f: impl FnMut(&Browser<E>)) {
+        for k in self.kids.borrow().iter().flatten() {
+            if let State::Run(b) = &k.state {
+                f(b);
+            }
+        }
+    }
+
     /// The earliest due time of a task of a child, on the page clock.
     pub(crate) fn next_due(&self) -> Option<f64> {
         self.kids.borrow().iter().flatten().filter_map(|k| match &k.state {

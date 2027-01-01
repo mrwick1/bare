@@ -590,17 +590,39 @@ impl<E: Eng> Dom<E> {
             }
         }
         if !self.frame.queued.get() {
-            let f = crate::browser_frame::FRAME_MS;
-            let now = self.now_ms();
-            let mut due = ((now / f).floor() + 1.0) * f;
-            if due - now < 1e-6 {
-                due += f;
-            }
+            let due = self.next_frame();
             self.schedule(due, Task::Render)?;
             self.frame.queued.set(true);
             self.frame.due.set(due);
+        } else if self.frame.rest.get() {
+            self.frame_soon();
         }
         Ok(())
+    }
+
+    /// The next frame of the grid.
+    fn next_frame(&self) -> f64 {
+        let f = crate::browser_frame::FRAME_MS;
+        let now = self.now_ms();
+        let due = ((now / f).floor() + 1.0) * f;
+        if due - now < 1e-6 { due + f } else { due }
+    }
+
+    /// The queued rendering step is due at `due`.
+    fn move_frame(&self, due: f64) {
+        let mut s = self.sched.borrow_mut();
+        let Some(key) = s.tasks.range((self.frame.due.get().to_bits(), 0)..).find(|(_, t)| matches!(t, Task::Render)).map(|(k, _)| *k) else { return };
+        let task = s.tasks.remove(&key).expect("listed");
+        s.tasks.insert((due.to_bits(), key.1), task);
+        self.frame.due.set(due);
+    }
+
+    /// The queued rendering step of a page that rested comes at the next frame of the grid.
+    pub(crate) fn frame_soon(&self) {
+        let due = self.next_frame();
+        if self.frame.queued.get() && self.frame.due.get() > due {
+            self.move_frame(due);
+        }
     }
 
     /// The page goes to the background: each queued timer moves to the next whole second. It keeps its sequence number, so
@@ -884,6 +906,11 @@ impl<E: Eng> Dom<E> {
                 s.frame_idle = quiet;
                 s.frames += 1;
                 s.frame_level = (n.queued <= mark.queued && n.seq == mark.seq).then(|| n.changes - mark.changes);
+                let loops = s.frame_level.is_some();
+                drop(s);
+                if loops && self.frame.rest.get() && self.frame.queued.get() {
+                    self.move_frame(self.frame.due.get() + crate::browser_frame::REST_MS - crate::browser_frame::FRAME_MS);
+                }
                 Ok(())
             }
             Run::Motion(id, step) => {
