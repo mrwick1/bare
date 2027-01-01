@@ -35,6 +35,8 @@ pub(crate) enum Source {
     Validity,
     /// The named properties of a form (`browser_form_names.rs`).
     FormNames,
+    /// The declaration that `getComputedStyle` gives.
+    Computed,
 }
 
 impl Source {
@@ -56,6 +58,7 @@ impl Source {
             12 => Source::Media,
             13 => Source::Validity,
             14 => Source::FormNames,
+            15 => Source::Computed,
             _ => return None,
         })
     }
@@ -72,8 +75,8 @@ impl<E: Eng> Dom<E> {
     /// open: a property of the chain wins over a name). An object that is an owner gets its key slot here, and it is registered
     /// with the engine.
     pub(crate) fn new_source(&self, it: &mut E::Vm, k: Source, proto: Option<E::Obj>) -> R<E, E::Obj> {
-        // A node wrapper traces no `NodeList` (`trace_node_edges`), so a list does not make every wrapper trace its edges.
-        if k.owns() && !matches!(k, Source::NodeList) {
+        // A node wrapper traces no `NodeList` and no computed declaration (`trace_node_edges`), so they do not make every wrapper trace its edges.
+        if k.owns() && !matches!(k, Source::NodeList | Source::Computed) {
             self.wrapper_edges.set(true);
         }
         let key = if k.owns() { self.st.borrow_mut().owners.key(Owner::Reserved) | k as u32 } else { k as u32 };
@@ -155,6 +158,7 @@ pub(crate) fn trace<E: Eng>(d: &Dom<E>, key: u32, o: E::Obj, t: &mut Tracer<'_, 
             crate::browser_style::trace_obj(d, o, t);
             crate::browser_cssom::trace_decl(d, o, t);
         }
+        Some(Source::Computed) => crate::browser_computed::trace_obj(d, o, t),
         Some(Source::AttrMap) => crate::browser_attr::trace_map(d, o, t),
         Some(Source::RuleList) => crate::browser_cssom::trace_list(d, o, t),
         Some(Source::Rule) => crate::browser_cssom::trace_rule(d, o, t),
@@ -196,6 +200,7 @@ pub(crate) fn prune<E: Eng>(d: &Dom<E>, key: u32, o: E::Obj) {
             crate::browser_style::prune_obj(d, o);
             crate::browser_cssom::prune_decl(d, o);
         }
+        Some(Source::Computed) => crate::browser_computed::prune_obj(d, o),
         Some(Source::AttrMap) => crate::browser_attr::prune_map(d, o),
         Some(Source::RuleList) => crate::browser_cssom::prune_list(d, o),
         Some(Source::Rule) => crate::browser_cssom::prune_rule(d, o),
@@ -234,6 +239,7 @@ pub(crate) fn indexed_len<E: Eng>(d: &Dom<E>, object: &E::Raw, key: u32) -> Resu
         Source::NodeList => crate::browser_nodelist::len(d, o),
         Source::TokenList => crate::browser_platform_class::indexed_len(d, o),
         Source::Style => crate::browser_style::indexed_len(d, o),
+        Source::Computed => crate::browser_computed::indexed_len(d, o),
         Source::AttrMap => Some(crate::browser_attr::len(d, o)),
         Source::Captions => crate::browser_media::caption_len(d, o),
         Source::RuleList => crate::browser_cssom::len(d, o),
@@ -249,6 +255,7 @@ pub(crate) fn indexed_item<E: Eng>(d: &Dom<E>, object: &E::Raw, key: u32, index:
         Source::NodeList => crate::browser_nodelist::item(d, o, index),
         Source::TokenList => crate::browser_platform_class::indexed_item(d, o, index),
         Source::Style => crate::browser_style::indexed_item(d, o, index),
+        Source::Computed => crate::browser_computed::indexed_item(d, o, index),
         Source::AttrMap => Some(crate::browser_attr::item(d, o, index)),
         Source::Captions => crate::browser_media::caption_item(d, o, index),
         Source::RuleList => crate::browser_cssom::item(d, o, index),
@@ -327,6 +334,7 @@ pub(crate) fn fill<E: Eng>(d: &Dom<E>, it: &mut E::Vm, owner: E::Obj, index: u32
         Some(Source::NodeList) => crate::browser_nodelist::fill(d, it, owner, index),
         Some(Source::TokenList) => crate::browser_platform_class::indexed_fill(d, it, owner),
         Some(Source::Style) => crate::browser_style::fill(d, it, owner),
+        Some(Source::Computed) => crate::browser_computed::fill_index(d, it, owner, index),
         Some(Source::Dataset) => crate::browser_dataset::fill(d, it, owner),
         Some(Source::RuleList) => crate::browser_cssom::fill(d, it, owner, index),
         Some(Source::Captions) => crate::browser_media::caption_fill(d, it, owner, index),
