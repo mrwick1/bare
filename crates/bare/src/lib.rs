@@ -68,6 +68,8 @@ mod shell_view;
 mod images;
 pub mod fonts;
 #[cfg(test)]
+mod browser_own_rules_tests;
+#[cfg(test)]
 mod fonts_api_tests;
 #[cfg(test)]
 mod fonts_decode_tests;

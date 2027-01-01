@@ -1360,11 +1360,17 @@ impl RuleSet {
         self.len() - self.trees().map(|t| t.len).sum::<usize>()
     }
 
-    /// Replace retained inline CSSOM state. An empty map disables the extra source lookup.
-    pub fn set_inline_inputs(&mut self, inputs: HashMap<NodeId, Vec<InputDeclaration>>) -> bool {
-        let changed = self.pending.as_deref().is_some_and(|old| old != &inputs) || self.pending.is_none() && !inputs.is_empty();
-        self.pending = (!inputs.is_empty()).then(|| Box::new(inputs));
-        changed
+    /// Is `inputs` the retained inline CSSOM state of the set?
+    pub fn inline_inputs_are(&self, inputs: &HashMap<NodeId, Vec<InputDeclaration>>) -> bool {
+        self.pending.as_deref().map_or(inputs.is_empty(), |old| old == inputs)
+    }
+
+    /// Replace retained inline CSSOM state. An empty map disables the extra source lookup. The set gets another `Rc`: the font loader keeps a
+    /// weak link to the one that it read. `None` when another document holds the rules.
+    pub fn set_inline_inputs(rules: Rc<RuleSet>, inputs: HashMap<NodeId, Vec<InputDeclaration>>) -> Option<Rc<RuleSet>> {
+        let mut own = Rc::try_unwrap(rules).ok()?;
+        own.pending = (!inputs.is_empty()).then(|| Box::new(inputs));
+        Some(Rc::new(own))
     }
 
     /// Does the set have retained inline CSSOM state (`set_inline_inputs`)?
