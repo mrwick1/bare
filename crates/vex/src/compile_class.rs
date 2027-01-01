@@ -17,12 +17,13 @@
 use super::*;
 
 impl<'a> Fc<'a> {
-    /// A new compiler for a function that has no tree of its own: it sees the variables of the scopes that are open here.
-    fn inline_fc(&self, id: FnId, flags: u16) -> Fc<'a> {
+    /// A new compiler for a function that has no tree of its own: it sees the variables of the scopes that are open here. `id` is `None`
+    /// when no text of the source is its own (only fields with no initializer).
+    fn inline_fc(&self, id: Option<FnId>, flags: u16) -> Fc<'a> {
         let mut c = Fc::new(self.prog, self.facts, self.atoms, &Input { chain: self.cur_ctx.clone(), self_name: false, name: None, scoped: self.scoped, pre: self.pre });
         c.strict = true;
         c.noctor = true;
-        c.fn_id = Some(id);
+        c.fn_id = id;
         c.fn_flags = flags;
         c
     }
@@ -302,7 +303,7 @@ impl<'a> Fc<'a> {
     fn static_block(&mut self, e: ClassElem, f: FuncId) -> CR<(u32, bool)> {
         let id = self.inline_entry(e.span.start, e.span.end, facts::STATIC_BLOCK).unwrap_or(0);
         let flags = self.facts.get(id).flags;
-        let mut c = self.inline_fc(id, flags);
+        let mut c = self.inline_fc(Some(id), flags);
         let mut kids = Vec::new();
         self.inline_kids(id, &mut kids);
         c.note_children(&kids);
@@ -328,7 +329,7 @@ impl<'a> Fc<'a> {
             };
             entries.push((i, id));
         }
-        let id = entries.iter().find_map(|(_, id)| *id).unwrap_or(0);
+        let id = entries.iter().find_map(|(_, id)| *id);
         let flags = entries.iter().filter_map(|(_, id)| *id).fold(0, |a, id| a | self.facts.get(id).flags);
         let mut c = self.inline_fc(id, flags);
         let mut kids = Vec::new();
@@ -431,7 +432,8 @@ impl<'a> Fc<'a> {
         }
         c.leave(mark);
         let code = c.finish(0)?;
-        Ok((self.child_ready(id, code)?, flags & facts::SUPER != 0))
+        // A ready child is never parsed again, so its id is not read.
+        Ok((self.child_ready(id.unwrap_or(0), code)?, flags & facts::SUPER != 0))
     }
 
     /// The value of a field initializer in a new register (`undefined` without one).

@@ -145,6 +145,9 @@ mod compile_delete_chain_tests;
 #[path = "builtins_function_ctor_tests.rs"]
 mod builtins_function_ctor_tests;
 #[cfg(test)]
+#[path = "class_bare_field_tests.rs"]
+mod class_bare_field_tests;
+#[cfg(test)]
 #[path = "error_names_tests.rs"]
 mod error_names_tests;
 #[cfg(test)]
