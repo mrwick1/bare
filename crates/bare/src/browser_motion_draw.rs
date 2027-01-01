@@ -356,11 +356,11 @@ impl<E: Eng> Dom<E> {
         !self.style.has_pending.get() && marks.iter().all(|m| !matches!(*m, Mark::Attr { el, .. } if prev.style(el).is_some_and(has_motion) && !rules.unread(doc, std::slice::from_ref(m))))
     }
 
-    /// Before a restyle of `styles` that `motion_stays` looks at.
-    pub(crate) fn motion_watch(&self, styles: &mut Styles) {
+    /// Before a restyle of `styles` that `motion_stays` looks at. `shown`: the elements that got another style because an animation moved.
+    pub(crate) fn motion_watch(&self, styles: &mut Styles, shown: &[(NodeId, u32)]) {
         let s = self.motion.s.borrow();
         let Some(prev) = &s.prev else { return };
-        styles.watch(prev, s.live.values().map(|l| l.node).chain(s.animations.keys().map(|k| k.0)));
+        styles.watch(prev, s.live.values().map(|l| l.node).chain(s.animations.keys().map(|k| k.0)).chain(shown.iter().map(|c| c.0)));
     }
 
     /// Did the restyle of `styles` for `marks` leave all that moves as it is? `changed`: the elements with another style. No element of an

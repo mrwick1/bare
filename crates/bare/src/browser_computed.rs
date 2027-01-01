@@ -1204,13 +1204,22 @@ impl<E: Eng> Dom<E> {
             // tables costs far less than a cascade of the page.
             let alone = Rc::get_mut(styles).is_some();
             let st = Rc::make_mut(styles);
-            if watch {
-                self.motion_watch(st);
+            let edits = Some((&built.edits[..], &built.trees[..], built.refont));
+            // What the animations show moved too: style that first, so that `motion_stays` sees only what the page changed.
+            let (shown, own): (Vec<Mark>, Vec<Mark>) = marks.iter().filter(|_| watch).partition(|m| matches!(m, Mark::Animated { .. }));
+            let first = if shown.is_empty() { Some(Vec::new()) } else { restyle_marks(it, &built.rules, &doc, st, &shown, &old, &old, edits)? };
+            if watch && let Some(first) = &first {
+                self.motion_watch(st, first);
             }
+            let rest = if watch { &own } else { &marks };
             // The plan above read the sheets of the document as they are now, and it gave the same rules.
-            if let Some(changed) = restyle_marks(it, &built.rules, &doc, st, &marks, &old, &new, Some((&built.edits, &built.trees, built.refont)))? {
+            if let Some(mut changed) = first
+                && let Some(last) = restyle_marks(it, &built.rules, &doc, st, rest, &old, &new, edits)?
+            {
+                let stays = watch && self.motion_stays(&doc, st, rest, &last);
+                changed.extend(last);
                 crate::force::style("restyle", t0, changed.len() as u64);
-                if watch && self.motion_stays(&doc, st, &marks, &changed) {
+                if stays {
                     self.motion.moved.set(false);
                 }
                 // The styles change in place and keep their address: a layout made from them stays only if no size changed.

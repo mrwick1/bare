@@ -168,32 +168,42 @@ fn same(html: &str, steps: &[&str]) -> u32 {
     HITS.get() - before
 }
 
+/// In each of these an element gets a transition after a change that made no look, or that had to make one. What starts tells which style the
+/// engine took for the old one.
+const MORE: &str = "<style>.z{top:1px}.y{width:70px}[data-w] u{width:70px}.v{width:var(--v)}.n{width:inherit}.p0{width:30px}.p1{width:50px}</style>";
+
 #[test]
 fn a_hidden_element_has_no_old_style() {
     // `u` has another color when it comes back with a transition: it was not shown, so nothing starts.
-    assert!(same("<p id=p><u id=u>x</u></p>", &["p.hidden=true", "u.className='c t'", "p.hidden=false", "u.className='t'"]) > 0);
+    let html = format!("{MORE}<p id=p><u id=u>x</u></p>");
+    assert!(same(&html, &["p.toggleAttribute('hidden')", "u.className='c t'", "p.toggleAttribute('hidden')", "u.className='t'"]) > 0);
 }
 
 #[test]
 fn the_color_of_an_animation_is_not_the_color_of_the_page() {
     // `u` inherits the color that the animation shows. The transition that it gets later starts from the color of the page.
-    same("<p id=p class=g><u id=u>x</u></p>", &["u.style.top='1px'", "u.className='t'", "p.className=''", "u.style.color='red'"]);
+    let html = format!("{MORE}<p id=p class=g><u id=u>x</u></p>");
+    same(&html, &["u.className='z'", "u.className='t'", "p.className=''", "u.className='t c'"]);
 }
 
 #[test]
 fn a_value_under_an_animation_is_a_value_of_the_page() {
-    // The animation shows a width. The width of the page under it moves, by a custom property and by `inherit`.
-    for width in ["var(--v)", "inherit"] {
-        let html = format!("<style>#u{{width:{width}}}</style><p id=p style='width:30px'><u id=u class=s>x</u></p>");
-        same(&html, &["document.documentElement.style.setProperty('--v','40px');p.style.width='50px'", "u.className='t'", "p.className='c'"]);
+    // The animation shows a width. The width of the page under it moves: by a rule, by a custom property and by `inherit`.
+    for (class, change) in [("s", "p.toggleAttribute('data-w')"), ("s v", "document.documentElement.style.setProperty('--v','40px')"), ("s n", "p.className='p1'")] {
+        let html = format!("{MORE}<p id=p class=p0><u id=u class='{class}'>x</u></p>");
+        let end = format!("u.className='{}'", class.replace('s', "t"));
+        same(&html, &["document.documentElement.setAttribute('style','--v:20px')", change, &end, "1"]);
     }
 }
 
 #[test]
 fn an_element_that_left_the_page_takes_its_animations_with_it() {
-    for class in ["k", "s"] {
-        // One that runs, and one that is over and starts again.
-        let html = format!("<p id=p><u id=u class={class}>x</u></p>");
-        same(&html, &["1", "window.q=p,w=u;1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "q.remove()", "document.body.append(q)", "w.remove()", "q.append(w)"]);
+    // One that runs, and one that is over: both start again.
+    for (class, wait) in [("k", 1), ("s", 14)] {
+        let html = format!("{MORE}<p id=p><u id=u class={class}>x</u></p>");
+        let mut steps = vec!["q=p,w=u,read=()=>getComputedStyle(E[7]).left"];
+        steps.resize(wait, "1");
+        steps.extend(["q.remove()", "document.body.append(q)", "1", "w.remove()", "q.append(w)", "1"]);
+        same(&html, &steps);
     }
 }
