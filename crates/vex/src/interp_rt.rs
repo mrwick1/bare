@@ -467,6 +467,8 @@ pub struct Realm {
     /// the getter when it is the one of the host (else `undefined`), so that the host can answer with no call. The slot can get another getter
     /// with no change of the epoch, so each use compares the two.
     list_len: Option<(u32, ProtoHit, Value)>,
+    /// The last answers of `Object.prototype.toString` (`bi_object.rs`), by shape id. Empty until the first call.
+    pub(crate) tags: Vec<Option<crate::bi_object::TagHit>>,
     /// Shapes that no object may have yet.
     pub(crate) pins: Vec<ShapeId>,
     /// The top frame when a collection runs: code index, frame pointer, `pc` of the safepoint.
@@ -897,6 +899,7 @@ impl Realm {
             nothing: 0,
             plans: Default::default(),
             list_len: None,
+            tags: Vec::new(),
             pins,
             cur: (0, 0, 0),
             es: Default::default(),
@@ -1268,11 +1271,12 @@ impl Realm {
 
     /// Is `v` an object that has `Error.prototype` in its chain?
     pub fn is_error(&self, v: Value) -> bool {
-        let Some(mut o) = Realm::obj(v) else { return false };
         // The prototype objects of the errors are ordinary objects.
-        if o == self.error_proto || self.error_protos.contains(&o) {
-            return false;
-        }
+        Realm::obj(v).is_some_and(|o| self.has_error_proto(o) && !self.error_protos.contains(&o))
+    }
+
+    /// Is `Error.prototype` in the chain above `o`?
+    pub(crate) fn has_error_proto(&self, mut o: Obj) -> bool {
         while let Some(p) = self.proto_of(o) {
             if p == self.error_proto {
                 return true;
@@ -2281,17 +2285,21 @@ impl Realm {
         Ok(got)
     }
 
+    /// The receiver key of a prototype entry and the prototype, for a string, a number or a boolean.
+    #[inline]
+    pub(crate) fn prim_key(&self, v: Value) -> Option<(u32, Obj)> {
+        if Realm::str_of(v).is_some() {
+            Some((K_STR, self.string_proto))
+        } else if v.is_number() {
+            Some((K_NUM, self.number_proto))
+        } else {
+            v.as_bool().map(|_| (K_BOOL, self.boolean_proto))
+        }
+    }
+
     /// `recv.name` for a string, a number or a boolean: the prototype entry of the site, else the plain read.
     fn get_prim_field(&mut self, fb: &mut Feedback, site: usize, name: Str, recv: Value) -> R<Got> {
-        let (key, proto) = if Realm::str_of(recv).is_some() {
-            (K_STR, self.string_proto)
-        } else if recv.is_number() {
-            (K_NUM, self.number_proto)
-        } else if recv.as_bool().is_some() {
-            (K_BOOL, self.boolean_proto)
-        } else {
-            return self.get_prop_g(recv, Key::Name(name));
-        };
+        let Some((key, proto)) = self.prim_key(recv) else { return self.get_prop_g(recv, Key::Name(name)) };
         if let Some(got) = self.proto_probe(fb, site, key, name, Some(proto), false) {
             return Ok(got);
         }
@@ -2310,7 +2318,7 @@ impl Realm {
     /// The property `name` that the chain from `start` gives: the entry for its value or its getter. It marks the objects that the
     /// walk passed with `F_PROTO` (so a change of one of them bumps `Shapes::proto_epoch`). `None` when no object has the key. `set`: the entry for its
     /// setter, and `None` when the first object that has the key holds a value.
-    fn proto_target(&mut self, start: Option<Obj>, name: Str, set: bool) -> Option<ProtoHit> {
+    pub(crate) fn proto_target(&mut self, start: Option<Obj>, name: Str, set: bool) -> Option<ProtoHit> {
         let start = start?;
         let mut o = start;
         let (holder, slot, acc) = loop {
@@ -2347,6 +2355,18 @@ impl Realm {
             p = next;
         }
         Some(ProtoHit { holder, loc: holder.loc_now(&self.shapes, slot), epoch: self.shapes.proto_epoch() | acc, refills: 0 })
+    }
+
+    /// The value in the slot of the entry `h`. None: the entry is stale, or it is for an accessor.
+    #[inline]
+    pub(crate) fn proto_now(&self, h: &ProtoHit) -> Option<Value> {
+        // SAFETY: the epoch is current and has no `ACC`, so no object changed and no collection ran since `loc` was made for `holder`.
+        (h.epoch == self.shapes.proto_epoch()).then(|| unsafe { h.holder.read_loc(h.loc) })
+    }
+
+    /// Is `o` the object of an entry for a property that no object of the chain has?
+    pub(crate) fn is_nothing(&self, o: Obj) -> bool {
+        self.nothing != 0 && self.consts[self.nothing] == o.value()
     }
 
     /// Is `o` a list whose `length` is the one of the host now, by the entry of [`Realm::list_length`]?
