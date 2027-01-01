@@ -1,0 +1,36 @@
+//! `hasOwnProperty`, `Object.hasOwn` and `propertyIsEnumerable` answer from the shape of a plain object. Each case is one where the shape is
+//! not the whole answer, or where the name is not an atom.
+use crate::script::load_with;
+
+fn check(source: &str, expected: &str) {
+    // `h` gives the three answers as digits. A name is asked three times: as it is, cut from a longer string, and as a rope.
+    let host = "var r = [], has = Object.prototype.hasOwnProperty, en = Object.prototype.propertyIsEnumerable, one = (o, k) => '' + +has.call(o, k) + +Object.hasOwn(o, k) + +en.call(o, k), h = (o, k) => { let a = one(o, k); if (typeof k == 'string') for (let s of [('<<' + k + '>>').slice(2, -2), k.slice(0, 1) + k.slice(1)]) if (one(o, s) != a) r.push('differs ' + k); r.push(a) };";
+    let mut vm = load_with(host, &format!("{{ {source} }}; r = r.join('|')")).unwrap_or_else(|err| panic!("{err}"));
+    vm.run_main(0).unwrap_or_else(|_| panic!("throws: {source}"));
+    assert_eq!(vm.global_text("r"), expected, "{source}");
+}
+
+#[test]
+fn plain_objects() {
+    check("let o = { a: 1, get b() { throw 1 }, 'long name of a key': 1, '\u{20ac}uro': 1, '': 1, constructor: 1 }; Object.defineProperty(o, 'hid', { value: 1 }); for (let k of ['a', 'b', 'long name of a key', '\u{20ac}uro', '', 'constructor', 'hid', 'toString', 'never seen', 'valueOf', '__proto__', 'length', 'undefined']) h(o, k)",
+        "111|111|111|111|111|111|110|000|000|000|000|000|000");
+    check("let o = { a: 1 }; h(o, 'a'); delete o.a; h(o, 'a'); o.a = 1; h(o, 'a'); let q = Object.create(o); h(q, 'a'); let n = Object.create(null); h(n, 'a'); n.a = 1; h(n, 'a'); h(Object.freeze({ z: 1 }), 'z')", "111|000|111|000|000|111|111");
+    check("let d = {}; for (let i = 0; i < 2000; i++) d['k' + i] = i; for (let i = 0; i < 2000; i += 2) delete d['k' + i]; h(d, 'k0'); h(d, 'k1'); h(d, 'k1999'); h(d, 'k2000')", "000|111|111|000");
+}
+
+#[test]
+fn names_that_are_numbers_or_no_strings() {
+    check("let o = { 0: 1, 7: 1, '07': 1, '1.5': 1, '-1': 1, 4294967295: 1, 4294967294: 1, null: 1, true: 1 }; for (let k of ['0', 7, '7', '07', 7.0, 1.5, '1.5', -1, '-1', '4294967295', 4294967294, 8, '8', '007', null, true, false, undefined]) h(o, k)",
+        "111|111|111|111|111|111|111|111|111|111|111|000|000|000|111|111|000|000");
+    check("let s = Symbol('a'), o = { [s]: 1, a: 1 }; h(o, s); h(o, Symbol('a')); h(o, Symbol.iterator); let n = 0; h(o, { toString() { n++; return 'a' } }); r.push(n); try { h(o, { toString() { throw new TypeError } }) } catch (e) { r.push(e.name) }", "111|000|000|111|3|TypeError");
+}
+
+#[test]
+fn objects_that_are_not_plain() {
+    check("h([1, , 3], 'length'); h([1, , 3], '0'); h([1, , 3], '1'); h([1], 'push'); h('abc', 'length'); h('abc', '1'); h('abc', 'x'); h(new String('abc'), '1'); h(new String('abc'), 'length'); h(5, 'x'); h(new Uint8Array(2), '1'); h(new Uint8Array(2), '2'); h(new Uint8Array(2), '-0')",
+        "110|111|000|000|110|111|000|111|110|000|111|000|000");
+    check("function f(a, b) {} h(f, 'name'); h(f, 'length'); h(f, 'prototype'); h(f, 'call'); delete f.name; h(f, 'name'); h(class { static x = 1 }, 'x'); h(() => 1, 'prototype'); (function () { h(arguments, 'length'); h(arguments, '0'); })(1); h(Math, 'max'); h(Math, 'nope'); h(Object.prototype, 'toString'); h(Map.prototype, 'get'); h(/x/, 'lastIndex'); h(JSON, 'parse')",
+        "110|110|110|000|000|111|000|110|111|110|000|110|110|110|110");
+    check("let log = [], p = new Proxy({ a: 1 }, { getOwnPropertyDescriptor(t, k) { log.push(k); return Reflect.getOwnPropertyDescriptor(t, k) } }); r.push(one(p, 'a'), one(p, 'b'), log.length); h(Object.create(p), 'a'); r.push(log.length)", "111|000|6|000|6");
+    check("for (let f of [() => has.call(null, 'a'), () => has.call(undefined, 'a'), () => Object.hasOwn(null, 'a'), () => en.call(undefined, 'a'), () => has.call(null, { toString() { throw new RangeError } })]) try { f(); r.push('no') } catch (e) { r.push(e.name) }", "TypeError|TypeError|TypeError|TypeError|RangeError");
+}
