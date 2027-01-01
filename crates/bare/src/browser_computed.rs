@@ -1095,13 +1095,19 @@ impl<E: Eng> Dom<E> {
         }
         let t0 = crate::force::start();
         let mut cache = self.computed.cache.borrow_mut();
-        let built = cache.as_mut().expect("built");
-        if self.style.has_pending.get() && Rc::get_mut(&mut built.rules).expect("rules of a document with retained inputs are its own").set_inline_inputs(self.style_inputs(it, &doc)?) {
-            built.last = [None, None];
-            built.chain = None;
-            built.motion.set(None);
-            built.read = None;
+        if self.style.has_pending.get() {
+            let inputs = self.style_inputs(it, &doc)?;
+            if !cache.as_ref().expect("built").rules.inline_inputs_are(&inputs) {
+                let mut built = cache.take().expect("built");
+                built.rules = RuleSet::set_inline_inputs(built.rules, inputs).expect("rules of a document with retained inputs are its own");
+                built.last = [None, None];
+                built.chain = None;
+                built.motion.set(None);
+                built.read = None;
+                *cache = Some(built);
+            }
         }
+        let built = cache.as_mut().expect("built");
         // `ex` and `ch` are sizes of the font: a face that loaded changes the styles that have them.
         if bare_css::values::FONT_UNITS.get() {
             let fonts = (bare_layout::web::generation(), bare_layout::web::version());
@@ -1339,8 +1345,8 @@ impl<E: Eng> Dom<E> {
         }
         if self.style.has_pending.get() {
             // The next cascade gives this document rules of its own.
-            if built.shared || Rc::get_mut(&mut built.rules).expect("own rules").set_inline_inputs(self.style_inputs(it, &doc)?) {
-                // The rules changed, or change then: the cascade of the reads is not theirs.
+            if built.shared || !built.rules.inline_inputs_are(&self.style_inputs(it, &doc)?) {
+                // The rules change then: the cascade of the reads is not theirs.
                 built.last = [None, None];
                 built.chain = None;
                 built.read = None;
