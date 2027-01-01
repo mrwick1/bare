@@ -46,7 +46,7 @@
 //! (a long-poll, `Dom::sync_detached`). It stays open and does not hold the settle; its reply is work when it arrives. A queued task blocks, with two exceptions:
 //! - A recurring timer whose last run was quiet. A timer is recurring if it is a `setInterval`, or a `setTimeout` whose own
 //!   callback (the same function object) armed it again, and its delay is at least 16 ms (one frame; a faster timer is a
-//!   work loop and always blocks). A run is quiet if it changed the DOM at most 8 times (node added or removed, attribute or
+//!   work loop and blocks, until a `setInterval` of 4 ms or more had 300 ms of runs that changed nothing). A run is quiet if it changed the DOM at most 8 times (node added or removed, attribute or
 //!   text written), queued no fetch, script or traversal, and queued no task except its own re-arm. A recurring timer has
 //!   no verdict before its first run, so that run is waited for (at most `quiet` away); a later busy run takes the verdict back.
 //! - The rendering step (`requestAnimationFrame`) after a quiet frame, judged the same way. The step re-queues itself while

@@ -576,6 +576,9 @@ impl Page {
     /// The window does it before each frame; a driver with no window does it after each action.
     pub fn after_action(&mut self) {
         self.patience.acts += 1;
+        if let Some(b) = self.browser() {
+            b.judge_fast();
+        }
         self.rehover();
     }
 

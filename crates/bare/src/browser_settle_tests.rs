@@ -73,10 +73,23 @@ fn a_self_rearming_timeout_with_the_same_callback_settles() {
 }
 
 #[test]
-fn a_timer_faster_than_a_frame_is_a_loop_and_never_skipped() {
+fn a_timer_faster_than_a_frame_that_works_is_a_loop_and_never_skipped() {
     big(|| {
-        let (_, _, r, _) = run("<script>setInterval(function () {}, 5)</script>", 300);
+        let (_, _, r, _) = run("<script>setInterval(function () {}, 2)</script>", 300);
         assert!(!settled(&r), "{r:?}");
+        // A timeout that arms itself again, and an interval that changes the page each time.
+        let (_, _, r, _) = run("<script>function f() { setTimeout(f, 5) } f()</script>", 1_000);
+        assert!(!settled(&r), "{r:?}");
+        let (_, _, r, _) = run("<p id=o></p><script>var k = 0; setInterval(function () { o.textContent = ++k }, 5)</script>", 1_000);
+        assert!(!settled(&r), "{r:?}");
+    });
+}
+
+#[test]
+fn an_interval_faster_than_a_frame_is_a_poll_after_300_ms_without_a_change() {
+    big(|| {
+        let (_, _, r, _) = run("<script>setInterval(function () {}, 5)</script>", 5_000);
+        assert!(settled(&r), "{r:?}");
     });
 }
 
