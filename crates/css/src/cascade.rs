@@ -4244,8 +4244,9 @@ impl Styles {
     /// These styles as the layout of `flow` reads them: its inline axis is x and its block axis is y (`flow.rs`).
     #[cold]
     pub fn turned(&self, flow: Flow) -> Styles {
+        let moves = flow.moves();
         Styles {
-            styles: self.styles.iter().map(|s| flow.logical(s)).collect(),
+            styles: self.styles.iter().map(|s| flow.logical(s, &moves)).collect(),
             of_node: self.of_node.clone(),
             calcs: self.calcs.clone(),
             grids: self.grids.clone(),
