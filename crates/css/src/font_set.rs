@@ -165,7 +165,8 @@ impl FontSet {
         let mut set = FontSet::default();
         for f in faces.iter().take(MAX_FACES) {
             set.by_family.entry(f.family.to_ascii_lowercase().into()).or_default().push(set.faces.len() as u16);
-            set.faces.push(WebFace { face: f.clone(), state: State::Unloaded, member: true });
+            // Two rule sets number their sheets differently: the same rule is the same face in both.
+            set.faces.push(WebFace { face: FontFace { sheet: 0, ..f.clone() }, state: State::Unloaded, member: true });
         }
         set.rules = set.faces.len() as u16;
         set
