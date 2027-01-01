@@ -112,6 +112,9 @@ pub struct Patience {
     pub fetches: Option<Instant>,
     /// The state (`acts`, timers, ports) at the end of the last settle that waited out its limit for timers.
     pub looped: Option<(u64, usize, usize)>,
+    /// The DOM changes that a frame of the page's animation loop makes, from a settle that waited out its limit for the loop, and the
+    /// `acts` of the last settle that the loop did not hold.
+    pub frames: Option<(u64, u64)>,
 }
 
 pub struct Page {
