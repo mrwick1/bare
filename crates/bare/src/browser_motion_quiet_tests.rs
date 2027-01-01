@@ -15,7 +15,7 @@ const PAGE: &str = "<!doctype html><style>\
     @keyframes k{from{left:0px;opacity:.2}to{left:100px;opacity:1}}@keyframes s{to{width:90px}}\
     i{display:block;position:relative;height:9px;width:20px}.k{animation:k 400ms linear infinite}.s{animation:s 300ms linear 2}\
     .t{transition:all 200ms linear}.w{width:60px}.c{color:rgb(200,0,0)}.h{display:none}[data-on]{opacity:.5}[data-on] i{color:rgb(0,0,200)}\
-    .r:has([data-has]){width:70px}.q{container-type:inline-size}@container (min-width:50px){b{height:4px}}u{display:block;width:var(--v)}.t u{color:rgb(9,9,9)}u:nth-child(2n){opacity:.4}b{transition:height 100ms linear;display:block;height:1px}</style>\
+    .r:has([data-has]){width:70px}.q{container-type:inline-size}@container (min-width:50px){b{height:4px}}i:focus{top:3px}i:focus-within b{width:33px}:focus-visible{color:rgb(5,5,5)}u{display:block;width:var(--v)}.t u{color:rgb(9,9,9)}u:nth-child(2n){opacity:.4}b{transition:height 100ms linear;display:block;height:1px}</style>\
     <link id=l><style id=x>.c{height:12px}</style>\
     <i id=e0 class=k></i><i id=e1 class=t><b id=e2></b></i><i id=e3 class='t r'><i id=e4 class=s></i></i><i id=e5 class=q><b id=e6></b></i><i id=e7></i>";
 
@@ -52,7 +52,7 @@ fn a_page_with_the_shortcut_moves_as_one_without() {
         let steps: Vec<(String, f64)> = (0..40)
             .map(|i| {
                 let e = rnd(8);
-                let change = match rnd(29) {
+                let change = match rnd(31) {
                     0..=7 => format!("E[{e}].setAttribute('data-ref','{i}')"),
                     8 => format!("E[{e}].toggleAttribute('data-on')"),
                     9 => format!("E[{e}].toggleAttribute('data-has')"),
@@ -72,6 +72,8 @@ fn a_page_with_the_shortcut_moves_as_one_without() {
                     25 => format!("var u=document.querySelectorAll('u');if(u.length)u[{e}%u.length].remove()"),
                     26 => format!("var u=document.querySelectorAll('u');if(u.length)E[{e}].prepend(u[{e}%u.length])"),
                     27 => format!("E[{e}].remove()"),
+                    28 => format!("E[{e}].tabIndex=0;E[{e}].focus()"),
+                    29 => "document.activeElement.blur()".to_string(),
                     _ => format!("E[{e}].getBoundingClientRect();E[{e}].setAttribute('aria-label','{i}')"),
                 };
                 let read = ["read()", "getComputedStyle(E[3]).width", "E[5].offsetWidth", "1", "document.fonts.size"][rnd(5)];
@@ -112,6 +114,10 @@ fn a_change_beside_the_animations_styles_what_it_reaches() {
     for clock in [true, false] {
         let mut b = at(clock);
         js(&mut b, "document.body.insertAdjacentHTML('beforeend','<i class=k><i></i></i>'.repeat(100)+'<p id=p>x</p>');read();var p=document.getElementById('p')");
+        js(&mut b, "document.head.insertAdjacentHTML('beforeend','<style>a:focus,a:hover{top:1px}a:focus-visible{left:3px}</style>');document.body.insertAdjacentHTML('beforeend','<a class=t href=x>'+'<i></i>'.repeat(30));document.querySelector('a').focus();read()");
+        if clock {
+            b.advance_time(500.0, 100_000).unwrap();
+        }
         for change in ["p.className='c'+i", "p.append('x')", "document.title+='x'", "document.body.append(document.createComment('x'))", "p.append(document.createElement('u'))", "p.style.color='rgb(1,2,'+i+')'", "document.documentElement.style.setProperty('--zz',i)"] {
             let work = |b: &Browser| b.dom.computed.cache.borrow().as_ref().unwrap().rules.styled_elements();
             js(&mut b, &format!("var i=99;{change};read()"));
@@ -120,4 +126,21 @@ fn a_change_beside_the_animations_styles_what_it_reaches() {
             assert!(work(&b) - before < 200, "{change}: {}", work(&b) - before);
         }
     }
+}
+
+#[test]
+fn a_focus_ring_that_changes_alone_reaches_its_rules() {
+    let mut b = at(true);
+    js(&mut b, "document.head.insertAdjacentHTML('beforeend','<style>:focus-visible{left:3px}:focus-visible+i{left:4px}</style>');document.body.insertAdjacentHTML('beforeend','<i id=f></i><i id=g></i>');var F=()=>[f,g].map(e=>getComputedStyle(e).left)+''");
+    js(&mut b, "f.tabIndex=0;f.focus()");
+    let f = b.dom.doc.borrow().user().focus.unwrap();
+    let set = |b: &Browser, n, ring| b.dom.doc.borrow_mut().set_focus(n, ring);
+    set(&b, Some(f), false);
+    let none = js(&mut b, "F()");
+    set(&b, Some(f), true);
+    assert_eq!(js(&mut b, "F()"), "3px,4px");
+    // Away and back with no read between: the focused element is the same.
+    set(&b, None, false);
+    set(&b, Some(f), false);
+    assert_eq!(js(&mut b, "F()"), none);
 }

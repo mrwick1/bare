@@ -1794,8 +1794,8 @@ impl Document {
         if self.user.focus == n && self.user.focus_visible == visible {
             return false;
         }
-        if let Some(el) = n.filter(|_| self.user.focus == n) {
-            // Only the ring came or went. A host compares the focused elements, so it does not see this change for `:has(:focus-visible)`.
+        if let Some(el) = n {
+            // A host compares the focused elements, so it does not see a ring that came or went, also when the focus was away meanwhile.
             self.mark(Mark::Ui { el });
         }
         self.user.focus = n;

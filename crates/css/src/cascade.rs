@@ -934,9 +934,12 @@ pub struct Scopes {
 impl Scopes {
     /// The roots for a user state (`:hover`, `:active`, focus) read in `scope` that moved from the element `old[0]` to `new[0]`.
     /// `old` and `new` are the element and its ancestors (`:hover`, `:active` and `:focus-within` match them): the elements
-    /// in one of them and not in the other change, and so do the two elements themselves (`:focus-visible` can change alone).
+    /// in one of them and not in the other change, and so do the two elements themselves (a `:focus-visible` that changes alone has a `Mark::Ui`).
     pub fn user_roots(scope: Scope, old: &[NodeId], new: &[NodeId], doc: &Document, out: &mut Vec<(NodeId, bool)>) {
         if scope == Scope::None {
+            return;
+        }
+        if old == new {
             return;
         }
         let ends = old.first().into_iter().chain(new.first());
@@ -1172,11 +1175,16 @@ impl RuleSet {
                 }
                 Scopes::at(scope, el, doc, out);
             }
-            Mark::Ui { el } if sc.form != Scope::None => {
-                Scopes::at(sc.form, el, doc, out);
-                self.form_roots(doc, el, false, out);
+            Mark::Ui { el } => {
+                // The focus ring.
+                if doc.user().focus == Some(el) {
+                    Scopes::at(sc.focus, el, doc, out);
+                }
+                if sc.form != Scope::None {
+                    Scopes::at(sc.form, el, doc, out);
+                    self.form_roots(doc, el, false, out);
+                }
             }
-            Mark::Ui { .. } => {}
             // The size of the picture is in the hints of the element.
             Mark::Image { el } | Mark::Animated { el } => Scopes::at(Scope::Own, el, doc, out),
             // The same size: the hints of the element stay.

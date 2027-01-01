@@ -1191,8 +1191,10 @@ impl<E: Eng> Dom<E> {
         let marks = old.as_ref().filter(|_| read).and_then(|_| doc.take_damage(DAMAGE_STYLE));
         drop(doc);
         let doc = self.doc.borrow();
+        // The user state: the pointer and the focus.
+        let new = chains(&doc);
         // Does the change leave all that moves as it is? Set until the restyle shows that it does.
-        let look = slot == 0 && !self.motion.moved.get() && !marks.as_ref().is_some_and(|m| !built.refont && built.edits.is_empty() && built.trees.is_empty() && built.rules.unread(&doc, m));
+        let look = slot == 0 && !self.motion.moved.get() && !marks.as_ref().is_some_and(|m| old.as_ref() == Some(&new) && !built.refont && built.edits.is_empty() && built.trees.is_empty() && built.rules.unread(&doc, m));
         let watch = look && marks.as_ref().is_some_and(|m| self.motion_can_stay(&doc, &built.rules, m));
         if look {
             self.motion.moved.set(true);
@@ -1202,7 +1204,6 @@ impl<E: Eng> Dom<E> {
             // tables costs far less than a cascade of the page.
             let alone = Rc::get_mut(styles).is_some();
             let st = Rc::make_mut(styles);
-            let new = chains(&doc);
             if watch {
                 self.motion_watch(st);
             }
@@ -1255,7 +1256,7 @@ impl<E: Eng> Dom<E> {
             built.refont = false;
         }
         if read {
-            built.read = Some(chains(&doc));
+            built.read = Some(new);
             drop(doc);
             self.doc.borrow_mut().track_damage(DAMAGE_STYLE);
         }
