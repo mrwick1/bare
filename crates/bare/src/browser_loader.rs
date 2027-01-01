@@ -1648,6 +1648,7 @@ impl<E: Eng> Run<'_, E> {
     fn kids_round(&mut self, advance: bool, wait: bool) -> Result<usize, Stop> {
         self.budget()?;
         let t = self.b.kids_turn(advance, wait);
+        self.dom.kids.turned.set(Some(bare_net::vclock::instant()));
         self.res.tasks += t.tasks;
         for line in t.diags {
             self.diag(line);
@@ -2086,8 +2087,9 @@ impl<E: Eng> Run<'_, E> {
             if (self.lim.collect_every != 0 && self.res.rounds.is_multiple_of(self.lim.collect_every)) || self.b.collect_due() {
                 self.b.collect(&[]).map_err(fatal_of)?;
             }
-            // The child pages run when this page has no task of its own in the round (`browser_child.rs`).
-            if did == 0 && (self.dom.kids.any() || self.dom.popup.pending() || self.dom.storage_pending()) {
+            // The child pages run when this page has no task of its own in the round (`browser_child.rs`), and every `KIDS_EVERY` when it always
+            // has one: the frames of an animation that are slower than the frame rate come one after the other.
+            if (did == 0 || self.slice.is_some() && self.dom.kids.turn_due()) && (self.dom.kids.any() || self.dom.popup.pending() || self.dom.storage_pending()) {
                 did += self.kids_round(false, false)?;
             }
             // A child page: one pass, no wait. The page that holds it waits and moves the clock.
