@@ -382,6 +382,16 @@ impl Plan<'_> {
         self.method == Method::Get && self.headers.iter().all(|(n, _)| n.get(..10).is_some_and(|p| p.eq_ignore_ascii_case("sec-fetch-")) || ["referer", "accept", "origin"].iter().any(|h| n.eq_ignore_ascii_case(h)))
     }
 
+    /// May the request go out while the revocation check of the certificate still runs? Only a GET that says nothing about the user: no cookie, no
+    /// login, no body, no query string, and no header but the ones that the browser sets. `conditions` holds the cookies and the validators.
+    fn early(&self, url: &Url, conditions: &str) -> bool {
+        const OWN: [&str; 7] = ["accept", "accept-language", "origin", "priority", "purpose", "upgrade-insecure-requests", "user-agent"];
+        let own = |n: &str, v: &str| {
+            n.get(..10).is_some_and(|p| p.eq_ignore_ascii_case("sec-fetch-")) || OWN.iter().any(|h| n.eq_ignore_ascii_case(h)) || (n.eq_ignore_ascii_case("referer") && !v.contains('?'))
+        };
+        self.method == Method::Get && self.body.is_empty() && conditions.is_empty() && !url.path.contains('?') && self.headers.iter().all(|&(n, v)| own(n, v))
+    }
+
     /// The `Origin` of a CORS request.
     fn origin(&self) -> Option<&str> {
         self.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("origin")).map(|&(_, v)| v)
@@ -1165,7 +1175,7 @@ impl Client {
     /// alone (`Gate`, `lone`), so a server that chooses `h2` gets one connection and not two. A server that kept an HTTP/1.1 connection is known: its
     /// set-ups run two at a time.
     /// With a proxy, the server is the target of the tunnel, and `open` also gates the proxy itself while it sets up the TCP connection.
-    fn dial(&self, url: &Url, server: &Server, proxy: Option<&'static Proxy>, rec: &mut Option<Box<trace::Rec>>) -> Result<Dialed, Error> {
+    fn dial(&self, url: &Url, server: &Server, proxy: Option<&'static Proxy>, rec: &mut Option<Box<trace::Rec>>, early: bool) -> Result<Dialed, Error> {
         // A server that kept an HTTP/1.1 connection (its key is in `idle`) is known to speak no `h2`: two set-ups at once there.
         let lone = url.scheme == Scheme::Https && !self.idle.lock().unwrap().contains_key(server);
         let _inside = self.workers.connecting.enter(server, lone);
@@ -1174,7 +1184,7 @@ impl Client {
         {
             return Ok(Dialed::H2(conn.clone()));
         }
-        Ok(match open(url, &self.roots, proxy, rec, false, Some(&self.workers.connecting))? {
+        Ok(match open(url, &self.roots, proxy, rec, false, early, Some(&self.workers.connecting))? {
             Stream::Tls(tls) if tls.alpn_h2() => {
                 let conn = h2::Conn::start(*tls)?;
                 let mut sessions = self.sessions.lock().unwrap();
@@ -1197,7 +1207,7 @@ impl Client {
         let mut clock = trace::Clock::new();
         let sent = Instant::now();
         let headers_observe = bare_observe::process::span("network", "h2_response_headers");
-        let (head, mut body) = conn.request(&headers, plan.body, plan.method == Method::Head, MAX_REPLY, sent + MAX_TIME)?;
+        let (head, mut body) = conn.request(plan.early(url, conditions), &headers, plan.body, plan.method == Method::Head, MAX_REPLY, sent + MAX_TIME)?;
         drop(headers_observe);
         self.note_head(sent.elapsed());
         if let Some(r) = rec {
@@ -1456,7 +1466,7 @@ impl Client {
         }
         let plan = Plan { cookies: Cookies::default(), method: Method::Get, headers: Cow::Borrowed(headers), body: &[], ident: self.identity.clone() };
         let cookie = self.cookie_line(url, &plan).map(|line| format!("Cookie: {line}\r\n")).unwrap_or_default();
-        let mut stream = open(url, &self.roots, proxy, &mut None, true, None)?;
+        let mut stream = open(url, &self.roots, proxy, &mut None, true, false, None)?;
         let (head, rest) = send(&mut stream, url, &plan, &cookie)?;
         self.store_cookies(url, &plan, &head.response);
         Ok((stream, head.response, rest))
@@ -1505,7 +1515,7 @@ impl Client {
         let configured = proxy_config()?;
         let proxy = configured.filter(|_| !loopback(&url.host));
         let server = (url.scheme, url.host.clone(), u32::from(url.port) | (u32::from(proxy.is_some()) << 16));
-        let get = plan.method.safe();
+        let (get, early) = (plan.method.safe(), plan.early(url, conditions));
         let session = if url.scheme == Scheme::Https { self.sessions.lock().unwrap().get(&server).filter(|c| c.usable()).cloned() } else { None };
         if let Some(conn) = session {
             // A session takes one more request at once: no idle connection and no new one. A request that the server did not start, or a GET
@@ -1524,7 +1534,7 @@ impl Client {
             Some((stream, since)) if since.elapsed() < MAX_IDLE && (get || alive(&stream)) => (stream, true),
             // There is a connection, and it has not been idle for too long. Use it. A POST also needs the
             // server to have kept it: we cannot retry a POST after a write, so we look first.
-            _ => match self.dial(url, &server, proxy, rec)? {
+            _ => match self.dial(url, &server, proxy, rec, early)? {
                 Dialed::H1(stream) => (stream, false),
                 Dialed::H2(conn) => {
                     drop(slot);
@@ -1543,7 +1553,7 @@ impl Client {
             // We cannot know that before we try. The error is not the page's fault, so we
             // try once more on a new connection. This is safe because GET only reads.
             // Never for a POST: the server may have got the request and done what it says, and a second one would do it twice.
-            stream = match self.dial(url, &server, proxy, rec)? {
+            stream = match self.dial(url, &server, proxy, rec, early)? {
                 Dialed::H1(stream) => stream,
                 Dialed::H2(conn) => {
                     drop(slot);
@@ -1642,9 +1652,11 @@ pub struct Streamed {
 /// `https`: TCP, then a TLS 1.3 handshake with the host name checked against `roots` (loaded from the OS on first use).
 /// The handshake runs under the read and write time limits that `tcp::connect` sets.
 /// `h1`: offer only HTTP/1.1 in ALPN (a WebSocket, `ws.rs`).
+/// `early`: the revocation check of the certificate may still run when this returns. The caller sends only a request that is `Plan::early`
+/// before it ends, and no read gives a byte before that (`client::connect_early`).
 /// `burst`: with a proxy, every connection goes to the proxy, which sees the burst of SYN packets. The proxy gets its own slots in this gate
 /// while DNS and TCP run. They go back before the tunnel and TLS: a target that never answers must not hold them.
-fn open(url: &Url, roots: &OnceLock<Result<(TrustStore, bool), String>>, proxy: Option<&'static Proxy>, rec: &mut Option<Box<trace::Rec>>, h1: bool, burst: Option<&parallel::Gate>) -> Result<Stream, Error> {
+fn open(url: &Url, roots: &OnceLock<Result<(TrustStore, bool), String>>, proxy: Option<&'static Proxy>, rec: &mut Option<Box<trace::Rec>>, h1: bool, early: bool, burst: Option<&parallel::Gate>) -> Result<Stream, Error> {
     let at_proxy = proxy.zip(burst).map(|(p, gate)| gate.enter(&(Scheme::Http, p.host.clone(), u32::from(p.port) | (1 << 17)), false));
     let dns_observe = bare_observe::process::span("network", "dns");
     let mut clock = trace::Clock::new();
@@ -1674,6 +1686,7 @@ fn open(url: &Url, roots: &OnceLock<Result<(TrustStore, bool), String>>, proxy: 
     // OS roots: a root that the OS has not downloaded yet is fetched on a `NoIssuer` (see `client::connect_os`). Private roots: never.
     let _tls_observe = bare_observe::process::span("network", "tls");
     let tls = match (*from_os, h1 || h1_only()) {
+        (os, h1) if early => client::connect_early(tcp, &url.host, roots, os, !h1)?,
         (true, h1) => client::connect_os(tcp, &url.host, roots, !h1)?,
         (false, true) => client::connect(tcp, &url.host, roots)?,
         (false, false) => client::connect_h2(tcp, &url.host, roots)?,
@@ -1990,6 +2003,10 @@ fn send(stream: &mut Stream, url: &Url, plan: &Plan, conditions: &str) -> Result
     stream.flush()?;
     if let Some(socket) = stream.socket() {
         crate::tcp::quick_ack(socket);
+    }
+    if let Stream::Tls(tls) = stream {
+        // Before the first byte of the reply: the certificate is not revoked.
+        tls.settle()?;
     }
     let (mut head, leftover) = read_head(stream)?;
     if plan.method == Method::Head {

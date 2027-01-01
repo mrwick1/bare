@@ -226,8 +226,12 @@ pub fn distribution_point<'a>(c: &Certificate<'a>) -> Option<&'a str> {
 }
 
 /// A revocation check for a verified leaf and the certificate that signed it, at Unix time
-/// `now`. `Err` is the reason to refuse the connection.
-pub type Check = fn(leaf: &Certificate<'_>, issuer: &Certificate<'_>, now: i64) -> Result<(), String>;
+/// `now`. `Err` is the reason to refuse the connection. `early`: the caller takes a check that still runs
+/// as `Some`, and waits for it before it uses a byte of the peer. Without `early` the answer is never `Some`.
+pub type Check = fn(leaf: &Certificate<'_>, issuer: &Certificate<'_>, now: i64, early: bool) -> Result<Option<Pending>, String>;
+
+/// The rest of a check that still runs: wait for its answer.
+pub type Pending = Box<dyn FnOnce() -> Result<(), String> + Send>;
 
 static CHECK: std::sync::OnceLock<Check> = std::sync::OnceLock::new();
 
@@ -238,8 +242,8 @@ pub fn set_check(f: Check) {
 }
 
 /// Run the check of [`set_check`]. A leaf that an anchor signed is not checked.
-pub(crate) fn run_check(peer: &verify::VerifiedPeer<'_>, now: i64) -> Result<(), String> {
-    let (Some(check), Some(der)) = (CHECK.get(), peer.leaf_issuer()) else { return Ok(()) };
+pub(crate) fn run_check(peer: &verify::VerifiedPeer<'_>, now: i64, early: bool) -> Result<Option<Pending>, String> {
+    let (Some(check), Some(der)) = (CHECK.get(), peer.leaf_issuer()) else { return Ok(None) };
     let issuer = x509::parse(der).map_err(|_| "the issuer did not parse".to_string())?;
-    check(peer.leaf(), &issuer, now)
+    check(peer.leaf(), &issuer, now, early)
 }
