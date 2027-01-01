@@ -1639,6 +1639,9 @@ impl Realm {
     pub(crate) fn quick_element(&mut self, o: Value, key: Value) -> R<Option<Value>> {
         let Some((mut o, i)) = element_of(o, key) else { return Ok(self.quick_name(o, key)) };
         if o.is_kind(crate::object::K_TYPED) && !o.has_flag(F_HOST) {
+            if let Some(v) = self.typed_get_quick(o, i as usize) {
+                return Ok(Some(v));
+            }
             return Ok(Some(self.typed_get(o, i as usize)?.unwrap_or(Value::UNDEFINED)));
         }
         let mut name = None;
@@ -1693,7 +1696,13 @@ impl Realm {
             }
             return Ok(false);
         }
-        let typed = o.is_kind(crate::object::K_TYPED) && !o.has_flag(F_HOST) && !self.typed_immutable(o);
+        if !o.is_kind(crate::object::K_TYPED) || o.has_flag(F_HOST) {
+            return Ok(false);
+        }
+        if self.typed_set_quick(o, i as usize, v) {
+            return Ok(true);
+        }
+        let typed = !self.typed_immutable(o);
         if typed {
             self.typed_set(o, Some(i as usize), v)?;
         }

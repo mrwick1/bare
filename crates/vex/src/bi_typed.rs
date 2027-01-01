@@ -1,8 +1,8 @@
 //! The numeric typed arrays. Indexed properties and methods use the same view
 //! bounds and conversions as the host byte interface.
 use crate::bi_buffer::{
-    View, buffer_slot, construct, instance_proto, integer, make_ctor, native_param, plain_proto, range, relative, species,
-    species_ctor, to_index,
+    View, buffer_slot, construct, instance_proto, integer, make_ctor, native_param, plain_proto, quick_bytes, quick_bytes_mut, range,
+    relative, species, species_ctor, to_index,
 };
 use crate::bi_symbol::{ITERATOR, SPECIES, TO_STRING_TAG};
 use crate::builtins::arg;
@@ -306,6 +306,34 @@ pub(crate) fn numeric_key(key: Key) -> Option<Option<usize>> {
 }
 
 impl Realm {
+    /// `typed_get` for a Number element in a heap cell, with no record of the view and the buffer. None: take `typed_get`.
+    #[inline(always)]
+    pub(crate) fn typed_get_quick(&self, o: Obj, i: usize) -> Option<Value> {
+        let (b, elem, at) = quick_bytes(self, o, i)?;
+        Some(match elem {
+            Element::U8 | Element::U8C => Value::int(b[at] as i32),
+            Element::I8 => Value::int(b[at] as i8 as i32),
+            Element::U16 => Value::int(u16::from_le_bytes(*b[at..].first_chunk()?) as i32),
+            Element::I16 => Value::int(i16::from_le_bytes(*b[at..].first_chunk()?) as i32),
+            Element::I32 => Value::int(i32::from_le_bytes(*b[at..].first_chunk()?)),
+            Element::U32 => Realm::num(u32::from_le_bytes(*b[at..].first_chunk()?) as f64),
+            Element::F32 => Realm::num(f32::from_le_bytes(*b[at..].first_chunk()?) as f64),
+            Element::F64 => Realm::num(f64::from_le_bytes(*b[at..].first_chunk()?)),
+            Element::F16 | Element::BI64 | Element::BU64 => return None,
+        })
+    }
+
+    /// `typed_set` of a Number in a heap cell that is not immutable. False: nothing changed, take `typed_set`.
+    #[inline(always)]
+    pub(crate) fn typed_set_quick(&mut self, o: Obj, i: usize, v: Value) -> bool {
+        let (Some(n), Some((b, elem, at))) = (v.as_f64(), quick_bytes_mut(self, o, i)) else { return false };
+        if elem.is_big() {
+            return false;
+        }
+        elem.write(&mut b[at..at + elem.width()], n.to_bits(), true);
+        true
+    }
+
     pub(crate) fn typed_get(&mut self, o: Obj, i: usize) -> R<Option<Value>> {
         let view = View::of(o).expect("typed array");
         view.read(self, i).map(|bits| view.elem.expect("element").value(self, bits)).transpose()
@@ -1217,3 +1245,7 @@ mod float16_tests;
 #[cfg(test)]
 #[path = "bi_typed_convert_tests.rs"]
 mod convert_tests;
+
+#[cfg(test)]
+#[path = "bi_typed_quick_tests.rs"]
+mod quick_tests;

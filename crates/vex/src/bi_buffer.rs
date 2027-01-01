@@ -282,6 +282,38 @@ impl Buffer {
     }
 }
 
+/// The buffer of a typed array that holds its bytes in a heap cell, the element type and the byte offset of element `i`. None: another
+/// buffer, a view that is out of bounds, or no element `i`.
+#[inline(always)]
+fn quick_place(o: Obj, i: usize) -> Option<(Obj, Buffer, Element, usize)> {
+    let elem = Element::from_id(buffer_slot(o, 3).as_int()?);
+    let w = elem.width();
+    let from = buffer_slot(o, 1).as_int()? as usize;
+    let buffer = Realm::obj(buffer_slot(o, 0))?;
+    let b = Buffer { blob: Some(Realm::blob_of(buffer_slot(buffer, 0))?), ext: None, shared: false, len: buffer_slot(buffer, 1).as_int()? as usize, max: None };
+    // A view with a length is out of bounds as a whole when its end is.
+    let end = from + w * match buffer_slot(o, 2).as_int() {
+        Some(len) if i < len as usize => len as usize,
+        Some(_) => return None,
+        None => i + 1,
+    };
+    (end <= b.len).then_some((buffer, b, elem, from + w * i))
+}
+
+/// The bytes of the buffer of a typed array, its element type and the offset of element `i` (see `quick_place`).
+#[inline(always)]
+pub(crate) fn quick_bytes(rt: &Realm, o: Obj, i: usize) -> Option<(&[u8], Element, usize)> {
+    let (_, b, elem, at) = quick_place(o, i)?;
+    Some((b.bytes(rt), elem, at))
+}
+
+/// `quick_bytes` with write access. None for an immutable buffer too.
+#[inline(always)]
+pub(crate) fn quick_bytes_mut(rt: &mut Realm, o: Obj, i: usize) -> Option<(&mut [u8], Element, usize)> {
+    let (buffer, b, elem, at) = quick_place(o, i)?;
+    (buffer_slot(buffer, 2) != Value::TRUE).then(|| (b.bytes_mut(rt), elem, at))
+}
+
 impl Realm {
     /// Allocate internal slots before any public properties. The keys are private
     /// strings outside the atom table. Script keys are atomized before lookup.
