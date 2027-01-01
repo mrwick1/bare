@@ -577,7 +577,24 @@ fn callable_this(rt: &mut Realm, this: Value, what: &str) -> R<()> {
     }
 }
 
-fn fn_call(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
+fn fn_call(rt: &mut Realm, mut this: Value, mut args: &[Value]) -> R<Value> {
+    // `native.call(this, ...args)`: the arguments are already in order, so the native runs here with no copy of them. When it asks for a
+    // call itself, `tail_args` has the arguments of that call, and the request goes on to the caller.
+    while let Some(id) = rt.native_id(this) {
+        let rest = args.get(1..).unwrap_or_default();
+        if std::ptr::fn_addr_eq(rt.natives[id].f, fn_call as NativeFn) {
+            // `call.call(f, ...)`: a long list of them takes no stack.
+            (this, args) = (arg(args, 0), rest);
+            continue;
+        }
+        return Ok(match rt.call_native_id(id, this, arg(args, 0), rest)? {
+            Outcome::Val(v) => v,
+            Outcome::Enter { f, this } => {
+                rt.tail = Some((f, this));
+                Value::UNDEFINED
+            }
+        });
+    }
     callable_this(rt, this, "call")?;
     rt.tail_args.clear();
     rt.tail_args.extend(args.iter().skip(1));
