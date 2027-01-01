@@ -54,7 +54,7 @@
 //! Comments compare Rust with JavaScript, because you know JS.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasherDefault;
 use std::rc::Rc;
 
@@ -934,9 +934,12 @@ pub struct Scopes {
 impl Scopes {
     /// The roots for a user state (`:hover`, `:active`, focus) read in `scope` that moved from the element `old[0]` to `new[0]`.
     /// `old` and `new` are the element and its ancestors (`:hover`, `:active` and `:focus-within` match them): the elements
-    /// in one of them and not in the other change, and so do the two elements themselves (`:focus-visible` can change alone).
+    /// in one of them and not in the other change, and so do the two elements themselves (a `:focus-visible` that changes alone has a `Mark::Ui`).
     pub fn user_roots(scope: Scope, old: &[NodeId], new: &[NodeId], doc: &Document, out: &mut Vec<(NodeId, bool)>) {
         if scope == Scope::None {
+            return;
+        }
+        if old == new {
             return;
         }
         let ends = old.first().into_iter().chain(new.first());
@@ -1172,11 +1175,16 @@ impl RuleSet {
                 }
                 Scopes::at(scope, el, doc, out);
             }
-            Mark::Ui { el } if sc.form != Scope::None => {
-                Scopes::at(sc.form, el, doc, out);
-                self.form_roots(doc, el, false, out);
+            Mark::Ui { el } => {
+                // The focus ring.
+                if doc.user().focus == Some(el) {
+                    Scopes::at(sc.focus, el, doc, out);
+                }
+                if sc.form != Scope::None {
+                    Scopes::at(sc.form, el, doc, out);
+                    self.form_roots(doc, el, false, out);
+                }
             }
-            Mark::Ui { .. } => {}
             // The size of the picture is in the hints of the element.
             Mark::Image { el } | Mark::Animated { el } => Scopes::at(Scope::Own, el, doc, out),
             // The same size: the hints of the element stay.
@@ -2201,7 +2209,7 @@ impl RuleSet {
         styles.customs = customs;
         let has = open.map(crate::has_answers::Open::close).unwrap_or_default();
         if keep {
-            styles.kept = Some(Box::new(StyleKeep { memo, calcs: computed.index, grids, merges, rem: cx.root_font_size, base: styles.styles.len(), texts: styles.customs.texts(), has, parts }));
+            styles.kept = Some(Box::new(StyleKeep { memo, calcs: computed.index, grids, merges, rem: cx.root_font_size, base: styles.styles.len(), texts: styles.customs.texts(), has, parts, watch: None }));
         }
         styles
     }
@@ -2255,7 +2263,7 @@ impl RuleSet {
                 if hidden || a == doc.root() { Err(!hidden) } else { Ok(()) }
             });
             if shown != Err(true) {
-                Self::unstyle(doc, styles, vec![n]);
+                Self::unstyle(doc, styles, &mut k.watch, vec![n]);
             }
         }
         let open = self.open_has(std::mem::take(&mut k.has));
@@ -2342,6 +2350,12 @@ impl RuleSet {
                     break 'roots;
                 }
                 let old = std::mem::replace(&mut styles.of_node[node.index()], id);
+                if let Some(w) = &mut k.watch {
+                    w.hit |= w.nodes.contains_key(&node);
+                    if old == id {
+                        w.same.push(node);
+                    }
+                }
                 let hidden = styles.styles[id as usize].get(Property::Display) == Value::Keyword(Keyword::None);
                 let boxes = if !self.generated.is_empty() && !hidden { self.style_generated::<PENDING>(doc, node, id, styles, &mut k.memo, &cx, &filter) } else { styles.take_generated(node) };
                 if old != id {
@@ -2355,7 +2369,7 @@ impl RuleSet {
                 if hidden {
                     // Nothing inside has a style now.
                     if old != NONE && styles.styles[old as usize].get(Property::Display) != Value::Keyword(Keyword::None) {
-                        Self::unstyle(doc, styles, vec![node]);
+                        Self::unstyle(doc, styles, &mut k.watch, vec![node]);
                         styles.of_node[node.index()] = id;
                     }
                     continue;
@@ -2375,7 +2389,7 @@ impl RuleSet {
                     // The light children of a host that no slot takes, and the fallback of a slot that takes nodes, are not in the tree of
                     // the cascade now: a full walk leaves them with no style.
                     let out = if doc.shadow_root(node).is_some() { doc.children(node).filter(|&c| doc.style_parent(c).is_none()).collect() } else if doc.is_slot(node) && !doc.assigned_nodes(node).is_empty() { doc.children(node).collect() } else { Vec::new() };
-                    Self::unstyle(doc, styles, out);
+                    Self::unstyle(doc, styles, &mut k.watch, out);
                     push_children(doc, node, scope, &mut stack);
                 } else {
                     let mut child = doc.last_child(node);
@@ -2389,6 +2403,9 @@ impl RuleSet {
                     for i in end..stack.len() {
                         let c = stack[i].0;
                         let now = styles.of_node[c.index()];
+                        if let Some(w) = &mut k.watch {
+                            w.hit |= w.nodes.get(&c).is_some_and(|base| k.memo.own.contains(base));
+                        }
                         if matches!(doc.data(c), NodeData::Element { .. }) && (now == NONE || k.memo.own.contains(&now)) {
                             stack[end] = stack[i];
                             end += 1;
@@ -2445,6 +2462,9 @@ impl RuleSet {
         let lists: Vec<bool> = memo.read_lists.iter().map(|l| moved.iter().any(|m| l.binary_search(&m.0).is_ok())).collect();
         let reads = &memo.reads;
         let hit = |s: u32| s != NONE && reads.get(s as usize).is_some_and(|&l| lists[l as usize]);
+        if let Some(w) = &mut k.watch {
+            w.hit |= w.nodes.values().any(|&s| hit(s));
+        }
         memo.last.clear();
         memo.cache.retain(|_, list| {
             list.retain(|c| {
@@ -2461,9 +2481,13 @@ impl RuleSet {
 
     /// Take the styles of `nodes` and of all the nodes below them: in the tree, in a shadow tree, and the nodes that a slot takes. A node
     /// with no style can have one below it: a node that moved there keeps the style of its old place.
-    fn unstyle(doc: &Document, styles: &mut Styles, mut nodes: Vec<NodeId>) {
+    fn unstyle(doc: &Document, styles: &mut Styles, watch: &mut Option<Watch>, mut nodes: Vec<NodeId>) {
         while let Some(n) = nodes.pop() {
             let old = std::mem::replace(&mut styles.of_node[n.index()], NONE);
+            if let Some(w) = watch.as_mut().filter(|_| old != NONE) {
+                w.hit |= w.nodes.contains_key(&n);
+                w.gone.push(n);
+            }
             if !styles.generated.is_empty() {
                 styles.counts_moved(old, NONE);
                 styles.take_generated(n);
@@ -4089,6 +4113,21 @@ struct StyleKeep {
     /// What the `:has()` of the rules answered for the styles.
     has: crate::has_answers::Answers,
     parts: Parts,
+    /// `Styles::watch`.
+    watch: Option<Watch>,
+}
+
+/// What the next `RuleSet::restyle` does to some elements (`Styles::watch`).
+#[derive(Clone, Default)]
+pub struct Watch {
+    /// The elements, and the number of the style that each has with no value of an animation: that one reads more names and values.
+    nodes: HashMap<NodeId, u32, BuildHasherDefault<Fnv>>,
+    /// One of the elements was styled again, also when it got the same style, or it has no style now, or its own style is not right now.
+    pub hit: bool,
+    /// All the elements that have no style now and had one.
+    pub gone: Vec<NodeId>,
+    /// The elements that were styled again and got the same style.
+    pub same: Vec<NodeId>,
 }
 
 /// Each element of a shadow tree with a `part`, and the `::part()` rules that its style has.
@@ -4112,7 +4151,7 @@ pub struct StyleChain {
 impl StyleChain {
     /// No element has a style yet. It is the size of `doc`: the document must not change while the chain is used.
     pub fn new(rules: &RuleSet, doc: &Document) -> StyleChain {
-        let kept = StyleKeep { memo: Memo::default(), calcs: HashMap::default(), grids: grid::Kept::default(), merges: Merges::default(), parts: Parts::default(), rem: 16.0, base: 1, texts: 1, has: crate::has_answers::Answers::lost() };
+        let kept = StyleKeep { memo: Memo::default(), calcs: HashMap::default(), grids: grid::Kept::default(), merges: Merges::default(), parts: Parts::default(), rem: 16.0, base: 1, texts: 1, has: crate::has_answers::Answers::lost(), watch: None };
         let styles = Styles { styles: vec![ComputedStyle::initial()], of_node: vec![NONE; doc.len()], calcs: Vec::new(), grids: Vec::new(), customs: rules.sets(), spaced: false, wrapping: false, contents: false, texts: 0, lines: false, used: 0, kept: Some(Box::new(kept)), partial: true, generated: HashMap::default(), pseudo_nodes: RefCell::default(), letters: RefCell::default(), synced: RefCell::default() };
         StyleChain {
             styles: Rc::new(styles),
@@ -4151,6 +4190,19 @@ impl StyleMap {
     #[cold]
     pub fn into_styles(self) -> Styles {
         Styles { styles: self.styles, of_node: self.of_node, calcs: self.calcs, grids: self.grids, customs: var::Sets::default(), spaced: false, wrapping: false, contents: false, texts: !0, lines: true, used: !0, kept: None, partial: true, generated: HashMap::default(), pseudo_nodes: RefCell::default(), letters: RefCell::default(), synced: RefCell::default() }
+    }
+
+    /// Take the styles of `nodes` from `of`: the styles that this is a copy of, after some `RuleSet::restyle`, which only add to the lists.
+    pub fn take(&mut self, of: &Styles, nodes: impl Iterator<Item = NodeId>) {
+        self.styles.extend_from_slice(&of.styles[self.styles.len()..]);
+        self.calcs.extend_from_slice(&of.calcs[self.calcs.len()..]);
+        self.grids.extend_from_slice(&of.grids[self.grids.len()..]);
+        if self.of_node.len() < of.of_node.len() {
+            self.of_node.resize(of.of_node.len(), NONE);
+        }
+        for n in nodes {
+            self.of_node[n.index()] = of.of_node[n.index()];
+        }
     }
 
     /// The pixels and the percent of a `Length::Calc`.
@@ -4224,6 +4276,19 @@ impl Styles {
         }
         let &s = self.generated.get(&(el.index() as u32))?.get(which as usize)?;
         (s != NONE).then(|| &self.styles[s as usize])
+    }
+
+    /// Look at what the next `RuleSet::restyle` does to `nodes`, and give it with `watched`. `base`: a copy of these styles, where the nodes have
+    /// their own styles, with no value of an animation.
+    pub fn watch(&mut self, base: &StyleMap, nodes: impl Iterator<Item = NodeId>) {
+        if let Some(k) = &mut self.kept {
+            let base = |n: NodeId| base.of_node.get(n.index()).copied().unwrap_or(NONE);
+            k.watch = Some(Watch { nodes: nodes.map(|n| (n, base(n))).collect(), ..Default::default() });
+        }
+    }
+
+    pub fn watched(&mut self) -> Option<Watch> {
+        self.kept.as_mut()?.watch.take()
     }
 
     /// Copy the styles (`StyleMap`).

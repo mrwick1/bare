@@ -10,7 +10,7 @@
 //!
 //! Gaps: no pseudo-element; the value under an animation is the one at its start; `accumulate` is `add`.
 
-use super::{Kind, Live, State};
+use super::{Kind, Live, State, has_motion};
 use crate::browser::*;
 use crate::browser_computed::Snap;
 use crate::eng::Eng;
@@ -21,8 +21,8 @@ use bare_css::motion::INFINITE;
 use bare_css::parser::parse_declarations;
 use bare_css::transform::{Func, list_text};
 use bare_css::values::{Length, Property, Value as Cv};
-use bare_html::dom::{DAMAGE_STYLE, NodeId};
-use std::collections::BTreeMap;
+use bare_html::dom::{DAMAGE_STYLE, Mark, NodeId};
+use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
 /// The time between two looks.
@@ -300,18 +300,17 @@ impl<E: Eng> Dom<E> {
     }
 
     /// Before a cascade: a page that changed shows its own values (`motion_seen` looks at them), any other page the values of now.
-    /// `true` when it changed and no rule reads the change (`motion_quiet`).
+    /// `true` when it changed, and the change may leave all that moves as it is (`motion_stays`): the cascade tells with `MotionState::moved`.
     pub(crate) fn motion_before(&self) -> bool {
-        let quiet = self.motion_quiet();
-        let none = |s: &State| s.live.is_empty() && s.shown.is_empty();
-        if none(&self.motion.s.borrow()) {
-            return quiet;
+        if self.motion_quiet() {
+            return true;
+        }
+        if self.motion.s.borrow().live.is_empty() && self.motion.s.borrow().shown.is_empty() {
+            return false;
         }
         if !self.motion_key_changed(self.motion_key()) {
-            let now = self.motion_time();
-            let old = quiet && self.motion.s.borrow().sampled != now;
-            self.motion_sample(old);
-            return quiet;
+            self.motion_sample(false);
+            return false;
         }
         let shown = std::mem::take(&mut self.motion.s.borrow_mut().shown);
         let mut doc = self.doc.borrow_mut();
@@ -321,24 +320,80 @@ impl<E: Eng> Dom<E> {
         false
     }
 
-    /// The page changed since the last look, and no rule reads what changed (a script that numbers the elements): there is nothing to look at.
+    /// The page changed since the last look, and nothing is known that makes a look at all the elements necessary.
     fn motion_quiet(&self) -> bool {
         let key = self.motion_key();
-        let mut s = self.motion.s.borrow_mut();
-        let Some(last) = s.last_key.filter(|l| *l != key && (l.1, l.2, l.3, l.4) == (key.1, key.2, key.3, key.4)) else { return false };
-        let doc = self.doc.borrow();
-        let quiet = !self.motion.moved.get()
-            && !self.style.has_pending.get()
-            && last.0 < key.0
-            && self.computed.cache.borrow().as_ref().filter(|b| b.read.is_some()).zip(doc.damage(DAMAGE_STYLE)).is_some_and(|(b, marks)| b.rules.unread(&doc, marks));
+        let s = self.motion.s.borrow();
+        let same = s.last_key.is_some_and(|l| l != key && l.0 <= key.0 && (l.2, l.3) == (key.2, key.3));
+        let quiet = same && s.prev.is_some() && !self.motion.moved.get() && !self.style.has_pending.get() && {
+            let (cache, doc) = (self.computed.cache.borrow(), self.doc.borrow());
+            cache.as_ref().filter(|b| b.read.is_some()).zip(doc.damage(DAMAGE_STYLE)).is_some_and(|(b, marks)| self.motion_can_stay(&doc, &b.rules, marks))
+        };
         #[cfg(test)]
         let quiet = quiet && !crate::browser_motion_quiet_tests::OFF.get();
-        if quiet {
-            #[cfg(test)]
-            crate::browser_motion_quiet_tests::HITS.set(crate::browser_motion_quiet_tests::HITS.get() + 1);
-            s.last_key = Some(key);
-        }
         quiet
+    }
+
+    /// The cascade after `motion_quiet` moved nothing. `true` when the document got other values of the animations: it needs a cascade for them.
+    pub(crate) fn motion_goes_on(&self) -> bool {
+        #[cfg(test)]
+        crate::browser_motion_quiet_tests::HITS.set(crate::browser_motion_quiet_tests::HITS.get() + 1);
+        let key = self.motion_key();
+        self.motion.s.borrow_mut().last_key = Some(key);
+        let now = self.motion_time();
+        if self.motion.s.borrow().sampled == now {
+            return false;
+        }
+        let before = self.doc.borrow().style_revision();
+        self.motion_sample(true);
+        self.doc.borrow().style_revision() != before
+    }
+
+    /// Before a restyle for `marks`: can it leave all that moves as it is? Not when it is for an element that has a transition or an animation.
+    pub(crate) fn motion_can_stay(&self, doc: &bare_html::dom::Document, rules: &bare_css::cascade::RuleSet, marks: &[Mark]) -> bool {
+        let s = self.motion.s.borrow();
+        let Some(prev) = &s.prev else { return false };
+        !self.style.has_pending.get() && marks.iter().all(|m| !matches!(*m, Mark::Attr { el, .. } if prev.style(el).is_some_and(has_motion) && !rules.unread(doc, std::slice::from_ref(m))))
+    }
+
+    /// Before a restyle of `styles` that `motion_stays` looks at.
+    pub(crate) fn motion_watch(&self, styles: &mut Styles) {
+        let s = self.motion.s.borrow();
+        let Some(prev) = &s.prev else { return };
+        styles.watch(prev, s.live.values().map(|l| l.node).chain(s.animations.keys().map(|k| k.0)));
+    }
+
+    /// Did the restyle of `styles` for `marks` leave all that moves as it is? `changed`: the elements with another style. No element of an
+    /// animation was styled again, and no element that has a transition or an animation now, or that is in one that moves, has another style
+    /// (what it had before and lost does not run, or it would be one of an animation). Then no value of the page itself moved but those of `changed` and of the elements that are not shown now, and the next look compares with them.
+    pub(crate) fn motion_stays(&self, doc: &bare_html::dom::Document, styles: &mut Styles, marks: &[Mark], changed: &[(NodeId, u32)]) -> bool {
+        let Some(w) = styles.watched() else { return false };
+        if w.hit {
+            return false;
+        }
+        let s = &mut *self.motion.s.borrow_mut();
+        let Some(prev) = &mut s.prev else { return false };
+        let moving: HashSet<NodeId> = s.live.values().map(|l| l.node).chain(s.animations.keys().map(|k| k.0)).collect();
+        let under = |n: NodeId| std::iter::successors(doc.style_parent(n), |&p| doc.style_parent(p)).any(|p| moving.contains(&p));
+        // An element that is styled again under one that moves takes the value of the animation: also when that is what it had, as its own value
+        // can be another one now. The children of one element come one after the other.
+        let mut last = None;
+        for n in changed.iter().map(|c| c.0).chain(w.same) {
+            if styles.style(n).is_some_and(has_motion) {
+                return false;
+            }
+            let parent = doc.style_parent(n);
+            if !moving.is_empty() && last != Some(parent) && (parent.is_some_and(|p| moving.contains(&p)) || under(n)) {
+                return false;
+            }
+            last = Some(parent);
+        }
+        // An element that left the page takes its animations with it. It is not styled again: nothing above tells.
+        if marks.iter().any(|m| matches!(m, Mark::Unlink { .. })) && !moving.iter().all(|&n| std::iter::successors(Some(n), |&p| doc.parent(p)).last() == Some(doc.root())) {
+            return false;
+        }
+        prev.take(styles, changed.iter().map(|c| c.0).chain(w.gone));
+        true
     }
 
     /// Give the document what the transitions and the animations show now. `force`: also when the last time was just now.

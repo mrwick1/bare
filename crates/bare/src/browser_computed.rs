@@ -909,6 +909,11 @@ impl<E: Eng> Dom<E> {
     fn cascade_with(&self, it: &mut E::Vm, want: Option<NodeId>, keep: bool) -> R<E, Rc<Styles>> {
         let quiet = want.is_none() && self.motion_before();
         let mut styles = self.cascade_inner(it, want, keep, None)?;
+        if quiet && self.motion.moved.get() {
+            // The change reached what moves: from the start, with the values of the page itself.
+            drop(styles);
+            return self.cascade_with(it, want, keep);
+        }
         // The rules read the sizes of the containers: lay out and style again until they stay. A window frame does it with its own layout.
         if want.is_none() && !keep && self.asks_containers() {
             for _ in 0..CONTAINER_ROUNDS {
@@ -925,7 +930,13 @@ impl<E: Eng> Dom<E> {
                 styles = self.cascade_inner(it, None, false, None)?;
             }
         }
-        if want.is_none() {
+        if quiet {
+            // Nothing starts and nothing ends. The animations go on, at the time of now.
+            if self.motion_goes_on() {
+                drop(styles);
+                return self.cascade_with(it, want, keep);
+            }
+        } else if want.is_none() {
             let key = self.motion_key();
             // A cascade that the last one answered again has nothing new to show.
             if self.motion_key_changed(key) && self.motion_armed(&styles) {
@@ -1180,7 +1191,12 @@ impl<E: Eng> Dom<E> {
         let marks = old.as_ref().filter(|_| read).and_then(|_| doc.take_damage(DAMAGE_STYLE));
         drop(doc);
         let doc = self.doc.borrow();
-        if slot == 0 && !self.motion.moved.get() && (built.refont || !built.edits.is_empty() || !built.trees.is_empty() || !marks.as_ref().is_some_and(|m| built.rules.unread(&doc, m))) {
+        // The user state: the pointer and the focus.
+        let new = chains(&doc);
+        // Does the change leave all that moves as it is? Set until the restyle shows that it does.
+        let look = slot == 0 && !self.motion.moved.get() && !marks.as_ref().is_some_and(|m| old.as_ref() == Some(&new) && !built.refont && built.edits.is_empty() && built.trees.is_empty() && built.rules.unread(&doc, m));
+        let watch = look && marks.as_ref().is_some_and(|m| self.motion_can_stay(&doc, &built.rules, m));
+        if look {
             self.motion.moved.set(true);
         }
         if let (Some(old), Some(marks), Some((k, true, styles))) = (old, marks, built.last[0].as_mut()) {
@@ -1188,10 +1204,24 @@ impl<E: Eng> Dom<E> {
             // tables costs far less than a cascade of the page.
             let alone = Rc::get_mut(styles).is_some();
             let st = Rc::make_mut(styles);
-            let new = chains(&doc);
+            let edits = Some((&built.edits[..], &built.trees[..], built.refont));
+            // What the animations show moved too: style that first, so that `motion_stays` sees only what the page changed.
+            let (shown, own): (Vec<Mark>, Vec<Mark>) = marks.iter().filter(|_| watch).partition(|m| matches!(m, Mark::Animated { .. }));
+            let first = if shown.is_empty() { Some(Vec::new()) } else { restyle_marks(it, &built.rules, &doc, st, &shown, &old, &old, edits)? };
+            if watch {
+                self.motion_watch(st);
+            }
+            let rest = if watch { &own } else { &marks };
             // The plan above read the sheets of the document as they are now, and it gave the same rules.
-            if let Some(changed) = restyle_marks(it, &built.rules, &doc, st, &marks, &old, &new, Some((&built.edits, &built.trees, built.refont)))? {
+            if let Some(mut changed) = first
+                && let Some(last) = restyle_marks(it, &built.rules, &doc, st, rest, &old, &new, edits)?
+            {
+                let stays = watch && self.motion_stays(&doc, st, rest, &last);
+                changed.extend(last);
                 crate::force::style("restyle", t0, changed.len() as u64);
+                if stays {
+                    self.motion.moved.set(false);
+                }
                 // The styles change in place and keep their address: a layout made from them stays only if no size changed.
                 let (mut moved, mut turned) = (Vec::new(), false);
                 for (n, change) in st.changes_of(&changed) {
@@ -1235,7 +1265,7 @@ impl<E: Eng> Dom<E> {
             built.refont = false;
         }
         if read {
-            built.read = Some(chains(&doc));
+            built.read = Some(new);
             drop(doc);
             self.doc.borrow_mut().track_damage(DAMAGE_STYLE);
         }
