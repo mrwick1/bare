@@ -1547,6 +1547,29 @@ pub(crate) fn set_lang<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s
     reflect_set(d, s, this, a, "lang")
 }
 
+pub(crate) fn title<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    reflect_get(d, s, this, "title")
+}
+
+pub(crate) fn set_title<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    reflect_set(d, s, this, a, "title")
+}
+
+/// Only the known values, in small letters. Any other value reads as "".
+pub(crate) fn dir<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let n = d.el_s(s, this)?;
+    let v = {
+        let doc = d.doc.borrow();
+        let v = doc.find_atom("dir").and_then(|a| doc.attr(n, a)).unwrap_or("");
+        ["ltr", "rtl", "auto"].into_iter().find(|k| v.eq_ignore_ascii_case(k)).unwrap_or("")
+    };
+    d.js_str_s(s, v)
+}
+
+pub(crate) fn set_dir<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    reflect_set(d, s, this, a, "dir")
+}
+
 pub(crate) fn get_attribute_s<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let n = d.el_s(s, this)?;
     let arg0 = arg_s::<E>(s, a, 0);

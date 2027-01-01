@@ -949,6 +949,8 @@ mod browser_domparser_xhtml_tests;
 #[cfg(test)]
 mod browser_domparser_xml_tests;
 #[cfg(test)]
+mod browser_dir_title_tests;
+#[cfg(test)]
 mod browser_notification_tests;
 #[cfg(test)]
 mod browser_notification_permission_tests;
