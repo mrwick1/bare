@@ -191,16 +191,8 @@ impl Realm {
     }
 
     /// [`Realm::call_native`] when the caller has the index of the native.
-    pub(crate) fn call_native_id(&mut self, id: usize, mut callee: Value, mut this: Value, mut args: &[Value]) -> R<Outcome> {
-        let mut f = self.natives[id].f;
-        // `native.call(this, ...args)`: the arguments are already in order, so no copy goes through the tail channel.
-        while std::ptr::fn_addr_eq(f, fn_call as NativeFn)
-            && let Some(id) = self.native_id(this)
-        {
-            (f, callee) = (self.natives[id].f, this);
-            this = arg(args, 0);
-            args = args.get(1..).unwrap_or_default();
-        }
+    pub(crate) fn call_native_id(&mut self, id: usize, callee: Value, this: Value, args: &[Value]) -> R<Outcome> {
+        let f = self.natives[id].f;
         (self.callee, self.nt) = (callee, Value::UNDEFINED);
         let v = if self.cross_realm_enabled() {
             let home = self.home_realm(callee);
@@ -586,6 +578,17 @@ fn callable_this(rt: &mut Realm, this: Value, what: &str) -> R<()> {
 }
 
 fn fn_call(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
+    // `native.call(this, ...args)`: the arguments are already in order, so the native runs here with no copy of them. When it asks for a
+    // call itself, `tail_args` has the arguments of that call, and the request goes on to the caller.
+    if let Some(id) = rt.native_id(this) {
+        return Ok(match rt.call_native_id(id, this, arg(args, 0), args.get(1..).unwrap_or_default())? {
+            Outcome::Val(v) => v,
+            Outcome::Enter { f, this } => {
+                rt.tail = Some((f, this));
+                Value::UNDEFINED
+            }
+        });
+    }
     callable_this(rt, this, "call")?;
     rt.tail_args.clear();
     rt.tail_args.extend(args.iter().skip(1));
