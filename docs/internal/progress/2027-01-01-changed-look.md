@@ -55,3 +55,9 @@ One difference was seen in an earlier run of about 4,000 random pages, before th
 
 - A change of an element that has a transition itself still makes the full look (a border on linear.app: 6.3 ms).
 - A write to `el.style` that waits for its rules makes the full look.
+
+## Fix: a whole cascade gives the styles new numbers
+
+The copy of the last look knows each style by its number. A restyle only adds numbers, so the copy stays right. But after some thousands of new styles (each frame of an animation makes some) the page is styled as a whole and the numbers start again. When that happened for a frame of an animation only, the next change used the old numbers. The page then ended with a panic, or it compared with a wrong style.
+
+cloudflare.com and discord.com ended this way after some seconds. A whole cascade now makes the next change look at the whole page. The test `a_whole_cascade_between_two_changes_is_not_compared_by_number` failed before the fix.

@@ -222,3 +222,20 @@ fn an_element_that_left_the_page_takes_its_animations_with_it() {
         same(&html, &steps);
     }
 }
+
+#[test]
+fn a_whole_cascade_between_two_changes_is_not_compared_by_number() {
+    // Each frame gives each animation a new style. After some thousands of them the page is styled as a whole, and the styles get new numbers.
+    let html = format!("{MORE}{}<p><u id=u>x</u></p>", (0..80).map(|i| format!("<i style='animation:k {}ms linear infinite'></i>", 9000 + i)).collect::<String>());
+    let mut steps = vec!["1"; 70];
+    steps.extend(["read();u.className='c'", "read();u.className='c t'", "read();u.className='t'", "1"]);
+    let before = HITS.get();
+    same(&html, &steps);
+    // Look by look: a change in the same step as the whole cascade too.
+    for n in 50..62 {
+        let mut steps = vec!["1"; n];
+        steps.extend(["read();u.className='c'", "read();u.className='c t'", "1"]);
+        same(&html, &steps);
+    }
+    assert!(HITS.get() > before);
+}

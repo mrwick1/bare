@@ -1269,6 +1269,8 @@ impl<E: Eng> Dom<E> {
             built.edits.clear();
             built.trees.clear();
             built.refont = false;
+            // The styles have new numbers, which the copy of the last look does not know: the next change looks at the whole page.
+            self.motion.moved.set(true);
         }
         if read {
             built.read = Some(new);
