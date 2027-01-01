@@ -191,8 +191,16 @@ impl Realm {
     }
 
     /// [`Realm::call_native`] when the caller has the index of the native.
-    pub(crate) fn call_native_id(&mut self, id: usize, callee: Value, this: Value, args: &[Value]) -> R<Outcome> {
-        let f = self.natives[id].f;
+    pub(crate) fn call_native_id(&mut self, id: usize, mut callee: Value, mut this: Value, mut args: &[Value]) -> R<Outcome> {
+        let mut f = self.natives[id].f;
+        // `native.call(this, ...args)`: the arguments are already in order, so no copy goes through the tail channel.
+        while std::ptr::fn_addr_eq(f, fn_call as NativeFn)
+            && let Some(id) = self.native_id(this)
+        {
+            (f, callee) = (self.natives[id].f, this);
+            this = arg(args, 0);
+            args = args.get(1..).unwrap_or_default();
+        }
         (self.callee, self.nt) = (callee, Value::UNDEFINED);
         let v = if self.cross_realm_enabled() {
             let home = self.home_realm(callee);
