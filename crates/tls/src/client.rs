@@ -41,9 +41,10 @@ use crate::sha256::sha256;
 use crate::sha384::sha384;
 use crate::trust_store::{self, TrustStore};
 use crate::{crl, ecc, random, rsa, verify, x25519, x509};
+use std::cell::Cell;
 use std::fmt;
 use std::io::{self, ErrorKind, Read, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[path = "tls12.rs"]
@@ -244,6 +245,8 @@ pub struct ClientStream<T: Read + Write> {
     h2: bool,
     /// The handshake ran TLS 1.2. Renegotiation is not supported, so no handshake message may follow it.
     v12: bool,
+    /// The revocation check still runs. No read gives a byte before it passes.
+    hold: Option<Hold>,
 }
 
 /// Overwrite with zeros in a way the compiler keeps.
@@ -260,19 +263,48 @@ const RANDOM_LEN: usize = 96;
 
 /// The real validator: `verify::verify_server_chain` against caller-supplied independent roots.
 /// `VerifiedPeer::leaf()` is `chain[0]`, the certificate whose key checks CertificateVerify.
-struct Roots<'a>(&'a TrustStore);
+struct Roots<'a>(&'a TrustStore, Late);
+
+/// May the revocation check go on after the handshake (`early`), and the check that does.
+#[derive(Default)]
+struct Late {
+    early: bool,
+    rest: Cell<Option<crl::Pending>>,
+}
+
+/// A revocation check that still runs after the handshake (`connect_early`). The first `wait` waits for the answer, and all of them give it.
+#[derive(Clone)]
+pub struct Hold(Arc<(Mutex<Option<crl::Pending>>, OnceLock<Result<(), String>>)>);
+
+impl Hold {
+    fn new(rest: crl::Pending) -> Hold {
+        Hold(Arc::new((Mutex::new(Some(rest)), OnceLock::new())))
+    }
+
+    /// The error is the one of a handshake that the check refuses.
+    pub fn wait(&self) -> Result<(), Error> {
+        let (rest, answer) = &*self.0;
+        let run = || {
+            let rest = rest.lock().ok().and_then(|mut r| r.take());
+            // No check is left only when it panicked: refuse.
+            rest.map_or_else(|| Err("the revocation check did not end".into()), |r| r())
+        };
+        answer.get_or_init(run).clone().map_err(Error::Certificate)
+    }
+}
 
 impl ChainVerifier for Roots<'_> {
     fn verify_chain(&self, chain: &[&[u8]], host: &str, now: i64) -> Result<(), String> {
-        revocation(verify::verify_server_chain(chain, self.0, host, now), now)
+        revocation(verify::verify_server_chain(chain, self.0, host, now), now, &self.1)
     }
 }
 
 /// Map a path result to the verifier answer, and ask the revocation check of [`crl::set_check`]
 /// about a verified leaf.
-fn revocation(r: Result<verify::VerifiedPeer<'_>, verify::Error>, now: i64) -> Result<(), String> {
+fn revocation(r: Result<verify::VerifiedPeer<'_>, verify::Error>, now: i64, late: &Late) -> Result<(), String> {
     let peer = r.map_err(|e| e.to_string())?;
-    crl::run_check(&peer, now)
+    late.rest.set(crl::run_check(&peer, now, late.early)?);
+    Ok(())
 }
 
 /// `Roots` for the roots of the OS. A root can be missing because the OS has not downloaded it yet
@@ -280,7 +312,7 @@ fn revocation(r: Result<verify::VerifiedPeer<'_>, verify::Error>, now: i64) -> R
 /// `NoIssuer`, this asks the OS to fetch the root (`bare_os::trust::fetch_missing_root`), reads the
 /// OS roots again and verifies once more. The checks are still ours: the OS only fills its store.
 /// The normal path (the chain verifies) does no extra work. Other OSes cannot fetch, so they stop at the first answer.
-struct OsRoots<'a>(&'a TrustStore);
+struct OsRoots<'a>(&'a TrustStore, Late);
 
 /// The OS roots after a fetch. Later connections use them before they ask the OS again.
 static REFRESHED: Mutex<Option<Arc<TrustStore>>> = Mutex::new(None);
@@ -289,21 +321,21 @@ impl ChainVerifier for OsRoots<'_> {
     fn verify_chain(&self, chain: &[&[u8]], host: &str, now: i64) -> Result<(), String> {
         let first = verify::verify_server_chain(chain, self.0, host, now);
         if !matches!(first, Err(verify::Error::NoIssuer)) {
-            return revocation(first, now);
+            return revocation(first, now, &self.1);
         }
         let cached = REFRESHED.lock().ok().and_then(|g| g.clone());
         if let Some(r) = cached {
             let second = verify::verify_server_chain(chain, &r, host, now);
             if !matches!(second, Err(verify::Error::NoIssuer)) {
-                return revocation(second, now);
+                return revocation(second, now, &self.1);
             }
         }
         if bare_os::trust::fetch_missing_root(chain).is_err() {
-            return revocation(first, now);
+            return revocation(first, now, &self.1);
         }
-        let Ok((fresh, _)) = trust_store::load_system() else { return revocation(first, now) };
+        let Ok((fresh, _)) = trust_store::load_system() else { return revocation(first, now, &self.1) };
         let fresh = Arc::new(fresh);
-        let r = revocation(verify::verify_server_chain(chain, &fresh, host, now), now);
+        let r = revocation(verify::verify_server_chain(chain, &fresh, host, now), now, &self.1);
         if let Ok(mut g) = REFRESHED.lock() {
             *g = Some(fresh);
         }
@@ -315,19 +347,35 @@ impl ChainVerifier for OsRoots<'_> {
 /// (never against certificates the peer sends), the real clock and OS random.
 /// The caller must set socket read and write timeouts.
 pub fn connect<T: Read + Write>(io: T, host: &str, roots: &TrustStore) -> Result<ClientStream<T>, Error> {
-    connect_with(io, host, &Roots(roots), false)
+    connect_with(io, host, &Roots(roots, Late::default()), false)
 }
 
 /// Same as `connect`, and offers ALPN `h2` before `http/1.1`. Check `alpn_h2` after.
 pub fn connect_h2<T: Read + Write>(io: T, host: &str, roots: &TrustStore) -> Result<ClientStream<T>, Error> {
-    connect_with(io, host, &Roots(roots), true)
+    connect_with(io, host, &Roots(roots, Late::default()), true)
 }
 
 /// Same as `connect` and `connect_h2` (`h2`: offer ALPN `h2`), for `roots` that came from the OS.
 /// A root that the OS has not downloaded yet is fetched once when the chain has no issuer (see `OsRoots`).
 /// Do not use it with private roots: after a fetch the chain is checked against the OS roots.
 pub fn connect_os<T: Read + Write>(io: T, host: &str, roots: &TrustStore, h2: bool) -> Result<ClientStream<T>, Error> {
-    connect_with(io, host, &OsRoots(roots), h2)
+    connect_with(io, host, &OsRoots(roots, Late::default()), h2)
+}
+
+/// Same as `connect_os` (`os`) or `connect` and `connect_h2`, but a revocation check that still runs does not hold the handshake. The caller may
+/// write a request that says nothing about the user. No byte of the peer comes out before the check passes: each read waits for it, and
+/// fails with the error that the handshake gives for a revoked certificate. Before another request on this stream, wait for `hold`.
+pub fn connect_early<T: Read + Write>(io: T, host: &str, roots: &TrustStore, os: bool, h2: bool) -> Result<ClientStream<T>, Error> {
+    let late = Late { early: true, rest: Cell::new(None) };
+    let (mut s, late) = if os {
+        let v = OsRoots(roots, late);
+        (connect_with(io, host, &v, h2)?, v.1)
+    } else {
+        let v = Roots(roots, late);
+        (connect_with(io, host, &v, h2)?, v.1)
+    };
+    s.hold = late.rest.take().map(Hold::new);
+    Ok(s)
 }
 
 /// Connect over `io` with the real clock and OS random.
@@ -379,6 +427,7 @@ fn connect_alpn<T: Read + Write, V: ChainVerifier>(
         http11: false,
         h2: false,
         v12: false,
+        hold: None,
     };
     match s.handshake(host, verifier, now, rnd, h2) {
         Ok(()) => {
@@ -606,6 +655,17 @@ fn parse_new_session_ticket(body: &[u8]) -> Result<(), Error> {
 }
 
 impl<T: Read + Write> ClientStream<T> {
+    /// The revocation check that still runs (`connect_early`).
+    pub fn hold(&self) -> Option<Hold> {
+        self.hold.clone()
+    }
+
+    /// Wait for the revocation check. When it refuses the certificate the stream ends, as in the handshake.
+    pub fn settle(&mut self) -> Result<(), Error> {
+        let Some(hold) = self.hold.take() else { return Ok(()) };
+        hold.wait().map_err(|e| self.fail(e))
+    }
+
     /// Send a fatal alert when one fits, then end the stream.
     fn fail(&mut self, e: Error) -> Error {
         let why = self.rl.get_ref().why;
@@ -885,6 +945,7 @@ impl<T: Read + Write> ClientStream<T> {
     /// `wait` false: give `None`, instead of waiting for the socket, when only handshake records came (a session ticket) and no
     /// whole record is buffered. `Some(0)` is the end of the stream.
     fn read_inner(&mut self, out: &mut [u8], wait: bool) -> Result<Option<usize>, Error> {
+        self.settle()?;
         let mut records = 0;
         loop {
             if self.pending_pos < self.pending.len() {
@@ -1319,6 +1380,7 @@ mod tests {
             http11: false,
             h2: false,
             v12: false,
+            hold: None,
         };
         assert!(s.handshake(HOST, &Pin(HOST), NOW, &client_random(), false).is_err());
         let _ = s.fail(Error::Hello(HelloError::HelloRetryRequest));

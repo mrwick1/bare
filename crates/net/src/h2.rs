@@ -13,7 +13,7 @@
 //! Lock order: `io`, then `st`. The reader never takes `io` while it holds `st`.
 
 use crate::{hpack, trace};
-use bare_tls::client::ClientStream;
+use bare_tls::client::{ClientStream, Hold};
 use std::collections::{HashMap, VecDeque};
 use std::error::Error as StdError;
 use std::fmt;
@@ -183,6 +183,8 @@ struct Shared {
     cv: Condvar,
     /// The reader is in `linger`: only it may close the socket now (a close with unread bytes sends a reset).
     lingering: AtomicBool,
+    /// The revocation check of the certificate, when it still ran at the start (`client::connect_early`).
+    hold: Option<Hold>,
 }
 
 /// A connection to one origin. Share it with `Arc`. The last owner closes it.
@@ -327,7 +329,7 @@ impl State {
 impl Conn {
     /// Send the preface and our settings on a TLS stream where ALPN chose `h2`, and start the reader.
     pub fn start(tls: ClientStream<TcpStream>) -> io::Result<Arc<Conn>> {
-        let sock = tls.get_ref().try_clone()?;
+        let (sock, hold) = (tls.get_ref().try_clone()?, tls.hold());
         let mut hello = PREFACE.to_vec();
         let mut settings = Vec::new();
         // ENABLE_PUSH 0, INITIAL_WINDOW_SIZE, MAX_HEADER_LIST_SIZE.
@@ -350,7 +352,7 @@ impl Conn {
             goaway: None,
             dead: None,
         };
-        let sh = Arc::new(Shared { io: Mutex::new(tls), sock, st: Mutex::new(st), cv: Condvar::new(), lingering: AtomicBool::new(false) });
+        let sh = Arc::new(Shared { io: Mutex::new(tls), sock, st: Mutex::new(st), cv: Condvar::new(), lingering: AtomicBool::new(false), hold });
         sh.write(&hello)?;
         let reader = sh.clone();
         thread::Builder::new().name("h2".into()).stack_size(256 * 1024).spawn(move || run(&reader))?;
@@ -365,9 +367,15 @@ impl Conn {
 
     /// Send a request and wait for the status and the headers. `headers` has the pseudo headers first (`:method`, `:scheme`,
     /// `:authority`, `:path`). The body is read from the returned `Body`. An `Unprocessed` error says that no byte of the request
-    /// was handled.
-    pub fn request(self: &Arc<Self>, headers: &[(&str, &str)], body: &[u8], head_only: bool, max_body: usize, deadline: Instant) -> Result<(Head, Body), Error> {
+    /// was handled. `plain`: the request may go out before the revocation check of the certificate ends (`Plan::early`).
+    /// The reply is for no request before that.
+    #[allow(clippy::too_many_arguments)]
+    pub fn request(self: &Arc<Self>, plain: bool, headers: &[(&str, &str)], body: &[u8], head_only: bool, max_body: usize, deadline: Instant) -> Result<(Head, Body), Error> {
         let sh = &self.sh;
+        let settled = || sh.hold.as_ref().map_or(Ok(()), Hold::wait);
+        if !plain {
+            settled()?;
+        }
         let mut block = Vec::with_capacity(256);
         for (name, value) in headers {
             let name = name.to_ascii_lowercase();
@@ -477,6 +485,7 @@ impl Conn {
             sh.write(&out)?;
         }
         let written = timed.then(Instant::now);
+        settled()?;
         let (head, first) = {
             let mut st = lock(&sh.st);
             if sent == body.len() {
@@ -664,6 +673,11 @@ struct Reader {
 }
 
 fn run(sh: &Shared) {
+    // Before the first read, and with no lock: a plain request may go out meanwhile.
+    if let Some(Err(e)) = sh.hold.as_ref().map(Hold::wait) {
+        let _ = lock(&sh.io).settle(); // the alert
+        return sh.die(ErrorKind::PermissionDenied, &e.to_string());
+    }
     let mut rd = Reader { dec: hpack::Decoder::new(4096), buf: Vec::new(), block: None };
     match rd.pump(sh) {
         Err(Stop::Conn(code, why)) => {

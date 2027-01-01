@@ -5,6 +5,9 @@
 //! on a thread and waits at most [`WAIT`]. A list that verifies stays in memory until its
 //! nextUpdate. A revoked leaf fails the connection.
 //!
+//! During that wait, a request that says nothing about the user (`http::Plan::early`) may already go out. No byte
+//! of the reply is read before the check passes, so a revoked site gets such a request, and the page gets nothing.
+//!
 //! Soft fail: no URL, a failed fetch, a slow fetch or a list that does not verify lets the
 //! connection go on.
 //!
@@ -15,7 +18,7 @@
 //! hide a revocation. Chrome and Firefox accept the same limit.
 
 use crate::http::{Client, Request};
-use bare_tls::crl::{self, Crl};
+use bare_tls::crl::{self, Crl, Pending};
 use bare_tls::x509::{self, Certificate};
 use bare_url::Url;
 use bare_tls::sha256::sha256;
@@ -24,7 +27,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The longest time a connection waits for a CRL.
 pub(crate) const WAIT: Duration = Duration::from_secs(3);
@@ -53,8 +56,12 @@ pub(crate) struct Lists {
 static LISTS: OnceLock<Lists> = OnceLock::new();
 
 /// The check that TLS runs: the shared lists, the real network.
-pub(crate) fn check(leaf: &Certificate<'_>, issuer: &Certificate<'_>, now: i64) -> Result<(), String> {
-    LISTS.get_or_init(Lists::default).check(leaf, issuer, now, fetch)
+pub(crate) fn check(leaf: &Certificate<'_>, issuer: &Certificate<'_>, now: i64, early: bool) -> Result<Option<Pending>, String> {
+    let rest = LISTS.get_or_init(Lists::default).begin(leaf, issuer, now, fetch)?;
+    match rest {
+        Some(rest) if !early => rest().map(|()| None),
+        rest => Ok(rest),
+    }
 }
 
 /// Keep the shared lists on disk in this directory. The first call wins.
@@ -98,13 +105,21 @@ impl Lists {
         }
         Some(list)
     }
+
+    /// `begin`, and wait for the answer.
+    #[cfg(test)]
     pub(crate) fn check(&'static self, leaf: &Certificate<'_>, issuer: &Certificate<'_>, now: i64, fetch: fn(&str) -> Option<Vec<u8>>) -> Result<(), String> {
-        let Some(url) = crl::distribution_point(leaf) else { return Ok(()) };
+        self.begin(leaf, issuer, now, fetch)?.map_or(Ok(()), |rest| rest())
+    }
+
+    /// The answer from memory, or the rest of the check: it waits for the list.
+    pub(crate) fn begin(&'static self, leaf: &Certificate<'_>, issuer: &Certificate<'_>, now: i64, fetch: fn(&str) -> Option<Vec<u8>>) -> Result<Option<Pending>, String> {
+        let Some(url) = crl::distribution_point(leaf) else { return Ok(None) };
         let cached = {
             let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
             match map.get(url) {
                 Some(Entry::List(l)) if now <= l.next_update => Some(l.clone()),
-                Some(Entry::Skip(until)) if now < *until => return Ok(()),
+                Some(Entry::Skip(until)) if now < *until => return Ok(None),
                 _ => {
                     if map.len() >= MAX_LISTS {
                         map.retain(|_, e| matches!(e, Entry::List(l) if now <= l.next_update));
@@ -117,12 +132,21 @@ impl Lists {
                 }
             }
         };
-        let Some(list) = cached.or_else(|| self.load(url, issuer, now, fetch)) else { return Ok(()) };
-        if list.is_revoked(leaf.serial) { Err(format!("the certificate is revoked ({url})")) } else { Ok(()) }
+        let (serial, name) = (leaf.serial.to_vec(), url.to_string());
+        let verdict = move |list: &Crl| if list.is_revoked(&serial) { Err(format!("the certificate is revoked ({name})")) } else { Ok(()) };
+        if let Some(list) = cached {
+            return verdict(&list).map(|()| None);
+        }
+        let Some(rx) = self.load(url, issuer, now, fetch) else { return Ok(None) };
+        let end = Instant::now() + WAIT;
+        Ok(Some(Box::new(move || match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            Ok(Some(list)) => verdict(&list),
+            _ => Ok(()),
+        })))
     }
 
     /// Fetch and verify on a thread. The thread stores the result, also after [`WAIT`] ran out.
-    fn load(&'static self, url: &str, issuer: &Certificate<'_>, now: i64, fetch: fn(&str) -> Option<Vec<u8>>) -> Option<Arc<Crl>> {
+    fn load(&'static self, url: &str, issuer: &Certificate<'_>, now: i64, fetch: fn(&str) -> Option<Vec<u8>>) -> Option<mpsc::Receiver<Option<Arc<Crl>>>> {
         let (tx, rx) = mpsc::channel();
         let (url, der) = (url.to_string(), issuer.der.to_vec());
         let job = move || {
@@ -132,6 +156,6 @@ impl Lists {
             let _ = tx.send(list);
         };
         thread::Builder::new().name("crl".into()).spawn(job).ok()?;
-        rx.recv_timeout(WAIT).ok().flatten()
+        Some(rx)
     }
 }
