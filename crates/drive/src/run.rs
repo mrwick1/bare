@@ -1238,22 +1238,18 @@ impl Session {
         let rest = self.awake.elapsed() >= REST_AFTER;
         match &mut self.host {
             Host::Local(p) => {
-                if let Some(b) = p.browser().filter(|b| b.loaded()) {
-                    b.rest_frames(rest);
-                }
+                p.rest(rest);
                 p.tick().1
             }
             _ => None,
         }
     }
 
-    /// A call of the caller starts or ends: the page runs at full speed from now until `REST_AFTER` later (`Browser::rest_frames`).
+    /// A call of the caller starts or ends: the page runs at full speed from now until `REST_AFTER` later (`Page::rest`).
     pub fn wake(&mut self) {
         self.awake = Instant::now();
-        if let Host::Local(p) = &mut self.host
-            && let Some(b) = p.browser()
-        {
-            b.rest_frames(false);
+        if let Host::Local(p) = &mut self.host {
+            p.rest(false);
         }
     }
 

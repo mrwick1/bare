@@ -200,6 +200,8 @@ pub struct Page {
     pub force_aria: bool,
     /// What the driver's `settle` remembers between two calls.
     pub patience: Patience,
+    /// Nobody waits for the page now (`Page::rest`).
+    rest: bool,
     /// The hook of `wake_on_done`: a wake tells the loop that a job ended.
     woken: Option<bare_net::parallel::EndHook>,
     /// `bare_net::parallel::ends` when the last `tick` began: a wait after the tick ends at once if a job ended since.
@@ -465,6 +467,7 @@ impl Page {
             ext: (false, Vec::new()),
             epoch: 0,
             patience: Patience::default(),
+            rest: false,
             last_hit: None,
             check_frames: std::env::var_os("BARE_CHECK_FRAMES").is_some_and(|v| v == "1"),
             whole: 4096,
@@ -1072,14 +1075,30 @@ impl Page {
         let (now, of, rev) = (bare_net::vclock::instant(), (self.generation(), self.patience.acts), (self.revision(), self.text_revision()));
         Some(match self.patience.moving.filter(|m| m.of == of) {
             Some(m) if m.rev == rev => m,
-            Some(m) if now.duration_since(m.last) < STILL => Moving { rev, last: now, ..m },
+            Some(m) if now.duration_since(m.last) < self.still() => Moving { rev, last: now, ..m },
             _ => Moving { of, rev, since: now, last: now },
         })
     }
 
     /// Since when the scripts of the page change it, with no action, no load and no still time. `None`: the document is still, or it loads.
     pub fn moving_since(&self) -> Option<Instant> {
-        self.patience.moving.filter(|m| bare_net::vclock::since(m.last) < STILL).map(|m| m.since)
+        self.patience.moving.filter(|m| bare_net::vclock::since(m.last) < self.still()).map(|m| m.since)
+    }
+
+    /// A document with no change for this long does not move. A page that rests draws a frame only each 250 ms.
+    fn still(&self) -> Duration {
+        if self.rest { STILL + Duration::from_millis(250) } else { STILL }
+    }
+
+    /// Nobody waits for the page (`on`), or somebody does again (`Browser::rest_frames`). A page that loads does not rest.
+    pub fn rest(&mut self, on: bool) {
+        let Some(b) = self.browser().filter(|b| b.loaded()) else { return };
+        b.rest_frames(on);
+        if self.rest && !on && self.moving_since().is_some() {
+            // It moves: its next frame comes now.
+            self.patience.moving.iter_mut().for_each(|m| m.last = bare_net::vclock::instant());
+        }
+        self.rest = on;
     }
 
     /// Write the changes of the profile now (`open_in_with`).

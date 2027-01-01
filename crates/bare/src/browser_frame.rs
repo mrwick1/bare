@@ -22,7 +22,7 @@
 //! The settle rule treats a rendering step as quiet when its callbacks and observers changed the DOM at most 8 times and queued nothing
 //! but the next step (`Sched::frame_idle`, `browser_scheduler.rs`). A loop of such steps does not keep a session from settling.
 //!
-//! A page that rests (`Browser::rest_frames`: loaded, and no call of its agent for a while) runs its animation loop at 4 frames per second. Only
+//! A page that rests (`Page::rest`: loaded, and no call of its agent for a while) runs its animation loop at 4 frames per second. Only
 //! the frame that a frame without other work asked for is late. Any other request (an observer, a script outside the loop) gets the next frame.
 //!
 //! Handles are numbers from 1, never reused. Gates: none. Bound: `animation-frame-callbacks` (live callbacks).
