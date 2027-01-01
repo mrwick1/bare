@@ -201,6 +201,35 @@ impl Realm {
         Ok(None)
     }
 
+    /// The attributes of the own property `key` of an object whose properties are all in its shape, with no atom and no descriptor made for the
+    /// question. `Some(None)`: it has no such property, and no prototype has names that the host gives late. None: the caller takes all the steps.
+    pub(crate) fn own_attrs_quick(&self, o: Value, key: Value) -> Option<Option<u8>> {
+        let o = Realm::obj(o).filter(|o| o.has_only_named() && !o.has_flag(F_LAZYTAB))?;
+        let k = Realm::str_of(key)?.resolve();
+        let text = k.chars()?;
+        // An index has another path.
+        if matches!(text, Chars::One([] | [b'0'..=b'9', ..])) {
+            return None;
+        }
+        // No atom has this text: no shape has the name.
+        let atom = match k {
+            k if k.is_shared() => Some(self.atoms.adopt(k)),
+            k if k.is_atom() => Some(k),
+            _ => self.atoms.find(&text),
+        };
+        if let Some(e) = atom.and_then(|k| self.shapes.find(o.shape(&self.shapes), k)) {
+            return Some(Some(e.attrs()));
+        }
+        let mut c = self.proto_of(o);
+        while let Some(x) = c {
+            if x.has_flag(F_LAZYM) || x.is_kind(K_PROXY) {
+                return None;
+            }
+            c = self.proto_of(x);
+        }
+        Some(None)
+    }
+
     /// The own string keys of an object in the order of the specification: array indexes ascending, then the names as they were added.
     /// `enumerable` leaves out the properties that are not enumerable (and `length` of an array).
     pub(crate) fn own_key_list(&mut self, o: Obj, enumerable: bool) -> Vec<Value> {
@@ -1310,6 +1339,9 @@ fn object_is_sealed(rt: &mut Realm, _this: Value, args: &[Value]) -> R<Value> {
 }
 
 fn object_has_own(rt: &mut Realm, _this: Value, args: &[Value]) -> R<Value> {
+    if let Some(own) = rt.own_attrs_quick(arg(args, 0), arg(args, 1)) {
+        return Ok(Value::bool(own.is_some()));
+    }
     let v = to_obj(rt, arg(args, 0))?;
     let key = rt.key_of(arg(args, 1))?;
     Ok(Value::bool(rt.get_own_asked(v, key)?.is_some()))
@@ -1345,12 +1377,18 @@ fn this_object(rt: &mut Realm, this: Value) -> R<Value> {
 }
 
 fn has_own(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
+    if let Some(own) = rt.own_attrs_quick(this, arg(args, 0)) {
+        return Ok(Value::bool(own.is_some()));
+    }
     let key = rt.key_of(arg(args, 0))?;
     let v = this_object(rt, this)?;
     Ok(Value::bool(rt.get_own_asked(v, key)?.is_some()))
 }
 
 fn property_is_enumerable(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
+    if let Some(own) = rt.own_attrs_quick(this, arg(args, 0)) {
+        return Ok(Value::bool(own.is_some_and(|a| a & A_E != 0)));
+    }
     let key = rt.key_of(arg(args, 0))?;
     let v = this_object(rt, this)?;
     Ok(Value::bool(rt.get_own_of(v, key)?.is_some_and(|p| p.attrs() & A_E != 0)))
@@ -1581,6 +1619,10 @@ pub(crate) fn set_strict(rt: &mut Realm, _this: Value, args: &[Value]) -> R<Valu
     rt.set_checked(arg(args, 0), key, arg(args, 2), true)?;
     Ok(Value::UNDEFINED)
 }
+
+#[cfg(test)]
+#[path = "bi_object_has_own_tests.rs"]
+mod has_own_tests;
 
 #[cfg(test)]
 #[path = "bi_object_tag_tests.rs"]
