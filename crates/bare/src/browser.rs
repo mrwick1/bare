@@ -310,8 +310,6 @@ pub(crate) const SEL_CACHE_BYTES: usize = 128 << 10;
 pub(crate) enum Owner<E: Eng> {
     Target(Target<E>),
     Event(E::Obj),
-    /// A `getComputedStyle` object (`browser_computed.rs`).
-    Computed(E::Obj),
     /// An `XMLHttpRequest` or its upload object: an event target with an entry in `browser_xhr.rs`.
     Xhr(E::Obj),
     /// An `AbortSignal` (an event target), with an entry in `browser_abort.rs`.
@@ -375,7 +373,7 @@ impl<E: Eng> Owner<E> {
         match self {
             Owner::Target(t) => Some(t),
             Owner::Xhr(o) | Owner::Abort(o) | Owner::Port(o) | Owner::Worker(o) | Owner::Notification(o) | Owner::Mse(o) | Owner::Mql(o) | Owner::Frame(o) => Some(Target::Obj(o)),
-            Owner::Event(_) | Owner::TokIter(_) | Owner::Resize(_) | Owner::Mo(_) | Owner::Io(_) | Owner::Walk(_) | Owner::Range(_) | Owner::Sel(_) | Owner::Attr(_) | Owner::Web(_) | Owner::Geom(_) | Owner::Idle(_) | Owner::Wasm(_) | Owner::Bitmap(_) | Owner::Ctl(_) | Owner::Computed(_) | Owner::Source(_) | Owner::Reserved | Owner::Url(_) | Owner::Params(_) | Owner::Iter(_) | Owner::Loc(_) | Owner::Fetch(_) | Owner::Stream(_) => None,
+            Owner::Event(_) | Owner::TokIter(_) | Owner::Resize(_) | Owner::Mo(_) | Owner::Io(_) | Owner::Walk(_) | Owner::Range(_) | Owner::Sel(_) | Owner::Attr(_) | Owner::Web(_) | Owner::Geom(_) | Owner::Idle(_) | Owner::Wasm(_) | Owner::Bitmap(_) | Owner::Ctl(_) | Owner::Source(_) | Owner::Reserved | Owner::Url(_) | Owner::Params(_) | Owner::Iter(_) | Owner::Loc(_) | Owner::Fetch(_) | Owner::Stream(_) => None,
         }
     }
 }
@@ -1010,7 +1008,6 @@ impl<'p, E: Eng> bare_js_api::Host<E::Vm> for Dom<E> {
                     }
                 }
             }
-            Some(Owner::Computed(o)) => crate::browser_computed::trace_owner(self, &st, o, t),
             Some(w @ (Owner::Url(_) | Owner::Params(_) | Owner::Iter(_))) => crate::browser_navigation::trace_owner(self, w, t),
             Some(Owner::Wasm(o)) => crate::browser_wasm::trace(self, o, t),
             Some(Owner::Loc(_) | Owner::Reserved | Owner::Range(_) | Owner::Geom(_) | Owner::Idle(_) | Owner::Bitmap(_)) | None => {}
@@ -1081,7 +1078,6 @@ impl<'p, E: Eng> bare_js_api::Host<E::Vm> for Dom<E> {
                         }
                     }
                 }
-                Some(Owner::Computed(o)) => crate::browser_computed::drop_owner(self, o),
                 Some(Owner::Source(o)) => crate::browser_sources::prune(self, k, o),
                 Some(w @ (Owner::Url(_) | Owner::Params(_) | Owner::Iter(_))) => crate::browser_navigation::prune_owner(self, w),
                 Some(Owner::Loc(o)) => crate::browser_frames::prune_loc(self, o),

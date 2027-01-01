@@ -891,6 +891,8 @@ mod browser_computed_transform_origin_tests;
 #[cfg(test)]
 mod browser_computed_hidden_tests;
 #[cfg(test)]
+mod browser_computed_index_tests;
+#[cfg(test)]
 mod browser_computed_isolation_tests;
 #[cfg(test)]
 mod browser_computed_pseudo_tests;
