@@ -2351,7 +2351,7 @@ impl RuleSet {
                 }
                 let old = std::mem::replace(&mut styles.of_node[node.index()], id);
                 if let Some(w) = &mut k.watch {
-                    w.hit |= w.nodes.contains(&node);
+                    w.hit |= w.nodes.contains_key(&node);
                 }
                 let hidden = styles.styles[id as usize].get(Property::Display) == Value::Keyword(Keyword::None);
                 let boxes = if !self.generated.is_empty() && !hidden { self.style_generated::<PENDING>(doc, node, id, styles, &mut k.memo, &cx, &filter) } else { styles.take_generated(node) };
@@ -2400,6 +2400,9 @@ impl RuleSet {
                     for i in end..stack.len() {
                         let c = stack[i].0;
                         let now = styles.of_node[c.index()];
+                        if let Some(w) = &mut k.watch {
+                            w.hit |= w.nodes.get(&c).is_some_and(|base| k.memo.own.contains(base));
+                        }
                         if matches!(doc.data(c), NodeData::Element { .. }) && (now == NONE || k.memo.own.contains(&now)) {
                             stack[end] = stack[i];
                             end += 1;
@@ -2456,6 +2459,9 @@ impl RuleSet {
         let lists: Vec<bool> = memo.read_lists.iter().map(|l| moved.iter().any(|m| l.binary_search(&m.0).is_ok())).collect();
         let reads = &memo.reads;
         let hit = |s: u32| s != NONE && reads.get(s as usize).is_some_and(|&l| lists[l as usize]);
+        if let Some(w) = &mut k.watch {
+            w.hit |= w.nodes.values().any(|&s| hit(s));
+        }
         memo.last.clear();
         memo.cache.retain(|_, list| {
             list.retain(|c| {
@@ -2476,7 +2482,7 @@ impl RuleSet {
         while let Some(n) = nodes.pop() {
             let old = std::mem::replace(&mut styles.of_node[n.index()], NONE);
             if let Some(w) = watch.as_mut().filter(|_| old != NONE) {
-                w.hit |= w.nodes.contains(&n);
+                w.hit |= w.nodes.contains_key(&n);
                 w.gone.push(n);
             }
             if !styles.generated.is_empty() {
@@ -4111,8 +4117,9 @@ struct StyleKeep {
 /// What the next `RuleSet::restyle` does to some elements (`Styles::watch`).
 #[derive(Clone, Default)]
 pub struct Watch {
-    nodes: HashSet<NodeId, BuildHasherDefault<Fnv>>,
-    /// One of the elements was styled again, also when it got the same style, or it has no style now.
+    /// The elements, and the number of the style that each has with no value of an animation: that one reads more names and values.
+    nodes: HashMap<NodeId, u32, BuildHasherDefault<Fnv>>,
+    /// One of the elements was styled again, also when it got the same style, or it has no style now, or its own style is not right now.
     pub hit: bool,
     /// All the elements that have no style now and had one.
     pub gone: Vec<NodeId>,
@@ -4266,10 +4273,12 @@ impl Styles {
         (s != NONE).then(|| &self.styles[s as usize])
     }
 
-    /// Look at what the next `RuleSet::restyle` does to `nodes`, and give it with `watched`.
-    pub fn watch(&mut self, nodes: impl Iterator<Item = NodeId>) {
+    /// Look at what the next `RuleSet::restyle` does to `nodes`, and give it with `watched`. `base`: a copy of these styles, where the nodes have
+    /// their own styles, with no value of an animation.
+    pub fn watch(&mut self, base: &StyleMap, nodes: impl Iterator<Item = NodeId>) {
         if let Some(k) = &mut self.kept {
-            k.watch = Some(Watch { nodes: nodes.collect(), ..Default::default() });
+            let base = |n: NodeId| base.of_node.get(n.index()).copied().unwrap_or(NONE);
+            k.watch = Some(Watch { nodes: nodes.map(|n| (n, base(n))).collect(), ..Default::default() });
         }
     }
 

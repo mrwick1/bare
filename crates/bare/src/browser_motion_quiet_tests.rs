@@ -12,10 +12,10 @@ thread_local! {
 }
 
 const PAGE: &str = "<!doctype html><style>\
-    @keyframes k{from{left:0px;opacity:.2}to{left:100px;opacity:1}}@keyframes s{to{width:90px}}\
+    @keyframes k{from{left:0px;opacity:.2}to{left:100px;opacity:1}}@keyframes s{to{width:90px}}@keyframes g{from{color:rgb(9,0,0)}to{color:rgb(0,99,0)}}.g{animation:g 500ms linear infinite}\
     i{display:block;position:relative;height:9px;width:20px}.k{animation:k 400ms linear infinite}.s{animation:s 300ms linear 2}\
     .t{transition:all 200ms linear}.w{width:60px}.c{color:rgb(200,0,0)}.h{display:none}[data-on]{opacity:.5}[data-on] i{color:rgb(0,0,200)}\
-    .r:has([data-has]){width:70px}.q{container-type:inline-size}@container (min-width:50px){b{height:4px}}i:focus{top:3px}i:focus-within b{width:33px}:focus-visible{color:rgb(5,5,5)}u{display:block;width:var(--v)}.t u{color:rgb(9,9,9)}u:nth-child(2n){opacity:.4}b{transition:height 100ms linear;display:block;height:1px}</style>\
+    .r:has([data-has]){width:70px}.q{container-type:inline-size}@container (min-width:50px){b{height:4px}}i:focus{top:3px}i:focus-within b{width:33px}:focus-visible{color:rgb(5,5,5)}p[hidden],u[hidden]{display:none}u{display:block;width:var(--v)}.t u{color:rgb(9,9,9)}u:nth-child(2n){opacity:.4}b{transition:height 100ms linear;display:block;height:1px}</style>\
     <link id=l><style id=x>.c{height:12px}</style>\
     <i id=e0 class=k></i><i id=e1 class=t><b id=e2></b></i><i id=e3 class='t r'><i id=e4 class=s></i></i><i id=e5 class=q><b id=e6></b></i><i id=e7></i>";
 
@@ -52,7 +52,7 @@ fn a_page_with_the_shortcut_moves_as_one_without() {
         let steps: Vec<(String, f64)> = (0..40)
             .map(|i| {
                 let e = rnd(8);
-                let change = match rnd(31) {
+                let change = match rnd(33) {
                     0..=7 => format!("E[{e}].setAttribute('data-ref','{i}')"),
                     8 => format!("E[{e}].toggleAttribute('data-on')"),
                     9 => format!("E[{e}].toggleAttribute('data-has')"),
@@ -73,6 +73,8 @@ fn a_page_with_the_shortcut_moves_as_one_without() {
                     26 => format!("var u=document.querySelectorAll('u');if(u.length)E[{e}].prepend(u[{e}%u.length])"),
                     27 => format!("E[{e}].remove()"),
                     28 => format!("E[{e}].tabIndex=0;E[{e}].focus()"),
+                    30 => format!("E[{e}].className='g'"),
+                    31 => format!("var u=document.querySelectorAll('u');if(u.length)u[{e}%u.length].hidden^=1;E[{}].append(document.createElement('u'))", rnd(8)),
                     29 => "document.activeElement.blur()".to_string(),
                     _ => format!("E[{e}].getBoundingClientRect();E[{e}].setAttribute('aria-label','{i}')"),
                 };
@@ -143,4 +145,55 @@ fn a_focus_ring_that_changes_alone_reaches_its_rules() {
     set(&b, None, false);
     set(&b, Some(f), false);
     assert_eq!(js(&mut b, "F()"), none);
+}
+
+/// The same steps with the shortcut and without it: what the page shows after them and the events are the same. Gives the number of saved looks.
+fn same(html: &str, steps: &[&str]) -> u32 {
+    let run = |off: bool| {
+        OFF.set(off);
+        let mut b = at(true);
+        js(&mut b, &format!("document.body.insertAdjacentHTML('beforeend',`{html}`);read()"));
+        b.advance_time(100.0, 100_000).unwrap();
+        let out: Vec<String> = steps.iter().map(|s| {
+            let now = js(&mut b, &format!("{s};read()"));
+            b.advance_time(50.0, 100_000).unwrap();
+            now + " " + &js(&mut b, "log+''")
+        }).collect();
+        OFF.set(false);
+        out
+    };
+    let old = run(true);
+    let before = HITS.get();
+    assert_eq!(run(false), old);
+    HITS.get() - before
+}
+
+#[test]
+fn a_hidden_element_has_no_old_style() {
+    // `u` has another color when it comes back with a transition: it was not shown, so nothing starts.
+    assert!(same("<p id=p><u id=u>x</u></p>", &["p.hidden=true", "u.className='c t'", "p.hidden=false", "u.className='t'"]) > 0);
+}
+
+#[test]
+fn the_color_of_an_animation_is_not_the_color_of_the_page() {
+    // `u` inherits the color that the animation shows. The transition that it gets later starts from the color of the page.
+    same("<p id=p class=g><u id=u>x</u></p>", &["u.style.top='1px'", "u.className='t'", "p.className=''", "u.style.color='red'"]);
+}
+
+#[test]
+fn a_value_under_an_animation_is_a_value_of_the_page() {
+    // The animation shows a width. The width of the page under it moves, by a custom property and by `inherit`.
+    for width in ["var(--v)", "inherit"] {
+        let html = format!("<style>#u{{width:{width}}}</style><p id=p style='width:30px'><u id=u class=s>x</u></p>");
+        same(&html, &["document.documentElement.style.setProperty('--v','40px');p.style.width='50px'", "u.className='t'", "p.className='c'"]);
+    }
+}
+
+#[test]
+fn an_element_that_left_the_page_takes_its_animations_with_it() {
+    for class in ["k", "s"] {
+        // One that runs, and one that is over and starts again.
+        let html = format!("<p id=p><u id=u class={class}>x</u></p>");
+        same(&html, &["1", "window.q=p,w=u;1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "q.remove()", "document.body.append(q)", "w.remove()", "q.append(w)"]);
+    }
 }

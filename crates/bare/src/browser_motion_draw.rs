@@ -359,12 +359,13 @@ impl<E: Eng> Dom<E> {
     /// Before a restyle of `styles` that `motion_stays` looks at.
     pub(crate) fn motion_watch(&self, styles: &mut Styles) {
         let s = self.motion.s.borrow();
-        styles.watch(s.live.values().map(|l| l.node).chain(s.animations.keys().map(|k| k.0)));
+        let Some(prev) = &s.prev else { return };
+        styles.watch(prev, s.live.values().map(|l| l.node).chain(s.animations.keys().map(|k| k.0)));
     }
 
     /// Did the restyle of `styles` for `marks` leave all that moves as it is? `changed`: the elements with another style. No element of an
-    /// animation was styled again, and no element that has a transition or an animation, before or now, or that is in one that moves, has
-    /// another style. Then no value of the page itself moved but those of `changed`, and the next look compares with them.
+    /// animation was styled again, and no element that has a transition or an animation now, or that is in one that moves, has another style
+    /// (what it had before and lost does not run, or it would be one of an animation). Then no value of the page itself moved but those of `changed` and of the elements that are not shown now, and the next look compares with them.
     pub(crate) fn motion_stays(&self, doc: &bare_html::dom::Document, styles: &mut Styles, marks: &[Mark], changed: &[(NodeId, u32)]) -> bool {
         let Some(w) = styles.watched() else { return false };
         if w.hit {
@@ -376,8 +377,8 @@ impl<E: Eng> Dom<E> {
         let under = |n: NodeId| std::iter::successors(doc.style_parent(n), |&p| doc.style_parent(p)).any(|p| moving.contains(&p));
         // The children of one element come one after the other.
         let mut last = None;
-        for n in changed.iter().map(|c| c.0).chain(w.gone.iter().copied()) {
-            if [prev.style(n), styles.style(n)].into_iter().flatten().any(has_motion) {
+        for n in changed.iter().map(|c| c.0) {
+            if styles.style(n).is_some_and(has_motion) {
                 return false;
             }
             let parent = doc.style_parent(n);
@@ -385,6 +386,14 @@ impl<E: Eng> Dom<E> {
                 return false;
             }
             last = Some(parent);
+        }
+        // An element that comes back can have the style that it had before, so it is not in `changed`.
+        let mut came: Vec<NodeId> = marks.iter().filter_map(|m| if let Mark::Link { node, .. } = *m { Some(node) } else { None }).collect();
+        while let Some(n) = came.pop() {
+            if styles.style(n).is_some_and(has_motion) {
+                return false;
+            }
+            came.extend(doc.children(n));
         }
         // An element that left the page takes its animations with it.
         if marks.iter().any(|m| matches!(m, Mark::Unlink { .. })) && !moving.iter().all(|&n| std::iter::successors(Some(n), |&p| doc.parent(p)).last() == Some(doc.root())) {
