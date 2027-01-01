@@ -1380,6 +1380,7 @@ mod tests {
             http11: false,
             h2: false,
             v12: false,
+            hold: None,
         };
         assert!(s.handshake(HOST, &Pin(HOST), NOW, &client_random(), false).is_err());
         let _ = s.fail(Error::Hello(HelloError::HelloRetryRequest));
