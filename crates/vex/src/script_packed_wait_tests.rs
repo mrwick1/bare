@@ -6,7 +6,7 @@ fn a_failed_first_compile_consumes_the_chain_and_keeps_the_source() {
     let mut lazy = Lazy::new(Arc::default(), Limits::default());
     let codes = Codes::default();
     let unit = compile_unit(src, Mode::Script(ScriptMode::default()), lazy.limits, &lazy.atoms).unwrap();
-    bind_unit(&mut lazy, &codes, crate::source_map::Src::new(src), unit, false).unwrap();
+    bind_unit(&mut lazy, &codes, crate::source_map::Src::new(src), unit, None, false).unwrap();
     let outer = codes[0].funcs[0] as usize;
     lazy.compile(&codes, outer).unwrap();
     let inner = codes[outer].funcs[0] as usize;

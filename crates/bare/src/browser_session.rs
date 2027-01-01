@@ -949,6 +949,7 @@ impl Session {
         self.parsing = None;
         if self.cfg.live {
             // The old document ends now, so a heap is never held twice.
+            self.keep_codes(&next.url);
             self.browser = None;
             self.isolation_requested = None;
             return self.start(next);
@@ -989,6 +990,15 @@ impl Session {
                     grab.dl.fail(id, why);
                 }
             });
+        }
+    }
+
+    /// The document ends for the page at `url`. Pages of one site load the same scripts: keep their compiled code for it.
+    pub(crate) fn keep_codes(&self, url: &str) {
+        let Some(AnyBrowser::New(b)) = &self.browser else { return };
+        let Some((from, to)) = b.document_url().and_then(|u| Url::parse(&u).ok()).zip(Url::parse(url).ok()) else { return };
+        if bare_net::cookie::same_site(&bare_net::cookie::site_of(&from), &to) {
+            crate::eng::Ops::keep_codes(&b.it);
         }
     }
 
@@ -1249,6 +1259,7 @@ impl Session {
                 }
                 Some(Next { from, url, body, how }) => {
                     // The old document ends here: its realm, timers and callbacks are gone before the next load starts.
+                    self.keep_codes(&url);
                     self.browser = None;
                     self.isolation_requested = None;
                     let mut base = self.fork();

@@ -2017,6 +2017,7 @@ impl<E: Eng> Run<'_, E> {
                 self.dom.load_times.borrow_mut().complete = self.dom.now_ms();
                 bare_observe::process::emit("loader", "load", || []);
                 bare_net::trace::mark(|| "load".into(), 0);
+                bare_vex::code_cache::page_loaded();
                 self.dom.load_times.borrow_mut().load_start = self.dom.now_ms();
                 self.fire(EvTarget::Window, "load", false)?;
                 self.dom.load_times.borrow_mut().load_end = self.dom.now_ms();

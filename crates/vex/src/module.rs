@@ -117,7 +117,7 @@ impl Realm {
     // ---- the table ----
 
     /// Add a module that the compiler made. Gives its number.
-    pub(crate) fn md_add(&mut self, url: &str, code: usize, info: ModInfo) -> u32 {
+    pub(crate) fn md_add(&mut self, url: &str, code: usize, info: Rc<ModInfo>) -> u32 {
         let n = info.requests.len();
         let id = self.md.mods.len() as u32;
         let mut by_name: Vec<u32> = Vec::new();
@@ -129,7 +129,7 @@ impl Realm {
             url: url.to_owned(),
             code,
             by_name: by_name.into(),
-            info: Rc::new(info),
+            info,
             requested: vec![NO_MOD; n],
             state: St::New,
             func: Value::UNDEFINED,

@@ -128,9 +128,11 @@ pub trait LazyCompile {
         Err("this compiler has no prelude".into())
     }
     /// Compile `src` as a module (`compile_module`) and add it at the end of `codes`. Gives the index of its code and its facts.
-    fn module(&mut self, _codes: &Codes, _src: &str) -> Result<(usize, crate::compile::ModInfo), String> {
+    fn module(&mut self, _codes: &Codes, _src: &str) -> Result<(usize, std::rc::Rc<crate::compile::ModInfo>), String> {
         Err("this compiler cannot add a module".into())
     }
+    /// Keep the codes of the texts of the page in the code cache of this thread: the next page probably loads the same texts.
+    fn keep(&self, _codes: &Codes) {}
 }
 
 /// Why `Vm::call` stopped.

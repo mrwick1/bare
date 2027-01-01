@@ -126,6 +126,8 @@ impl Realm {
     /// `Realm::evac_quiet`. Other collections never move cells.
     pub fn raw_evac_open(&mut self) {
         self.api.evac_open = true;
+        // The page is at rest: what it did not load from the last page is not needed soon.
+        crate::code_cache::forget_kept();
     }
 
     pub fn raw_external_live(&self) -> usize {

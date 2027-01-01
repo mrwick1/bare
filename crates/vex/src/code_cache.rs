@@ -37,7 +37,7 @@ pub(crate) struct UnitCode<A = Str> {
     pub codes: Vec<Code<A>>,
     pub facts: Facts,
     pub pending: Vec<(usize, Child)>,
-    pub info: Option<ModInfo>,
+    pub info: Option<Rc<ModInfo>>,
 }
 
 #[derive(Debug)]
@@ -63,13 +63,13 @@ pub(crate) struct PortableUnit {
 }
 
 impl PortableUnit {
-    fn capture(source: Src, unit: &UnitCode) -> Self {
+    /// `place`: the index in the unit of a child of a code.
+    pub(crate) fn capture(source: Src, codes: impl Iterator<Item = Code>, place: impl Fn(u32) -> u32, facts: Facts, pending: Vec<(usize, Child)>, info: Option<Rc<ModInfo>>) -> Self {
         let mut atoms = Vec::new();
         let mut table = HashMap::new();
-        let codes = unit
-            .codes
-            .iter()
-            .map(|c| {
+        let codes = codes
+            .map(|mut c| {
+                c.funcs.iter_mut().for_each(|f| *f = place(*f));
                 c.map_atoms(|s| {
                     *table.entry(s.cell()).or_insert_with(|| {
                         let id = atoms.len() as u32;
@@ -85,12 +85,7 @@ impl PortableUnit {
         Self {
             source,
             atoms,
-            code: UnitCode {
-                codes,
-                facts: unit.facts.clone(),
-                pending: unit.pending.clone(),
-                info: unit.info.clone(),
-            },
+            code: UnitCode { codes, facts, pending, info },
         }
     }
 
@@ -129,7 +124,7 @@ impl PortableUnit {
                 bytes
             })
             .sum::<usize>();
-        let module = info.as_ref().map_or(0, ModInfo::cache_bytes);
+        let module = info.as_ref().map_or(0, |i| i.cache_bytes());
         size_of::<Self>()
             + self.source.len()
             + self.atoms.capacity() * size_of::<AtomUnits>()
@@ -174,7 +169,7 @@ impl ModInfo {
     }
 }
 
-type Key = (Identity, Mode);
+pub(crate) type Key = (Identity, Mode);
 type Age = (u64, u64);
 
 struct Entry {
@@ -190,6 +185,11 @@ struct Cache {
     /// Scripts compiled once and not kept. The second compile of one keeps its unit (admission on the second sight): most scripts
     /// load once, and a unit costs about 1.4 times its source (design-parse-cost.md, F1).
     seen: HashSet<Key>,
+    /// The units of the page that ended last ([`keep`]). The next page takes each one out when it loads the text, so the two pages do not
+    /// hold the code twice.
+    kept: HashMap<Key, PortableUnit>,
+    /// The page took a unit out of `kept`.
+    kept_used: bool,
     counts: Counts,
     realm: u64,
     serial: u64,
@@ -225,6 +225,15 @@ impl Cache {
         entry.age = age;
         self.counts.hits += 1;
         Some(entry.unit.clone())
+    }
+
+    fn take_kept(&mut self, key: Key, source: &str) -> Option<PortableUnit> {
+        if !self.kept.get(&key).is_some_and(|u| &*u.source == source) {
+            return None;
+        }
+        self.counts.hits += 1;
+        self.kept_used = true;
+        self.kept.remove(&key)
     }
 
     fn remove(&mut self, key: Key) {
@@ -287,18 +296,50 @@ pub(crate) fn get_or_compile(
     limits: Limits,
     atoms: &SharedAtoms,
     compile: impl FnOnce() -> Result<UnitCode, String>,
-) -> Result<(Src, UnitCode), String> {
+) -> Result<(Src, UnitCode, Option<Key>), String> {
     if source.len() < MIN_SOURCE || limits != Limits::default() {
         let code = compile()?;
-        return Ok((Src::new(source), code));
+        return Ok((Src::new(source), code, None));
     }
     let key = (Identity::of(source), mode);
+    if let Some(unit) = CACHE.with_borrow_mut(|c| c.take_kept(key, source)) {
+        unit.source.give_back();
+        return Ok((unit.source.clone(), unit.bind(atoms)?, Some(key)));
+    }
     if let Some(unit) = CACHE.with_borrow_mut(|c| c.get(key, source)) {
         // The compare of the texts read the mapped pages: give them back.
         unit.source.give_back();
-        return Ok((unit.source.clone(), unit.bind(atoms)?));
+        return Ok((unit.source.clone(), unit.bind(atoms)?, Some(key)));
     }
-    compile_on_miss(key, source, compile)
+    compile_on_miss(key, source, compile).map(|(source, code)| (source, code, Some(key)))
+}
+
+/// Keep the units of a page that ends, for the next page on this thread: the key of each text, and its unit as the page leaves it. They
+/// stay under [`MAX_BYTES`] together, and the first texts of the page go first. The units that the last page left are gone: the page that
+/// ends did not use them.
+pub(crate) fn keep(units: impl Iterator<Item = (Key, PortableUnit)>) {
+    forget_kept();
+    let mut kept = HashMap::new();
+    let mut room = MAX_BYTES;
+    for (key, unit) in units {
+        let Some(left) = room.checked_sub(unit.bytes()) else { continue };
+        room = left;
+        kept.entry(key).or_insert(unit);
+    }
+    CACHE.with_borrow_mut(|c| (c.kept, c.kept_used) = (kept, false));
+}
+
+/// A page on this thread fired `load`. When it used no unit of the last page, the two have no script in common: drop the units. Else the
+/// scripts that the page adds after `load` probably are there too.
+pub fn page_loaded() {
+    if !CACHE.with_borrow(|c| c.kept_used) {
+        forget_kept();
+    }
+}
+
+/// Drop the units of [`keep`] that the page did not use. The host calls this when the page is at rest.
+pub(crate) fn forget_kept() {
+    drop(CACHE.with_borrow_mut(|c| std::mem::take(&mut c.kept)));
 }
 
 /// A disk cache can look here before compile, and store the same portable unit after compile.
@@ -309,7 +350,7 @@ fn compile_on_miss(key: Key, source: &str, compile: impl FnOnce() -> Result<Unit
     if !CACHE.with_borrow_mut(|c| c.admit(key)) {
         return Ok((source, code));
     }
-    let unit = Rc::new(PortableUnit::capture(source.clone(), &code));
+    let unit = Rc::new(PortableUnit::capture(source.clone(), code.codes.iter().map(|c| c.map_atoms(|a| a)), |f| f, code.facts.clone(), code.pending.clone(), code.info.clone()));
     let bytes = unit.bytes();
     CACHE.with_borrow_mut(|c| c.insert(key, unit, bytes, MAX_BYTES));
     Ok((source, code))
@@ -322,3 +363,7 @@ mod tests;
 #[cfg(test)]
 #[path = "code_cache_admit_tests.rs"]
 mod admit_tests;
+
+#[cfg(test)]
+#[path = "code_cache_keep_tests.rs"]
+mod keep_tests;

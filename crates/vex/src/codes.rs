@@ -181,6 +181,18 @@ impl Codes {
         stubs.binary_search_by_key(&(i as u32), |e| e.0).ok().map(|k| stubs[k])
     }
 
+    /// A copy of the code at `i`, with its own data when it is a stub.
+    pub(crate) fn whole(&self, i: usize) -> Code {
+        let mut c = self[i].map_atoms(|a| a);
+        if let Some((_, name, len, span)) = self.stub_info(i) {
+            (c.fn_len, c.span) = (len, span);
+            if let Some(n) = name {
+                (c.fn_name, c.atoms) = (0, vec![n].into());
+            }
+        }
+        c
+    }
+
     /// The shared atom of the `name` and the `length` of the code at `i`, for `Realm::fn_props`.
     pub fn name_len(&self, i: usize) -> (Option<Str>, u16) {
         match self.stub_info(i) {

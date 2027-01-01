@@ -928,6 +928,9 @@ impl Server {
         }
         // A saved state replaces the tokens of a named profile: the old page must not write to it after that.
         let fills = saved && args.get("profile").is_some();
+        if let Some(l) = self.live.get(&name) {
+            l.session.keep_codes(url);
+        }
         let _ = self.close(&json!({"session": name}), !fills);
         lock(&self.shared.lost).remove(&name);
         // The old session of this name ended above, so its profile is free again.
